@@ -8,7 +8,9 @@ import {
   B6_GENUINE_COMPOSITION_STEPS,
   bindTaskClaimLeaseWithAudit,
   classifyB6CommitOutcome,
+  classifyB6IdentityReconciliation,
   createTestOnlyB6DispatchDouble,
+  enforceFinalPreCommitCheckpoint,
   getAuthorityControlledBoundaryContract,
   isTestOnlyB6DispatchDouble,
   releaseTaskClaimLeaseWithAudit,
@@ -17,6 +19,7 @@ import {
   createNonAuthenticB6SessionSeam,
   isB6SessionInFlight,
   isLiveB6AuthorizedLabSession,
+  triggerB6SessionEmergencyStop,
 } from '../src/b6AuthorizedLabSession.js';
 import { validateB6OperationPlan } from '../src/b6OperationPlan.js';
 
@@ -169,5 +172,52 @@ describe('authorityControlledOperationalDispatchBoundary offline', () => {
     const bound = await pending;
     assert.equal(bound.authenticLiveAcceptance, false);
     assert.equal(isB6SessionInFlight(seam.session), false);
+  });
+
+  it('T12_T30_stop_inside_the_last_revocation_await_denies_before_commit', async () => {
+    const validated = plan();
+    const seam = createNonAuthenticB6SessionSeam(validated.plan, { seamKey: 'await-then-stop' });
+    let awaited = false;
+    const gate = await enforceFinalPreCommitCheckpoint(seam.session, {
+      async isRevoked() {
+        awaited = true;
+        triggerB6SessionEmergencyStop(seam.session);
+        return { ok: true, revoked: false, reasons: ['NOT_REVOKED'] };
+      },
+    }, 'jti-await-then-stop', validated.plan);
+    assert.equal(awaited, true);
+    assert.equal(gate.ok, false);
+    assert.equal(gate.code, 'DENY_STOP_OR_REVOCATION');
+  });
+
+  it('T15_T33_task_existence_is_not_commit_and_unavailable_observation_is_not_a_retry', async () => {
+    const validated = plan();
+    const taskOnly = createTestOnlyB6DispatchDouble({ taskExistenceOnly: true });
+    const taskSeam = createNonAuthenticB6SessionSeam(validated.plan, { seamKey: 'task-only' });
+    const taskObserved = await taskOnly.bind(taskSeam.session, request);
+    assert.equal(taskObserved.decision, B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED);
+    assert.notEqual(taskObserved.decision, B6_COMMIT_OUTCOMES.COMMITTED);
+    assert.equal(taskObserved.commitAttempts, 1);
+    assert.equal(JSON.stringify(taskObserved).includes('INERT_SQL'), false);
+    const unavailable = createTestOnlyB6DispatchDouble({ observationUnavailable: true });
+    const unavailableSeam = createNonAuthenticB6SessionSeam(validated.plan, { seamKey: 'unavailable' });
+    const unavailableObserved = await unavailable.bind(unavailableSeam.session, request);
+    assert.equal(unavailableObserved.decision, B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED);
+    assert.equal(unavailableObserved.commitAttempts, 1);
+    const again = await unavailable.bind(unavailableSeam.session, request);
+    assert.notEqual(again.decision, 'ALLOW');
+    assert.equal(classifyB6IdentityReconciliation({
+      helperReturned: true,
+      workCompleted: true,
+      baselineAllAbsent: false,
+      observed: {
+        presentation: 'PRESENT',
+        task: 'PRESENT',
+        claim: 'ABSENT',
+        lease: 'PRESENT',
+        audit: 'PRESENT',
+        evidence: 'PRESENT',
+      },
+    }), B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED);
   });
 });

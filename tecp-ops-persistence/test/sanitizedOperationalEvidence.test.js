@@ -149,4 +149,45 @@ describe('sanitizedOperationalEvidence', () => {
     assert.equal(JSON.stringify(projected).includes(CANARY), false);
     assert.equal(projected.redactionFinding, 'S2_EVIDENCE_REDACTION_001_OPEN');
   });
+
+  it('T16_T32_verifier_runner_harness_boundary_and_cli_producers_drop_canaries', () => {
+    const producers = [
+      sanitizeCliTransportBoundary({
+        ok: false,
+        decision: 'DENY_LIVE_SPAWN_INELIGIBLE',
+        reasons: ['B6_LIVE_ELIGIBILITY=NO', 'RULE02_B6_NO'],
+        jti: RAW_JTI,
+        signature: TOKEN,
+        stack: CANARY,
+      }),
+      sanitizeRunnerFailureResult({
+        decision: 'DENY',
+        reasons: ['B6_LIVE_ELIGIBILITY_CLOSED'],
+        jti: RAW_JTI,
+        ownerInstruction: CANARY,
+      }, new Error(CANARY)),
+      sanitizeRunnerSuccessResult({
+        ok: false,
+        decision: 'DENY',
+        jti: RAW_JTI,
+        signature: TOKEN,
+        message: CANARY,
+      }),
+      projectSanitizedOperationalEvidence({
+        decision: 'ROLLBACK_OBSERVED',
+        reasons: ['ROLLBACK_OBSERVED', 'NO_BLIND_RETRY'],
+        commitOutcome: 'ROLLBACK_OBSERVED',
+        jti: RAW_JTI,
+        token: TOKEN,
+        stack: CANARY,
+        testOnly: true,
+      }),
+    ];
+    const text = JSON.stringify(producers);
+    assert.equal(text.includes(CANARY), false);
+    assert.equal(text.includes(RAW_JTI), false);
+    assert.equal(text.includes(TOKEN), false);
+    assert.equal(producers[0].redactionFinding, 'S2_EVIDENCE_REDACTION_001_OPEN');
+    assert.equal(S2_EVIDENCE_REDACTION_001, 'OPEN');
+  });
 });

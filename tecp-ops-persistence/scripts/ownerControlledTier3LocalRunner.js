@@ -661,6 +661,10 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
     const b6Route = await runB6HarnessOwnedRoute({
       suitePath: suiteCheck.suitePath,
       purpose: b6PurposeHint || S2_OWNER_CAPABILITY_PURPOSE_B6,
+      provenance: request.provenance || request.genuineConsumedProvenance || null,
+      plan: request.plan || request.b6OperationPlan || null,
+      repositoryHeadSha: request.repositoryHeadSha || null,
+      attemptId: request.attemptId || null,
     });
     return {
       ok: b6Route.ok === true,
@@ -677,8 +681,8 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
           purpose: 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1',
         },
       }),
-      postgresActions: 0,
-      dbActions: 0,
+      postgresActions: Number.isSafeInteger(b6Route.postgresActions) ? b6Route.postgresActions : 0,
+      dbActions: Number.isSafeInteger(b6Route.dbActions) ? b6Route.dbActions : 0,
       prepareInvocationCount: b6Route.prepareInvocationCount || 0,
       startInvocationCount: b6Route.startInvocationCount || 0,
       clientInvocationCount: b6Route.clientInvocationCount || 0,

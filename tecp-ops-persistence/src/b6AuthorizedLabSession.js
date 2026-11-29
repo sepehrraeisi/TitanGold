@@ -180,7 +180,11 @@ function checkpoint(session) {
   }
   if (priv.plan.exp <= now) {
     latchTerminal(session, 'EXPIRED');
-    return deny(B6_LAB_SESSION_DECISIONS.DENY_EXPIRED, ['EXPIRED']);
+    return deny(B6_LAB_SESSION_DECISIONS.DENY_EXPIRED, ['PLAN_EXPIRED']);
+  }
+  if (priv.identity && Number.isSafeInteger(priv.identity.expiry) && priv.identity.expiry <= now) {
+    latchTerminal(session, 'GRANT_EXPIRED');
+    return deny(B6_LAB_SESSION_DECISIONS.DENY_EXPIRED, ['GRANT_EXPIRED']);
   }
   const stopObs = readStop(priv.stopController);
   if (!stopObs.ok) {
@@ -388,6 +392,7 @@ export function assertB6SessionSecurityCheckpoint(session) {
     authentic: gate.authentic === true,
     testOnly: gate.testOnly === true,
     inFlight: gate.inFlight === true,
+    now: gate.now,
   });
 }
 

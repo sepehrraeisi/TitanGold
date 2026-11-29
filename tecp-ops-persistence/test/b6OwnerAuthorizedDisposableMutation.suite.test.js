@@ -14,7 +14,9 @@ import { isGenuineConsumedB6Provenance } from '../scripts/s2Tier3OwnerCapability
 import {
   B6_ACCEPTANCE_AUTHENTIC,
   B6_ACCEPTANCE_STRUCTURAL,
+  B6_COMMIT_OUTCOMES,
   bindTaskClaimLeaseWithAudit,
+  classifyB6IdentityReconciliation,
   releaseTaskClaimLeaseWithAudit,
 } from '../src/authorityControlledOperationalDispatchBoundary.js';
 
@@ -87,9 +89,18 @@ async function caseExactPlan(ctx) {
   return { ok: true, caseId: 'EXACT_PLAN_BINDING' };
 }
 
+function derivedObservation(ctx, caseId) {
+  const bag = ctx && ctx.privateObservations;
+  if (!bag || bag.producer !== 'BOUNDARY_OR_LIFECYCLE') return null;
+  const row = bag.cases && bag.cases[caseId];
+  if (!row || row.producer !== 'BOUNDARY_OR_LIFECYCLE') return null;
+  return row;
+}
+
 async function caseOuterConsumption(ctx) {
-  if (ctx.outerConsumptionCount !== 1) return { ok: false, reason: 'CONSUMPTION_COUNT' };
-  return { ok: true, caseId: 'OUTER_CONSUMPTION_COUNT' };
+  const observed = derivedObservation(ctx, 'OUTER_CONSUMPTION_COUNT');
+  if (!observed || observed.outerConsumptionCount !== 1) return { ok: false, reason: 'CONSUMPTION_COUNT' };
+  return { ok: true, caseId: 'OUTER_CONSUMPTION_COUNT', observation: observed };
 }
 
 async function caseBind(ctx) {
@@ -105,36 +116,40 @@ async function caseRelease(ctx) {
 }
 
 async function caseFencing(ctx) {
-  const epoch = ctx.observedLease?.fencingEpoch;
+  const observed = derivedObservation(ctx, 'LEASE_FENCING_OWNERSHIP');
+  const epoch = observed?.fencingEpoch;
   if (!Number.isSafeInteger(epoch) || epoch < 1) return { ok: false, reason: 'FENCING' };
-  return { ok: true, caseId: 'LEASE_FENCING_OWNERSHIP' };
+  if (observed.observedLeaseVersion === epoch) return { ok: false, reason: 'FENCING_EQUALS_VERSION' };
+  return { ok: true, caseId: 'LEASE_FENCING_OWNERSHIP', observation: observed };
 }
 
 async function caseReplay(ctx) {
-  if (ctx.replayDenied !== true) return { ok: false, reason: 'REPLAY' };
-  return { ok: true, caseId: 'COMMITTED_OPERATIONAL_REPLAY_DENIAL' };
+  const observed = derivedObservation(ctx, 'COMMITTED_OPERATIONAL_REPLAY_DENIAL');
+  if (observed?.replayDenied !== true || observed.authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED') {
+    return { ok: false, reason: 'REPLAY' };
+  }
+  return { ok: true, caseId: 'COMMITTED_OPERATIONAL_REPLAY_DENIAL', observation: observed };
 }
 
 async function caseAtomic(ctx) {
-  const tx = ctx.canonical?.auditEvidence;
-  if (!tx || tx.auditOk !== true || tx.evidenceOk !== true || tx.taskOk !== true || tx.leaseOk !== true) {
+  const observed = derivedObservation(ctx, 'ATOMIC_TASK_CLAIM_LEASE_AUDIT_EVIDENCE');
+  if (!observed || observed.auditOk !== true || observed.evidenceOk !== true || observed.taskOk !== true || observed.leaseOk !== true) {
     return { ok: false, reason: 'ATOMICITY' };
   }
-  if (tx.source !== 'CANONICAL_RETURN') return { ok: false, reason: 'ATOMICITY_SOURCE' };
-  return { ok: true, caseId: 'ATOMIC_TASK_CLAIM_LEASE_AUDIT_EVIDENCE', acceptanceKind: B6_SQL_CASE_ACCEPTANCE };
+  return { ok: true, caseId: 'ATOMIC_TASK_CLAIM_LEASE_AUDIT_EVIDENCE', observation: observed, acceptanceKind: B6_SQL_CASE_ACCEPTANCE };
 }
 
 async function caseRollback(ctx) {
-  const rows = ctx.canonical?.rowObservation;
-  if (!rows || rows.source !== 'READ_ONLY_SQL' || rows.unauthorizedRowCount !== 0) {
-    return { ok: false, reason: 'ROWS' };
-  }
-  return { ok: true, caseId: 'FAILURE_ROLLBACK_NO_UNAUTHORIZED_ROWS', acceptanceKind: B6_SQL_CASE_ACCEPTANCE };
+  const observed = derivedObservation(ctx, 'FAILURE_ROLLBACK_NO_UNAUTHORIZED_ROWS');
+  if (!observed || observed.unauthorizedRowCount !== 0) return { ok: false, reason: 'ROWS' };
+  return { ok: true, caseId: 'FAILURE_ROLLBACK_NO_UNAUTHORIZED_ROWS', observation: observed, acceptanceKind: B6_SQL_CASE_ACCEPTANCE };
 }
 
 async function caseStop(ctx) {
-  if (ctx.stopHonored !== true || ctx.revocationHonored !== true) return { ok: false, reason: 'STOP' };
-  return { ok: true, caseId: 'STOP_AND_REVOCATION_BEHAVIOR' };
+  const observed = derivedObservation(ctx, 'STOP_AND_REVOCATION_BEHAVIOR');
+  if (observed?.stopHonored !== true || observed.revocationHonored !== true) return { ok: false, reason: 'STOP' };
+  if (observed.authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED') return { ok: false, reason: 'SEPARATE_AUTHORIZATION' };
+  return { ok: true, caseId: 'STOP_AND_REVOCATION_BEHAVIOR', observation: observed };
 }
 
 async function caseInvalidation(ctx) {
@@ -219,6 +234,12 @@ function sqlCaseRecord(caseId, canonical) {
  * executors are not entered. They are implemented for a future authorized run.
  */
 export async function executeB6PositiveSqlProof(input = {}) {
+  if (input.canonical != null || input.outerConsumptionCount != null || input.replayDenied != null || input.stopHonored != null) {
+    return deny('DENY_CALLER_SHAPED_OBSERVATION', [
+      'CALLER_FIELDS_ARE_NOT_PROOF',
+      'POSITIVE_EXECUTOR_NOT_ENTERED',
+    ]);
+  }
   if (!liveGateOpen(input)) {
     return deny('DENY_LIVE_ELIGIBILITY', [
       'B6_LIVE_ELIGIBILITY_NO',
@@ -230,34 +251,57 @@ export async function executeB6PositiveSqlProof(input = {}) {
   const cases = [];
   for (const caseId of REQUIRED_SQL_CASES) {
     const outcome = await CASE_EXECUTORS[caseId](input);
-    if (!outcome?.ok) {
-      return deny('DENY_SQL_OBSERVATIONS', [caseId, outcome?.reason || 'CASE_FAILED']);
+    if (!outcome?.ok || outcome.observation?.producer !== 'BOUNDARY_OR_LIFECYCLE') {
+      return deny('DENY_SQL_OBSERVATIONS', [caseId, outcome?.reason || 'OBSERVATION_NOT_DERIVED']);
     }
-    const canonical = input.canonical;
-    if (!canonical || canonical.source !== 'CANONICAL_RETURN') {
-      return deny('DENY_SQL_OBSERVATIONS', [caseId, 'CANONICAL_RETURN_REQUIRED']);
-    }
-    cases.push(sqlCaseRecord(caseId, canonical));
+    cases.push(Object.freeze({
+      ...outcome.observation.record,
+      caseId,
+      acceptanceKind: B6_SQL_CASE_ACCEPTANCE,
+    }));
+  }
+  return Object.freeze({
+    ok: true,
+    decision: 'ALLOW_SQL_PHASE',
+    reasons: Object.freeze(['SQL_PHASE_ACCEPTANCE']),
+    cases: Object.freeze(cases),
+    aggregate: Object.freeze({
+      accepted: false,
+      authenticLiveAcceptance: false,
+      acceptanceClass: 'SQL_PHASE_ACCEPTANCE',
+    }),
+    liveExecuted: false,
+    sqlProven: false,
+    acceptanceClass: 'SQL_PHASE_ACCEPTANCE',
+    authenticLiveAcceptance: false,
+  });
+}
+
+export function finalizeB6AuthenticAggregate(sqlPhase, lifecycle) {
+  if (!sqlPhase || sqlPhase.acceptanceClass !== 'SQL_PHASE_ACCEPTANCE' || sqlPhase.ok !== true) {
+    return deny('DENY_SQL_PHASE', ['SQL_PHASE_REQUIRED']);
+  }
+  if (!lifecycle || lifecycle.acceptanceKind !== B6_LIFECYCLE_ACCEPTANCE || lifecycle.ok !== true) {
+    return deny('DENY_LIFECYCLE', ['TEARDOWN_REQUIRED_BEFORE_FINAL']);
   }
   const aggregate = Object.freeze({
     accepted: true,
     authenticLiveAcceptance: true,
     acceptanceClass: B6_ACCEPTANCE_AUTHENTIC,
-    liveExecuted: true,
-    sqlProven: true,
-    cases: Object.freeze(cases),
+    cases: sqlPhase.cases,
+    liveExecuted: false,
+    sqlProven: false,
   });
   authenticLatch.add(aggregate);
   return Object.freeze({
     ok: true,
-    decision: 'ALLOW',
-    reasons: Object.freeze(['B6_POSITIVE_SQL_PROOF']),
-    cases: aggregate.cases,
+    decision: 'ALLOW_FINAL_AUTHENTIC',
+    reasons: Object.freeze(['FINAL_AUTHENTIC_SUITE_ACCEPTANCE']),
     aggregate,
-    liveExecuted: true,
-    sqlProven: true,
     acceptanceClass: B6_ACCEPTANCE_AUTHENTIC,
     authenticLiveAcceptance: true,
+    liveExecuted: false,
+    sqlProven: false,
   });
 }
 
@@ -512,6 +556,54 @@ describe('b6OwnerAuthorizedDisposableMutation.suite offline', () => {
     assert.equal(future.attempts, 0);
     assert.equal(future.realAttempts, 0);
     assert.equal(future.executed, false);
+  });
+
+  it('T02_T33_caller_fields_are_not_proof_and_uncertain_commit_is_not_a_forged_aggregate', async () => {
+    const before = getB6PositiveExecutorEntryCount();
+    const shaped = await executeB6PositiveSqlProof({
+      canonical: { sqlAttempted: 1, source: 'CALLER' },
+      outerConsumptionCount: 1,
+      replayDenied: true,
+      stopHonored: true,
+    });
+    assert.equal(shaped.ok, false);
+    assert.ok(shaped.reasons.includes('CALLER_FIELDS_ARE_NOT_PROOF'));
+    assert.equal(getB6PositiveExecutorEntryCount(), before);
+    const unfinished = finalizeB6AuthenticAggregate(
+      { ok: true, acceptanceClass: 'SQL_PHASE_ACCEPTANCE', cases: [] },
+      null,
+    );
+    assert.equal(unfinished.ok, false);
+    assert.ok(unfinished.reasons.includes('TEARDOWN_REQUIRED_BEFORE_FINAL'));
+    const uncertain = classifyB6IdentityReconciliation({
+      helperReturned: false,
+      workCompleted: true,
+      baselineAllAbsent: true,
+      observed: {
+        presentation: 'UNAVAILABLE',
+        task: 'UNAVAILABLE',
+        claim: 'UNAVAILABLE',
+        lease: 'UNAVAILABLE',
+        audit: 'UNAVAILABLE',
+        evidence: 'UNAVAILABLE',
+      },
+    });
+    assert.equal(uncertain, B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN);
+    const taskOnly = classifyB6IdentityReconciliation({
+      helperReturned: false,
+      workCompleted: false,
+      baselineAllAbsent: false,
+      observed: {
+        presentation: 'ABSENT',
+        task: 'PRESENT',
+        claim: 'ABSENT',
+        lease: 'ABSENT',
+        audit: 'ABSENT',
+        evidence: 'ABSENT',
+      },
+    });
+    assert.equal(taskOnly, B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED);
+    assert.notEqual(taskOnly, B6_COMMIT_OUTCOMES.COMMITTED);
   });
 
   it('fixture_hash_stable_and_executor_covers_every_case', () => {

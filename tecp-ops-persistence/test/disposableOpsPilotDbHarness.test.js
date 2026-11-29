@@ -2598,3 +2598,327 @@ describe('S2 B6 purpose-scoped routing regressions', () => {
     assert.equal(JSON.stringify(invoked).includes('CANARY_SECRET_B6_QA008_DO_NOT_LEAK'), false);
   });
 });
+
+describe('S2 B6 R5 executable contract discriminators', () => {
+  const HEAD = '57422305a7db3b035131bf3541704bad92840e57';
+
+  it('T17_T18_T19_legacy_dispatcher_and_cp2i_stay_non_operational', async () => {
+    const dispatcher = await import('../src/operationalDispatcher.js');
+    assert.equal(dispatcher.DISPATCHER_MODE, 'S2_GATE_CD_HARD_DENY_PLUS_TEST_ONLY_COMPOSITION');
+    assert.equal(dispatcher.OPERATIONAL_DISPATCH_AUTHORIZED, false);
+    const hardDeny = dispatcher.assertOperationalDispatcherHardDeny({
+      ok: true,
+      decision: 'ALLOW',
+      mutationExecuted: true,
+      dlpInvoked: true,
+    });
+    assert.equal(hardDeny.ok, false);
+    const cp2 = await import('../src/operationalTaskLeaseAuditRepository.js');
+    const gate = cp2.createOperationalCompositionGate({
+      baselineSha: HEAD,
+      buildCapabilityVerifyDeps() { return {}; },
+    });
+    assert.equal(gate.mode, cp2.CP2_I_MODE);
+    assert.equal(gate.dispatchMode, 'OFFLINE_CONTRACT_NON_DISPATCH');
+    const planMod = await import('../src/b6OperationPlan.js');
+    assert.equal(
+      planMod.validateB6OperationPlan({
+        schemaVersion: 'B6_OPERATION_PLAN_V1',
+        repositoryId: 'sepehrraeisi/TitanGold',
+        canonicalMainSha: HEAD,
+        governanceRevision: 'OPS_PILOT_001_S2_B6_R2_EXACT_THIRTEEN_FILE_GOVERNANCE_20261129',
+        rule02Blob: '14af10516cf0eefd924a9c8d9ce917b88caf1afb',
+        rule02Digest: '54fa5171fe88c1501fe7fb15184cf75d77668676cb3f8558217e4c6693300692',
+        suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
+        venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
+        attemptId: 'worker-deny',
+        syntheticLabPrincipalId: 'p1',
+        taskScope: ['t1'],
+        resourceScope: ['r1'],
+        permittedOperations: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
+        maxOperationCount: 2,
+        allowedOrdering: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
+        leaseIdempotencyBindingRules: {
+          failedAttemptsConsumeBudget: true,
+          fencingEpochDistinctFromObservedVersion: true,
+          releaseExpectedVersionSource: 'OBSERVED_LEASE_VERSION',
+          bindAndReleaseUseDistinctTransactions: true,
+          idempotencyBindsTaskActorResourceLease: true,
+        },
+        exp: Date.now() + 600000,
+        expectedNegativeBoundaries: [{
+          scenarioId: 'DENY_WRONG_PRINCIPAL',
+          consumesAttempt: true,
+          authorization: 'INCLUDED_IN_GRANT_BUDGET',
+        }],
+        workerMcpProductionAuthority: 'ALLOW',
+      }).reasons.includes('WORKER_MCP_MUST_DENY'),
+      true,
+    );
+  });
+
+  it('T06_T24_T25_T34_closed_governance_admits_without_consume_or_provenance', async () => {
+    const verifier = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
+    const planMod = await import('../src/b6OperationPlan.js');
+    const governance = verifier.readActualB6Rule02Governance();
+    assert.equal(governance.ok, true);
+    assert.equal(governance.effectiveLiveEligibility, false);
+    assert.equal(governance.fileNo, true);
+    const validated = planMod.validateB6OperationPlan({
+      schemaVersion: 'B6_OPERATION_PLAN_V1',
+      repositoryId: 'sepehrraeisi/TitanGold',
+      canonicalMainSha: HEAD,
+      governanceRevision: 'OPS_PILOT_001_S2_B6_R2_EXACT_THIRTEEN_FILE_GOVERNANCE_20261129',
+      rule02Blob: governance.blob,
+      rule02Digest: governance.digest,
+      suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
+      venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
+      attemptId: 'preconsume-001',
+      syntheticLabPrincipalId: 'p1',
+      taskScope: ['t1'],
+      resourceScope: ['r1'],
+      permittedOperations: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
+      maxOperationCount: 2,
+      allowedOrdering: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
+      leaseIdempotencyBindingRules: {
+        failedAttemptsConsumeBudget: true,
+        fencingEpochDistinctFromObservedVersion: true,
+        releaseExpectedVersionSource: 'OBSERVED_LEASE_VERSION',
+        bindAndReleaseUseDistinctTransactions: true,
+        idempotencyBindsTaskActorResourceLease: true,
+      },
+      exp: Date.now() + 600000,
+      expectedNegativeBoundaries: [{
+        scenarioId: 'DENY_WRONG_PRINCIPAL',
+        consumesAttempt: true,
+        authorization: 'INCLUDED_IN_GRANT_BUDGET',
+      }],
+      workerMcpProductionAuthority: 'DENY',
+    });
+    assert.equal(validated.ok, true);
+    const claims = {
+      purpose: 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1',
+      iss: verifier.S2_OWNER_CAPABILITY_ISSUER_B6,
+      suitePath: validated.plan.suitePath,
+      repositoryId: validated.plan.repositoryId,
+      pinnedMainSha: validated.plan.canonicalMainSha,
+      venue: validated.plan.venue,
+      capabilityId: 'cap-preconsume-001',
+      jti: 'jti-preconsume-001',
+      exp: validated.plan.exp,
+      operationPlanSha256: 'ab'.repeat(32),
+    };
+    const admission = verifier.admitB6NonConsumingCapability({ claims, plan: validated.plan });
+    assert.equal(admission.authorizesLifecycle, false);
+    assert.equal(admission.authorizesSql, false);
+    assert.equal(admission.consumed, false);
+    let revocationCalls = 0;
+    const pre = verifier.evaluateB6PreconsumptionChain({
+      claims,
+      expectation: {
+        b6OperationPlan: validated.plan,
+        b6LiveEligibility: true,
+        liveEligible: true,
+      },
+      nowMs: Date.now(),
+      revocation: {
+        isRevoked() {
+          revocationCalls += 1;
+          return { ok: true, revoked: false };
+        },
+      },
+    });
+    assert.equal(pre.ok, false);
+    assert.equal(pre.consumed, false);
+    assert.equal(pre.authorizesLifecycle, false);
+    assert.equal(pre.authorizesSql, false);
+    assert.ok(pre.checks.includes('CALLER_ELIGIBILITY_IGNORED'));
+    assert.ok(pre.reasons.includes('PLAN_DIGEST_MISMATCH'));
+    assert.ok(pre.reasons.includes('B6_LIVE_ELIGIBILITY=NO'));
+    assert.equal(revocationCalls, 1);
+    assert.equal(verifier.isGenuineConsumedB6Provenance({ authenticConsumedB6Grant: true }), false);
+    const source = readFileSync(join(__dirname, '../scripts/s2Tier3OwnerCapabilityVerifier.js'), 'utf8');
+    const verifyStart = source.indexOf('export function verifyS2Tier3OwnerCapabilityArtifact');
+    const verifyEnd = source.indexOf('export function runS2Tier3OwnerCapabilityVerifierCli');
+    const body = source.slice(verifyStart, verifyEnd);
+    const chainAt = body.indexOf('evaluateB6PreconsumptionChain(');
+    const consumeAt = body.indexOf('replay.consumeAtomic(');
+    const testOnlyAt = body.indexOf('TEST_ONLY_CANNOT_MINT_GENUINE_PROVENANCE');
+    assert.ok(chainAt > 0 && consumeAt > chainAt);
+    assert.ok(testOnlyAt > chainAt && testOnlyAt < consumeAt);
+  });
+
+  it('T21_T22_T29_purpose_authority_foreign_controller_and_inert_route_order', async () => {
+    const h = await import('../src/disposableOpsPilotDbHarness.js');
+    const exact = h.OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH;
+    h.resetB6HarnessLifecycleCounters();
+    const callerSql = await h.runB6InertProductionShapedRoute({
+      suitePath: exact,
+      purpose: h.OPS_PILOT_B6_CAPABILITY_PURPOSE,
+      authorizesRealSql: true,
+      spawnSyncFn() { return { status: 0, stdout: '', stderr: '' }; },
+      inertClientFactory: () => ({ async query() { return { rows: [] }; } }),
+    });
+    assert.equal(callerSql.ok, false);
+    assert.ok(callerSql.reasons.includes('CALLER_SQL_FLAG_FORBIDDEN'));
+    assert.equal(h.readB6HarnessLifecycleCounters().prepare, 0);
+
+    async function startedController(ticket, clock) {
+      const controller = h.createDisposableOpsPilotClusterController({
+        explicitNonProd: true,
+        ownerOneShotTicket: ticket,
+        clock,
+        spawnSyncFn: inertSpawner().spawnSyncFn,
+      }, { NODE_ENV: 'test' });
+      assert.equal((await controller.prepare()).ok, true);
+      assert.equal((await controller.start()).ok, true);
+      return controller;
+    }
+
+    const legacyClock = makeClock();
+    const legacyTicket = h.createInertOfflineOneShotTicketForTests({
+      proofClass: 'TEST_ONLY_INERT_ONESHOT_TICKET',
+      explicitNonProd: true,
+    }, { clock: legacyClock });
+    const legacyController = await startedController(legacyTicket, legacyClock);
+    const legacyToB6 = h.createLiveSuiteExecutionAuthority({
+      proofClass: h.LIVE_SUITE_EXECUTION_AUTHORITY_PROOF_CLASS,
+      ownedController: legacyController,
+      ownerOneShotTicket: legacyTicket,
+      suitePath: exact,
+      purpose: h.OPS_PILOT_B6_CAPABILITY_PURPOSE,
+      repositoryHeadSha: HEAD,
+      authorizesRealSql: true,
+    });
+    assert.equal(legacyToB6.ok, false);
+    assert.ok(legacyToB6.reasons.includes('LEGACY_AUTHORITY_CANNOT_BOOTSTRAP_B6'));
+    await legacyController.stop();
+    await legacyController.cleanup();
+
+    const b6Clock = makeClock();
+    const b6Ticket = h.createInertOfflineOneShotTicketForTests({
+      proofClass: 'TEST_ONLY_INERT_ONESHOT_TICKET',
+      explicitNonProd: true,
+      purpose: h.OPS_PILOT_B6_CAPABILITY_PURPOSE,
+      suitePath: exact,
+    }, { clock: b6Clock });
+    const b6Controller = await startedController(b6Ticket, b6Clock);
+    const b6ToLegacy = h.createLiveSuiteExecutionAuthority({
+      proofClass: h.LIVE_SUITE_EXECUTION_AUTHORITY_PROOF_CLASS,
+      ownedController: b6Controller,
+      ownerOneShotTicket: b6Ticket,
+      suitePath: h.OPS_PILOT_APPROVED_TEST_ACTIONS[0],
+      purpose: 'S2_SIMIN_HYPERV_LAB_OWNER_CAPABILITY_V1',
+      repositoryHeadSha: HEAD,
+    });
+    assert.equal(b6ToLegacy.ok, false);
+    assert.ok(b6ToLegacy.reasons.includes('B6_AUTHORITY_CANNOT_BOOTSTRAP_LEGACY'));
+
+    const otherClock = makeClock();
+    const otherTicket = h.createInertOfflineOneShotTicketForTests({
+      proofClass: 'TEST_ONLY_INERT_ONESHOT_TICKET',
+      explicitNonProd: true,
+      purpose: h.OPS_PILOT_B6_CAPABILITY_PURPOSE,
+      suitePath: exact,
+    }, { clock: otherClock });
+    const otherController = h.createDisposableOpsPilotClusterController({
+      explicitNonProd: true,
+      ownerOneShotTicket: otherTicket,
+      clock: otherClock,
+      spawnSyncFn: inertSpawner().spawnSyncFn,
+    }, { NODE_ENV: 'test' });
+    assert.equal((await otherController.prepare()).ok, true);
+    const foreign = h.createLiveSuiteExecutionAuthority({
+      proofClass: h.LIVE_SUITE_EXECUTION_AUTHORITY_PROOF_CLASS,
+      ownedController: otherController,
+      ownerOneShotTicket: b6Ticket,
+      suitePath: exact,
+      purpose: h.OPS_PILOT_B6_CAPABILITY_PURPOSE,
+      repositoryHeadSha: HEAD,
+    });
+    assert.equal(foreign.ok, false);
+    assert.ok(foreign.reasons.includes('FOREIGN_CONTROLLER'));
+    await b6Controller.stop();
+    await b6Controller.cleanup();
+    await otherController.stop();
+    await otherController.cleanup();
+
+    h.resetB6HarnessLifecycleCounters();
+    const closed = await h.runB6HarnessOwnedRoute({
+      suitePath: exact,
+      purpose: h.OPS_PILOT_B6_CAPABILITY_PURPOSE,
+      provenance: { authenticConsumedB6Grant: true },
+      plan: { attemptId: 'forged' },
+    });
+    assert.equal(closed.prepareInvocationCount, 0);
+    assert.equal(closed.startInvocationCount, 0);
+    assert.equal(closed.clientInvocationCount, 0);
+    assert.equal(closed.suiteInvocationCount, 0);
+    const ends = [];
+    const inert = await h.runB6InertProductionShapedRoute({
+      suitePath: exact,
+      purpose: h.OPS_PILOT_B6_CAPABILITY_PURPOSE,
+      repositoryHeadSha: HEAD,
+      clock: makeClock(),
+      spawnSyncFn: inertSpawner().spawnSyncFn,
+      stopFn: () => ({ status: 0 }),
+      inspectFn: () => ({ status: POSTMASTER_STATUS.STOPPED, reason: 'inert_stopped' }),
+      inertClientFactory: () => ({
+        async connect() {},
+        async query() { return { rowCount: 0, rows: [] }; },
+        async end() { ends.push('end'); },
+      }),
+      ownerInstruction: 'CANARY_SECRET_B6_QA008_DO_NOT_LEAK',
+    });
+    assert.equal(inert.suiteInvocationCount, 0);
+    assert.ok(inert.schemaInvocationCount > 0);
+    assert.ok(inert.stages.includes('PREPARE'));
+    assert.ok(inert.stages.includes('START'));
+    assert.ok(inert.stages.includes('ADMIN_CLIENT_POSTGRES'));
+    assert.ok(inert.stages.includes('PREAMBLE_ONLY'));
+    assert.ok(inert.stages.includes('CLOSE_STOP_CLEANUP'));
+    assert.ok(inert.stages.indexOf('PREPARE') < inert.stages.indexOf('START'));
+    assert.ok(inert.stages.indexOf('START') < inert.stages.indexOf('ADMIN_CLIENT_POSTGRES'));
+    assert.ok(inert.stages.indexOf('ADMIN_CLIENT_POSTGRES') < inert.stages.indexOf('PREAMBLE_ONLY'));
+    assert.ok(inert.stages.indexOf('PREAMBLE_ONLY') < inert.stages.indexOf('CLOSE_STOP_CLEANUP'));
+    assert.equal(inert.lifecycleObservation.source, 'LIFECYCLE_OWNER');
+    assert.equal(inert.lifecycleObservation.producer, 'BOUNDARY_OR_LIFECYCLE');
+    assert.equal(inert.lifecycleObservation.clientEndValidated, true);
+    assert.equal(inert.lifecycleObservation.stopValidated, true);
+    assert.equal(inert.lifecycleObservation.cleanupValidated, true);
+    assert.ok(inert.stages.includes('APPLY_SCHEMAS'));
+    assert.ok(inert.stages.indexOf('PREAMBLE_ONLY') < inert.stages.indexOf('DLP_PROOF_CLIENT'));
+    assert.ok(inert.stages.indexOf('DLP_PROOF_CLIENT') < inert.stages.indexOf('APPLY_SCHEMAS'));
+    assert.ok(inert.stages.indexOf('APPLY_SCHEMAS') < inert.stages.indexOf('CLOSE_STOP_CLEANUP'));
+    assert.equal(inert.suiteInvocationCount, 0);
+    assert.equal(inert.B6_REAL_SUITE_EXECUTED, 'NO');
+    assert.equal(inert.B6_REAL_SQL_PROVEN, 'NO');
+    assert.equal(inert.AUTHENTIC_LIVE_AGGREGATE_PASS_OBSERVED, 'NO');
+    assert.equal(JSON.stringify(inert).includes('CANARY_SECRET_B6_QA008_DO_NOT_LEAK'), false);
+    assert.ok(ends.length >= 1);
+    assert.equal(h.OPS_PILOT_APPROVED_TEST_ACTIONS.length, 2);
+  });
+});
+
+
+it('IA01_LIVE_mode_requires_verifier_capability_not_inert_ticket', async () => {
+  const {
+    runB6HarnessOwnedRoute,
+    OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH,
+    OPS_PILOT_B6_CAPABILITY_PURPOSE,
+    createLiveCapabilityGatedOneShotTicket,
+  } = await import('../src/disposableOpsPilotDbHarness.js');
+  const denied = createLiveCapabilityGatedOneShotTicket({
+    proofClass: 'LIVE_CAPABILITY_GATED_ONESHOT_TICKET',
+    suitePath: OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH,
+    purpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,
+  });
+  assert.equal(denied.ok, false);
+  assert.match(String((denied.reasons || []).join(' ')), /VERIFIER|FORGED|CAPABILITY|TICKET/);
+  const publicClosed = await runB6HarnessOwnedRoute({
+    suitePath: OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH,
+    purpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,
+  });
+  assert.equal(publicClosed.ok, false);
+  assert.equal(publicClosed.invoked, false);
+});

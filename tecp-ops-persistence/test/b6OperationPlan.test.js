@@ -116,5 +116,9 @@ describe('b6OperationPlan offline contract', () => {
       }).reasons.includes('FAILED_ATTEMPTS_MUST_COUNT'),
       true,
     );
+    assert.equal(
+      validateB6OperationPlan({ ...basePlan(), workerMcpProductionAuthority: 'ALLOW' }).reasons.includes('WORKER_MCP_MUST_DENY'),
+      true,
+    );
   });
 });

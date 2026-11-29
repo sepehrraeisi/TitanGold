@@ -343,6 +343,100 @@ function outcomeDecision(outcome) {
   return B6_BOUNDARY_DECISIONS.DENY_DEFAULT_FAIL_CLOSED;
 }
 
+export async function enforceFinalPreCommitCheckpoint(session, registries, jti, plan) {
+  const revoked = await awaitRegistry(registries.isRevoked(jti, registryScope(plan)));
+  if (!revoked.ok) return { ok: false, code: 'DENY_STOP_OR_REVOCATION' };
+  const stop = assertB6SessionSecurityCheckpoint(session);
+  if (!stop.ok) return { ok: false, code: 'DENY_STOP_OR_REVOCATION' };
+  if (plan && Number.isSafeInteger(stop.now) && plan.exp <= stop.now) {
+    return { ok: false, code: 'DENY_STOP_OR_REVOCATION' };
+  }
+  const identity = getB6SessionIdentity(session);
+  if (
+    identity
+    && Number.isSafeInteger(identity.expiry)
+    && Number.isSafeInteger(stop.now)
+    && identity.expiry <= stop.now
+  ) {
+    return { ok: false, code: 'DENY_STOP_OR_REVOCATION' };
+  }
+  return { ok: true, now: stop.now };
+}
+
+async function observeB6CommitIdentities(client, captured) {
+  if (!captured) {
+    return {
+      presentation: 'UNAVAILABLE',
+      task: 'UNAVAILABLE',
+      claim: 'UNAVAILABLE',
+      lease: 'UNAVAILABLE',
+      audit: 'UNAVAILABLE',
+      evidence: 'UNAVAILABLE',
+    };
+  }
+  const presentation = await readOnlyRowObservation(
+    client,
+    'SELECT 1 AS present FROM tecp_ops_authority_jti_presentation WHERE jti = $1',
+    [captured.presentationId],
+  );
+  const task = await readOnlyRowObservation(
+    client,
+    'SELECT 1 AS present FROM dlp_task WHERE task_id = $1',
+    [captured.taskId],
+  );
+  const claim = await readOnlyRowObservation(
+    client,
+    'SELECT 1 AS present FROM dlp_task_claim WHERE claim_key = $1',
+    [captured.claimKey],
+  );
+  const lease = await readOnlyRowObservation(
+    client,
+    'SELECT fencing_epoch, version FROM dlp_write_lease WHERE lease_key = $1',
+    [captured.leaseKey],
+  );
+  const audit = await readOnlyRowObservation(
+    client,
+    'SELECT 1 AS present FROM dlp_audit_event WHERE event_id = $1 AND idempotency_key = $2',
+    [captured.auditEventId, captured.auditIdempotencyKey],
+  );
+  const evidence = await readOnlyRowObservation(
+    client,
+    'SELECT 1 AS present FROM dlp_evidence_fact WHERE evidence_id = $1 AND idempotency_key = $2',
+    [captured.evidenceId, captured.evidenceIdempotencyKey],
+  );
+  return { presentation, task, claim, lease, audit, evidence };
+}
+
+export function classifyB6IdentityReconciliation(observation) {
+  const rows = observation?.observed;
+  if (!rows || typeof rows !== 'object') {
+    return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
+  }
+  const states = Object.values(rows);
+  if (states.length === 0 || states.some((state) => state === 'UNAVAILABLE')) {
+    return observation.workCompleted === true
+      ? B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN
+      : B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED;
+  }
+  const taskOnly = rows.task === 'PRESENT'
+    && ['presentation', 'claim', 'lease', 'audit', 'evidence'].every((key) => rows[key] === 'ABSENT');
+  if (taskOnly) return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  const allAbsent = states.every((state) => state === 'ABSENT');
+  const allPresent = states.every((state) => state === 'PRESENT');
+  if (allAbsent && observation.workCompleted !== true) return B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED;
+  if (
+    allPresent
+    && observation.helperReturned === true
+    && observation.workCompleted === true
+    && observation.baselineAllAbsent === true
+  ) {
+    return B6_COMMIT_OUTCOMES.COMMITTED;
+  }
+  if (!allAbsent && !allPresent) return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  if (observation.workCompleted === true && !allPresent) return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
+}
+
 async function executeCanonicalMutationSequence(spec) {
   const {
     session,
@@ -430,14 +524,33 @@ async function executeCanonicalMutationSequence(spec) {
   let workCompleted = false;
   let helperReturned = false;
   let returnedIds = null;
+  let capturedIdentity = null;
+  let baselineAllAbsent = false;
   try {
     const value = await withOwnedWriteLeaseTransaction(client, async () => {
       const innerStop = assertB6SessionSecurityCheckpoint(session);
       if (!innerStop.ok) throw codedFailure('DENY_STOP_OR_REVOCATION');
+      const bindInput = internalBindInput(plan, request, identity, admission.attemptNumber);
+      const auditInput = internalAuditInput(plan, request, action, admission.attemptNumber);
+      const evidenceInput = internalEvidenceInput(plan, request, action, admission.attemptNumber);
+      capturedIdentity = Object.freeze({
+        presentationId: jti,
+        taskId: request.taskId,
+        claimKey: action === 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT' ? prior.claimId : bindInput.claimKey,
+        leaseKey: action === 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT' ? prior.leaseId : bindInput.leaseKey,
+        fencingEpoch: action === 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT' ? prior.fencingEpoch : null,
+        observedLeaseVersion: action === 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT' ? prior.observedLeaseVersion : null,
+        auditEventId: auditInput.eventId,
+        auditIdempotencyKey: auditInput.idempotencyKey,
+        evidenceId: evidenceInput.evidenceId,
+        evidenceIdempotencyKey: evidenceInput.idempotencyKey,
+      });
+      const baseline = await observeB6CommitIdentities(client, capturedIdentity);
+      baselineAllAbsent = Object.values(baseline).every((state) => state === 'ABSENT');
       if (action === 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT') {
         const bind = await bindTaskClaimLeaseInTransaction(
           client,
-          internalBindInput(plan, request, identity, admission.attemptNumber),
+          bindInput,
         );
         if (!bind || bind.ok !== true) throw codedFailure('DENY_ROLLBACK');
         const ids = idsFromBindResult(bind, request);
@@ -489,20 +602,12 @@ async function executeCanonicalMutationSequence(spec) {
         });
         if (!released || released.ok !== true) throw codedFailure('DENY_ROLLBACK');
       }
-      const audit = await appendAuditEventInTransaction(
-        client,
-        internalAuditInput(plan, request, action, admission.attemptNumber),
-      );
+      const audit = await appendAuditEventInTransaction(client, auditInput);
       if (!audit || audit.ok !== true) throw codedFailure('DENY_ROLLBACK');
-      const evidence = await appendEvidenceInTransaction(
-        client,
-        internalEvidenceInput(plan, request, action, admission.attemptNumber),
-      );
+      const evidence = await appendEvidenceInTransaction(client, evidenceInput);
       if (!evidence || evidence.ok !== true) throw codedFailure('DENY_ROLLBACK');
-      const preStop = assertB6SessionSecurityCheckpoint(session);
-      if (!preStop.ok) throw codedFailure('DENY_STOP_OR_REVOCATION');
-      const preRevoked = await awaitRegistry(registries.isRevoked(jti, registryScope(plan)));
-      if (!preRevoked.ok) throw codedFailure('DENY_STOP_OR_REVOCATION');
+      const finalGate = await enforceFinalPreCommitCheckpoint(session, registries, jti, plan);
+      if (!finalGate.ok) throw codedFailure(finalGate.code || 'DENY_STOP_OR_REVOCATION');
       workCompleted = true;
       return returnedIds || Object.freeze({ released: true });
     });
@@ -578,15 +683,21 @@ async function executeCanonicalMutationSequence(spec) {
     });
   } catch (error) {
     invalidateContextsForTransaction(txnHandle);
-    const readOnlyObservation = await readOnlyRowObservation(
-      client,
-      'SELECT 1 AS present FROM dlp_task WHERE task_id = $1',
-      [request.taskId],
-    );
-    const outcome = classifyB6CommitOutcome({
+    const observed = await observeB6CommitIdentities(client, capturedIdentity || {
+      presentationId: 'unobserved',
+      taskId: request.taskId,
+      claimKey: 'unobserved',
+      leaseKey: 'unobserved',
+      auditEventId: 'unobserved',
+      auditIdempotencyKey: 'unobserved',
+      evidenceId: 'unobserved',
+      evidenceIdempotencyKey: 'unobserved',
+    });
+    const outcome = classifyB6IdentityReconciliation({
       helperReturned,
       workCompleted,
-      readOnlyObservation,
+      observed,
+      baselineAllAbsent: baselineAllAbsent === true,
     });
     if (
       outcome === B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN
@@ -692,10 +803,10 @@ function refuseSkip(options, flag, decision) {
   return null;
 }
 
-function createInertNonAuthenticClient() {
+function createInertNonAuthenticClient(profile = 'ALL_ABSENT') {
   const calls = [];
   const client = {
-    async query(sql, params) {
+    async query(sql) {
       const text = String(sql || '');
       calls.push(text.split('\n', 1)[0].slice(0, 80));
       if (text.startsWith('SAVEPOINT ')) {
@@ -710,7 +821,22 @@ function createInertNonAuthenticClient() {
       if (text.includes('current_setting')) {
         return { rowCount: 1, rows: [{ owner: 'TECP_DLP_WRITE_LEASE_TXN_OWNER_V1' }] };
       }
-      if (text.includes('FROM dlp_task WHERE task_id')) {
+      if (profile === 'UNAVAILABLE' && text.startsWith('SELECT ')) {
+        const error = new Error('INERT_OBSERVATION_UNAVAILABLE');
+        error.code = 'INERT_SQL';
+        throw error;
+      }
+      if (
+        text.includes('FROM tecp_ops_authority_jti_presentation')
+        || text.includes('FROM dlp_task_claim')
+        || text.includes('FROM dlp_write_lease')
+        || text.includes('FROM dlp_audit_event')
+        || text.includes('FROM dlp_evidence_fact')
+        || text.includes('FROM dlp_task WHERE task_id')
+      ) {
+        if (profile === 'TASK_ONLY_PRESENT' && text.includes('FROM dlp_task WHERE task_id')) {
+          return { rowCount: 1, rows: [{ present: 1 }] };
+        }
         return { rowCount: 0, rows: [] };
       }
       const error = new Error('INERT_SQL_NOT_POSTGRES');
@@ -789,7 +915,11 @@ export function createTestOnlyB6DispatchDouble(options = {}) {
             audience: 'TEST_ONLY',
           });
         }
-        const inert = createInertNonAuthenticClient();
+        const inert = createInertNonAuthenticClient(
+          options.taskExistenceOnly === true
+            ? 'TASK_ONLY_PRESENT'
+            : (options.observationUnavailable === true ? 'UNAVAILABLE' : 'ALL_ABSENT'),
+        );
         const sequence = await executeCanonicalMutationSequence({
           session,
           request,

@@ -8,13 +8,19 @@
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { existsSync, readFileSync as readFsSync } from 'node:fs';
 import { userInfo } from 'node:os';
-import { basename, join as pathJoin, resolve } from 'node:path';
+import { basename, dirname, join as pathJoin, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
   createDurableLiveOwnerReplayRegistry,
   LIVE_OWNER_JTI_CLAIM_OUTCOMES,
 } from '../src/liveOwnerCapabilityReplayLedger.js';
+
+import {
+  computeOperationPlanSha256,
+  validateB6OperationPlan,
+} from '../src/b6OperationPlan.js';
+import { sanitizeCliTransportBoundary } from '../src/sanitizedOperationalEvidence.js';
 
 import {
   OPS_PILOT_APPROVED_TEST_ACTIONS,
@@ -379,7 +385,25 @@ function validateClaimShape(claims, expectation = {}) {
   if (claims.kind !== S2_OWNER_CAPABILITY_KIND) return 'WRONG_KIND';
   if (claims.repositoryId !== S2_OWNER_CAPABILITY_REPOSITORY_ID) return 'WRONG_REPOSITORY';
   const expectPurpose = expectation.purpose || null;
-  if (expectPurpose === S2_OWNER_CAPABILITY_PURPOSE_SIMIN) {
+  if (claims.purpose === S2_OWNER_CAPABILITY_PURPOSE_B6 || expectPurpose === S2_OWNER_CAPABILITY_PURPOSE_B6) {
+    if (expectPurpose && expectPurpose !== S2_OWNER_CAPABILITY_PURPOSE_B6) return 'WRONG_PURPOSE';
+    if (claims.purpose !== S2_OWNER_CAPABILITY_PURPOSE_B6) return 'WRONG_PURPOSE';
+    if (claims.iss !== S2_OWNER_CAPABILITY_ISSUER_B6) return 'MALFORMED';
+    if (claims.venue !== S2_OWNER_CAPABILITY_VENUE_SIMIN) return 'WRONG_VENUE';
+    if (expectation.venue && expectation.venue !== claims.venue) return 'WRONG_VENUE';
+    if (!/^[0-9a-f]{64}$/.test(String(claims.operationPlanSha256 || ''))) return 'MALFORMED';
+    const b6Suite = normalizeB6ApprovedSuitePath(claims.suitePath);
+    if (!b6Suite) return 'WRONG_SUITE';
+    if (expectation.suitePath && expectation.suitePath !== b6Suite) return 'WRONG_SUITE';
+    if (!/^[0-9a-f]{40}$/.test(String(claims.pinnedMainSha || ''))) return 'WRONG_SHA';
+    if (expectation.pinnedMainSha && claims.pinnedMainSha !== expectation.pinnedMainSha) {
+      return 'WRONG_SHA';
+    }
+    if (expectation.operationPlanSha256
+      && expectation.operationPlanSha256 !== claims.operationPlanSha256) {
+      return 'WRONG_CAPABILITY_ID';
+    }
+  } else if (expectPurpose === S2_OWNER_CAPABILITY_PURPOSE_SIMIN) {
     if (claims.purpose === S2_OWNER_CAPABILITY_PURPOSE_WSL_LEGACY) {
       return 'LEGACY_WSL_PURPOSE_FOR_SIMIN';
     }
@@ -402,9 +426,11 @@ function validateClaimShape(claims, expectation = {}) {
     if (normalizeB6ApprovedSuitePath(claims.suitePath)) return 'WRONG_SUITE';
     if (claims.iss !== S2_OWNER_CAPABILITY_ISSUER) return 'MALFORMED';
   }
-  const suite = normalizeApprovedSuitePath(claims.suitePath);
-  if (!suite) return 'WRONG_SUITE';
-  if (expectation.suitePath && expectation.suitePath !== suite) return 'WRONG_SUITE';
+  if (claims.purpose !== S2_OWNER_CAPABILITY_PURPOSE_B6) {
+    const suite = normalizeApprovedSuitePath(claims.suitePath);
+    if (!suite) return 'WRONG_SUITE';
+    if (expectation.suitePath && expectation.suitePath !== suite) return 'WRONG_SUITE';
+  }
   if (!isNonEmptyString(claims.capabilityId)) return 'WRONG_CAPABILITY_ID';
   if (!isNonEmptyString(claims.kid) || !isNonEmptyString(claims.jti) || !isNonEmptyString(claims.iss)) {
     return 'MALFORMED';
@@ -415,24 +441,7 @@ function validateClaimShape(claims, expectation = {}) {
   if (expectation.capabilityId && expectation.capabilityId !== claims.capabilityId) {
     return 'WRONG_CAPABILITY_ID';
   }
-
-  if (claims.purpose === S2_OWNER_CAPABILITY_PURPOSE_B6) {
-    if (expectPurpose && expectPurpose !== S2_OWNER_CAPABILITY_PURPOSE_B6) return 'WRONG_PURPOSE';
-    if (claims.iss !== S2_OWNER_CAPABILITY_ISSUER_B6) return 'MALFORMED';
-    if (claims.venue !== S2_OWNER_CAPABILITY_VENUE_SIMIN) return 'WRONG_VENUE';
-    if (!/^[0-9a-f]{64}$/.test(String(claims.operationPlanSha256 || ''))) return 'MALFORMED';
-    const b6Suite = normalizeB6ApprovedSuitePath(claims.suitePath);
-    if (!b6Suite) return 'WRONG_SUITE';
-    if (expectation.suitePath && expectation.suitePath !== b6Suite) return 'WRONG_SUITE';
-    if (!/^[0-9a-f]{40}$/.test(String(claims.pinnedMainSha || ''))) return 'WRONG_SHA';
-    if (expectation.pinnedMainSha && claims.pinnedMainSha !== expectation.pinnedMainSha) {
-      return 'WRONG_SHA';
-    }
-    if (expectation.operationPlanSha256
-      && expectation.operationPlanSha256 !== claims.operationPlanSha256) {
-      return 'WRONG_CAPABILITY_ID';
-    }
-  } else if (normalizeB6ApprovedSuitePath(claims.suitePath)) {
+  if (claims.purpose !== S2_OWNER_CAPABILITY_PURPOSE_B6 && normalizeB6ApprovedSuitePath(claims.suitePath)) {
     return 'WRONG_PURPOSE';
   }
   return null;
@@ -607,20 +616,41 @@ export function verifyS2Tier3OwnerCapabilityArtifact(token, expectation = {}, de
 
   let b6Admission = null;
   if (claims.purpose === S2_OWNER_CAPABILITY_PURPOSE_B6) {
-    b6Admission = admitB6NonConsumingCapability({
+    const pre = evaluateB6PreconsumptionChain({
       claims,
-      plan: expectation && expectation.b6OperationPlan,
+      expectation,
+      nowMs,
+      revocation,
     });
-    if (!b6Admission.ok) {
-      return deny(S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_DEFAULT_FAIL_CLOSED, b6Admission.reasons, {
+    if (!pre.ok) {
+      return deny(
+        pre.decision || S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_LIVE_SPAWN_INELIGIBLE,
+        pre.reasons,
+        {
+          authorizesLifecycle: false,
+          authorizesSql: false,
+          consumed: false,
+          consumeAttempted: false,
+          preconsumptionChecks: pre.checks,
+        },
+      );
+    }
+    if (isExplicitTestOnlyVerifierDeps(deps)) {
+      return deny(S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_LIVE_SPAWN_INELIGIBLE, [
+        'TEST_ONLY_CANNOT_MINT_GENUINE_PROVENANCE',
+        'ZERO_CONSUME',
+      ], {
         authorizesLifecycle: false,
         authorizesSql: false,
         consumed: false,
+        consumeAttempted: false,
+        preconsumptionChecks: pre.checks,
       });
     }
+    b6Admission = pre.admission;
   }
 
-  // Durable atomic consume only after authentic signature + required claims.
+  // Durable atomic consume only after the B6 chain above, or for legacy purposes.
   if (hasAtomicConsume) {
     let claim;
     try {
@@ -999,6 +1029,143 @@ export function runS2Tier3OwnerCapabilityVerifierCli(argv = process.argv, deps =
 
 
 
+const B6_RULE02_ELIGIBILITY_NO = '**TECP_OPS_PILOT_001_S2_B6_LIVE_ELIGIBILITY = NO**';
+const B6_RULE02_ELIGIBILITY_YES = '**TECP_OPS_PILOT_001_S2_B6_LIVE_ELIGIBILITY = YES**';
+
+function b6Rule02Path() {
+  return resolve(dirname(VERIFIER_MODULE_PATH), '../../.cursor/rules/titangold-current-active-work.mdc');
+}
+
+/**
+ * Read the canonical Rule02 file. Caller text, booleans, and expectation
+ * objects are not governance facts.
+ */
+export function readActualB6Rule02Governance() {
+  const filePath = b6Rule02Path();
+  if (!existsSync(filePath)) {
+    return Object.freeze({ ok: false, reasons: Object.freeze(['RULE02_UNREADABLE']) });
+  }
+  let text;
+  try {
+    text = readFsSync(filePath, 'utf8');
+  } catch {
+    return Object.freeze({ ok: false, reasons: Object.freeze(['RULE02_UNREADABLE']) });
+  }
+  const digest = createHash('sha256').update(text, 'utf8').digest('hex');
+  const blob = createHash('sha1').update(text, 'utf8').digest('hex');
+  const fileYes = text.includes(B6_RULE02_ELIGIBILITY_YES);
+  const fileNo = text.includes(B6_RULE02_ELIGIBILITY_NO);
+  const constantOpen = OPS_PILOT_B6_LIVE_ELIGIBILITY === true;
+  const effectiveLiveEligibility = constantOpen === true && fileYes === true && fileNo === false;
+  return Object.freeze({
+    ok: true,
+    digest,
+    blob,
+    fileYes,
+    fileNo,
+    constantOpen,
+    effectiveLiveEligibility,
+    source: 'CANONICAL_RULE02_FILE',
+  });
+}
+
+/**
+ * Full B6 preconsumption chain. Structural admission stays non-authorizing.
+ * A false result never consumes.
+ */
+export function evaluateB6PreconsumptionChain(input = {}) {
+  const checks = [];
+  const fail = (reasons, decision = S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_LIVE_SPAWN_INELIGIBLE) => Object.freeze({
+    ok: false,
+    decision,
+    reasons: Object.freeze([...new Set(reasons)]),
+    checks: Object.freeze([...checks]),
+    admission: null,
+    consumed: false,
+    authorizesLifecycle: false,
+    authorizesSql: false,
+  });
+  checks.push('ENTRYPOINT_VERIFY');
+  checks.push('SIGNATURE_TRUST_ALREADY_VERIFIED');
+  const claims = input.claims;
+  const expectation = isPlainObject(input.expectation) ? input.expectation : {};
+  const admission = admitB6NonConsumingCapability({
+    claims,
+    plan: expectation.b6OperationPlan,
+  });
+  checks.push('STRUCTURAL_ADMISSION_NONAUTHORIZING');
+  checks.push('PURPOSE_SUITE_REPO_VENUE_MAIN');
+  if (
+    !admission.ok
+    || admission.authorizesLifecycle !== false
+    || admission.authorizesSql !== false
+    || admission.consumed !== false
+  ) {
+    return fail(admission.reasons || ['ADMISSION_DENIED']);
+  }
+  const governance = readActualB6Rule02Governance();
+  checks.push('RULE02_READ');
+  if (!governance.ok) return fail(governance.reasons || ['RULE02_UNREADABLE']);
+  checks.push('EFFECTIVE_ELIGIBILITY');
+  if (expectation.b6LiveEligibility === true || expectation.liveEligible === true) {
+    checks.push('CALLER_ELIGIBILITY_IGNORED');
+  }
+  const reasons = [];
+  const validated = validateB6OperationPlan(expectation.b6OperationPlan, { nowMs: input.nowMs });
+  checks.push('STRICT_PLAN_VALIDATE');
+  if (!validated.ok) {
+    reasons.push(...(validated.reasons || ['PLAN_INVALID']));
+  } else {
+    const computed = computeOperationPlanSha256(validated.plan);
+    checks.push('CANONICAL_PLAN_DIGEST');
+    if (computed !== claims.operationPlanSha256) reasons.push('PLAN_DIGEST_MISMATCH');
+    const plan = validated.plan;
+    if (plan.rule02Digest !== governance.digest || plan.rule02Blob !== governance.blob) {
+      reasons.push('PLAN_GOVERNANCE_DIGEST');
+    }
+    if (
+      plan.repositoryId !== claims.repositoryId
+      || plan.canonicalMainSha !== claims.pinnedMainSha
+      || plan.venue !== claims.venue
+      || plan.suitePath !== admission.snapshot.suitePath
+      || plan.attemptId !== expectation.b6OperationPlan.attemptId
+    ) {
+      reasons.push('GRANT_PLAN_ATTEMPT_BINDING');
+    }
+    checks.push('GRANT_PLAN_EXPIRY');
+    if (!(plan.exp <= claims.exp)) reasons.push('PLAN_EXPIRES_AFTER_GRANT');
+    if (!(input.nowMs < claims.exp) || !(input.nowMs < plan.exp)) reasons.push('EXPIRED');
+  }
+  const revocation = input.revocation;
+  const rev = revocation && typeof revocation.isRevoked === 'function'
+    ? revocation.isRevoked(claims.jti)
+    : { ok: false, unavailable: true };
+  checks.push('REVOCATION_TRUST');
+  if (!rev || rev.unavailable === true || rev.ok === false) reasons.push('REVOCATION_EVIDENCE_UNAVAILABLE');
+  else if (rev.revoked === true) reasons.push('REVOKED');
+  const fresh = readActualB6Rule02Governance();
+  checks.push('FRESHNESS_IMMEDIATE');
+  if (!fresh.ok || fresh.digest !== governance.digest || fresh.blob !== governance.blob) {
+    reasons.push('FRESHNESS_GOVERNANCE_CHANGED');
+  }
+  if (!(input.nowMs < claims.exp)) reasons.push('FRESHNESS_EXPIRED');
+  if (fresh.effectiveLiveEligibility !== true || OPS_PILOT_B6_LIVE_ELIGIBILITY !== true) {
+    reasons.push('B6_LIVE_ELIGIBILITY=NO');
+    reasons.push('RULE02_B6_NO');
+  }
+  if (reasons.length > 0) return fail(reasons);
+  return Object.freeze({
+    ok: true,
+    decision: 'PRECONSUMPTION_READY',
+    reasons: Object.freeze(['PRECONSUMPTION_COMPLETE']),
+    checks: Object.freeze([...checks]),
+    admission,
+    consumed: false,
+    authorizesLifecycle: false,
+    authorizesSql: false,
+  });
+}
+
 /**
  * Non-consuming B6 admission. The result never authorizes lifecycle or SQL
  * and is not genuine consumed provenance.
@@ -1096,6 +1263,10 @@ function mintGenuineConsumedB6Provenance(verified, claims, admission) {
   if (classifyB6ConsumptionTrust(trustClass, true) !== 'GENUINE_ELIGIBLE') {
     return { ok: false, reason: 'PERMANENTLY_NON_AUTHENTIC' };
   }
+  const governance = readActualB6Rule02Governance();
+  if (!governance.ok || governance.effectiveLiveEligibility !== true || OPS_PILOT_B6_LIVE_ELIGIBILITY !== true) {
+    return { ok: false, reason: 'B6_LIVE_ELIGIBILITY=NO' };
+  }
   if (!admission || admission.ok !== true || admission.consumed !== false || !admission.snapshot) {
     return { ok: false, reason: 'NONCONSUMING_ADMISSION_REQUIRED' };
   }
@@ -1190,13 +1361,22 @@ export function evaluateB6CapabilityLiveEligibilityFromGovernance() {
 
 if (isDirectVerifierCliEntrypoint()) {
   const result = runS2Tier3OwnerCapabilityVerifierCli(process.argv, {});
-  process.stdout.write(`${JSON.stringify({
-    ok: result.ok,
+  const safe = sanitizeCliTransportBoundary({
+    ok: result.ok === true,
     decision: result.decision,
     reasons: result.reasons,
+    cliExitCode: result.ok ? 0 : 1,
+    transportClassification: 'OFFLINE_CLI',
+    observedSqlExecution: false,
+  });
+  process.stdout.write(`${JSON.stringify({
+    ok: safe.ok === true,
+    decision: safe.decision,
+    reasons: safe.reasons || [],
     operationalIssuanceEnabled: OPERATIONAL_ISSUANCE_ENABLED,
     approvedSuites: OPS_PILOT_APPROVED_TEST_ACTIONS,
     testModeEnabled: false,
+    redactionFinding: safe.redactionFinding,
   })}\n`);
   process.exitCode = result.ok ? 0 : 1;
 }
