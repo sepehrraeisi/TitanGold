@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   B6_OPERATION_PLAN_DECISIONS,
-  B6_PERMITTED_ACTIONS,
   assertPlanDigestBinding,
   computeOperationPlanSha256,
   encodeB6OperationId,
@@ -29,33 +28,44 @@ const basePlan = () => ({
   exp: Date.now() + 600_000,
   expectedNegativeBoundaries: ['DENY_WRONG_PRINCIPAL'],
   workerMcpProductionAuthority: 'DENY',
-
 });
 
 describe('b6OperationPlan offline contract', () => {
   it('T23 validates canonical plan and digest binding', () => {
-    const v = validateB6OperationPlan(basePlan());
-    assert.equal(v.ok, true);
-    const digest = v.operationPlanSha256;
+    const validated = validateB6OperationPlan(basePlan());
+    assert.equal(validated.ok, true);
+    const digest = validated.operationPlanSha256;
     assert.match(digest, /^[0-9a-f]{64}$/);
-    assert.equal(computeOperationPlanSha256(v.plan), digest);
-    const bind = assertPlanDigestBinding(v.plan, digest);
-    assert.equal(bind.ok, true);
-    const bad = assertPlanDigestBinding(v.plan, '0'.repeat(64));
-    assert.equal(bad.ok, false);
+    assert.equal(computeOperationPlanSha256(validated.plan), digest);
+    assert.equal(assertPlanDigestBinding(validated.plan, digest).ok, true);
+    assert.equal(assertPlanDigestBinding(validated.plan, '0'.repeat(64)).ok, false);
+    assert.throws(() => { validated.plan.taskScope.push('extra-task'); });
+    assert.throws(() => { validated.plan.exp = 1; });
   });
 
-  it('rejects unknown fields and unsupported actions', () => {
-    const p = { ...basePlan(), extra: true };
-    assert.equal(validateB6OperationPlan(p).decision, B6_OPERATION_PLAN_DECISIONS.DENY_UNKNOWN_FIELD);
-    const p2 = { ...basePlan(), permittedOperations: ['EVIL'] };
-    assert.equal(validateB6OperationPlan(p2).decision, B6_OPERATION_PLAN_DECISIONS.DENY_UNSUPPORTED_ACTION);
+  it('T23 rejects unknown fields, suffix suite paths, and unsupported actions', () => {
+    assert.equal(
+      validateB6OperationPlan({ ...basePlan(), extra: true }).decision,
+      B6_OPERATION_PLAN_DECISIONS.DENY_UNKNOWN_FIELD,
+    );
+    assert.equal(
+      validateB6OperationPlan({ ...basePlan(), permittedOperations: ['EVIL'] }).decision,
+      B6_OPERATION_PLAN_DECISIONS.DENY_UNSUPPORTED_ACTION,
+    );
+    assert.equal(
+      validateB6OperationPlan({
+        ...basePlan(),
+        suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js.suffix',
+      }).decision,
+      B6_OPERATION_PLAN_DECISIONS.DENY_SCOPE_EXPANSION,
+    );
   });
 
-  it('encodeB6OperationId is deterministic', () => {
-    const a = encodeB6OperationId(['BIND', 'task-b6-1']);
-    const b = encodeB6OperationId(['BIND', 'task-b6-1']);
-    assert.equal(a, b);
-    assert.match(a, /^b6op1_/);
+  it('encodeB6OperationId is deterministic and length-prefixed', () => {
+    const left = encodeB6OperationId(['BIND', 'task-b6-1']);
+    const right = encodeB6OperationId(['BIND', 'task-b6-1']);
+    assert.equal(left, right);
+    assert.match(left, /^b6op1_/);
+    assert.notEqual(encodeB6OperationId(['AB', 'C']), encodeB6OperationId(['A', 'BC']));
   });
 });

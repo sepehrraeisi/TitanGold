@@ -2540,4 +2540,61 @@ describe('S2 B6 purpose-scoped routing regressions', () => {
     );
     assert.equal(h.normalizeB6ApprovedSuitePath('wrong/path.test.js'), null);
   });
+
+  it('T22_T30_T31 exact B6 path, both-ways purpose, and zero lifecycle calls', async () => {
+    const h = await import('../src/disposableOpsPilotDbHarness.js');
+    h.resetB6HarnessLifecycleCounters();
+    const exact = h.OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH;
+    assert.equal(h.OPS_PILOT_APPROVED_TEST_ACTIONS.length, 2);
+    assert.equal(h.normalizeB6ApprovedSuitePath(exact + '.suffix'), null);
+    assert.equal(h.normalizeB6ApprovedSuitePath('nested/' + exact), null);
+    assert.equal(h.normalizeB6ApprovedSuitePath(exact), exact);
+    assert.equal(
+      h.resolveOwnerRunnerSuiteAdmission(exact, { purpose: h.OPS_PILOT_B6_CAPABILITY_PURPOSE }).ok,
+      true,
+    );
+    assert.equal(
+      h.resolveOwnerRunnerSuiteAdmission(exact, { purpose: 'S2_SIMIN_HYPERV_LAB_OWNER_CAPABILITY_V1' }).ok,
+      false,
+    );
+    assert.equal(
+      h.resolveOwnerRunnerSuiteAdmission(h.OPS_PILOT_APPROVED_TEST_ACTIONS[0], {
+        purpose: h.OPS_PILOT_B6_CAPABILITY_PURPOSE,
+      }).ok,
+      false,
+    );
+    const legacy = h.resolveOwnerRunnerSuiteAdmission(h.OPS_PILOT_APPROVED_TEST_ACTIONS[0], {});
+    assert.equal(legacy.ok, true);
+    assert.equal(legacy.b6PurposeScopedRoute, false);
+    const before = h.readB6HarnessLifecycleCounters();
+    const closed = await h.runB6HarnessOwnedRoute({
+      suitePath: exact,
+      purpose: h.OPS_PILOT_B6_CAPABILITY_PURPOSE,
+    });
+    const after = h.readB6HarnessLifecycleCounters();
+    assert.equal(closed.ok, false);
+    assert.equal(closed.prepareInvocationCount, 0);
+    assert.equal(closed.startInvocationCount, 0);
+    assert.equal(closed.clientInvocationCount, 0);
+    assert.equal(closed.futureRouteImplemented, true);
+    assert.equal(before.prepare, after.prepare);
+    assert.equal(before.start, after.start);
+    assert.equal(before.client, after.client);
+    assert.ok(closed.futureRouteSteps.includes('PREPARE'));
+    assert.ok(closed.futureRouteSteps.includes('OWNED_CLIENT'));
+    assert.ok(closed.futureRouteSteps.includes('SUITE_EXECUTOR'));
+    const runner = await import('../scripts/ownerControlledTier3LocalRunner.js');
+    const invoked = await runner.invokeOwnerControlledTier3LocalRunner({
+      suitePath: exact,
+      purpose: h.OPS_PILOT_B6_CAPABILITY_PURPOSE,
+      mode: 'LIVE_CAPABILITY_GATED_EXECUTE',
+      ownerInstruction: 'CANARY_SECRET_B6_QA008_DO_NOT_LEAK',
+    }, { env: {} });
+    assert.equal(invoked.ok, false);
+    assert.equal(invoked.postgresActions || 0, 0);
+    assert.equal(invoked.prepareInvocationCount || 0, 0);
+    assert.equal(invoked.startInvocationCount || 0, 0);
+    assert.equal(invoked.clientInvocationCount || 0, 0);
+    assert.equal(JSON.stringify(invoked).includes('CANARY_SECRET_B6_QA008_DO_NOT_LEAK'), false);
+  });
 });

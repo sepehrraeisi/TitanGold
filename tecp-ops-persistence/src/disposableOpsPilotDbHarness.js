@@ -608,15 +608,24 @@ export function evaluateOwnerControlledLocalRunnerEvidence(evidence = {}, deps =
   for (const arg of argv) {
     const s = String(arg);
     if (s.endsWith('.test.js')) {
-      const allowed = OPS_PILOT_APPROVED_TEST_ACTIONS.some(
+      if (
+        s.includes('b6OwnerAuthorizedDisposableMutation.suite.test.js')
+        && s !== OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH
+      ) {
+        return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, [
+          'B6_SUITE_SUFFIX_FORBIDDEN',
+          'UNAPPROVED_TEST_PATH_IN_ARGV',
+        ]);
+      }
+      const legacyAllowed = OPS_PILOT_APPROVED_TEST_ACTIONS.some(
         (a) => s === a || s.endsWith(`/${a}`) || s.endsWith(a),
-      ) || (
-        normalizeB6ApprovedSuitePath(s) != null && evidence.b6PurposeScopedRoute === true
       );
-      if (!allowed) {
+      const b6Exact = s === OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH
+        && evidence.b6PurposeScopedRoute === true
+        && evidence.purpose === OPS_PILOT_B6_CAPABILITY_PURPOSE;
+      if (!legacyAllowed && !b6Exact) {
         return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, [
           'UNAPPROVED_TEST_PATH_IN_ARGV',
-          s,
         ]);
       }
     }
@@ -2631,10 +2640,9 @@ export function assertHarnessSourceHasClientEndBeforePostgresStop(sourceText) {
 
 
 export function normalizeB6ApprovedSuitePath(suitePath) {
-  const s = String(suitePath || '');
-  const approved = OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH;
-  if (s === approved || s.endsWith(`/${approved}`) || s.endsWith(approved)) {
-    return approved;
+  if (typeof suitePath !== 'string') return null;
+  if (suitePath === OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH) {
+    return OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH;
   }
   return null;
 }
@@ -2673,15 +2681,33 @@ export function assertB6PurposeSuitePairing(suitePath, purpose) {
 }
 
 export function resolveOwnerRunnerSuiteAdmission(suitePath, options = {}) {
-  const legacy = assertApprovedSuiteAllowlist(suitePath);
-  if (legacy.ok) {
-    return Object.freeze({ ...legacy, route: 'LEGACY_A_B', b6PurposeScopedRoute: false });
-  }
   const purpose = options.purpose
     || options.capabilityPurpose
     || options.verifiedClaims?.purpose
     || null;
-  return assertB6PurposeSuitePairing(suitePath, purpose);
+  const exactB6 = normalizeB6ApprovedSuitePath(suitePath) != null;
+  const purposeIsB6 = purpose === OPS_PILOT_B6_CAPABILITY_PURPOSE;
+  if (exactB6 || purposeIsB6) {
+    if (!exactB6 || !purposeIsB6) {
+      return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, [
+        'B6_PURPOSE_PATH_MUST_MATCH_BOTH_WAYS',
+      ]);
+    }
+    return assertB6PurposeSuitePairing(suitePath, purpose);
+  }
+  if (
+    typeof suitePath === 'string'
+    && suitePath.includes('b6OwnerAuthorizedDisposableMutation.suite.test.js')
+  ) {
+    return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, [
+      'B6_SUITE_PATH_NOT_EXACT',
+    ]);
+  }
+  const legacy = assertApprovedSuiteAllowlist(suitePath);
+  if (legacy.ok) {
+    return Object.freeze({ ...legacy, route: 'LEGACY_A_B', b6PurposeScopedRoute: false });
+  }
+  return legacy;
 }
 
 export function normalizeApprovedSuitePath(suitePath) {
@@ -3493,6 +3519,134 @@ export function evaluateTier3FinalExecutionReadiness(input = {}, deps = {}) {
     dbActions: 0,
   });
 }
+
+
+const b6HarnessLifecycleCounters = { prepare: 0, start: 0, client: 0 };
+
+export function resetB6HarnessLifecycleCounters() {
+  b6HarnessLifecycleCounters.prepare = 0;
+  b6HarnessLifecycleCounters.start = 0;
+  b6HarnessLifecycleCounters.client = 0;
+}
+
+export function readB6HarnessLifecycleCounters() {
+  return Object.freeze({
+    prepare: b6HarnessLifecycleCounters.prepare,
+    start: b6HarnessLifecycleCounters.start,
+    client: b6HarnessLifecycleCounters.client,
+  });
+}
+
+export const B6_FUTURE_OWNED_ROUTE_STEPS = Object.freeze([
+  'EXACT_PATH_AND_PURPOSE',
+  'LIVE_ELIGIBILITY',
+  'PREPARE',
+  'START',
+  'OWNED_CLIENT',
+  'SUITE_EXECUTOR',
+]);
+
+/**
+ * B6 live route. While OPS_PILOT_B6_LIVE_ELIGIBILITY is false this returns
+ * before prepare, start, or owned-client acquisition. The future branch is the
+ * complete harness-owned sequence and is not entered in this package.
+ */
+export async function runB6HarnessOwnedRoute(input = {}) {
+  const purpose = input && (input.purpose || input.capabilityPurpose) || null;
+  const admitted = resolveOwnerRunnerSuiteAdmission(input && input.suitePath, { purpose });
+  const counts = () => Object.freeze({
+    prepareInvocationCount: b6HarnessLifecycleCounters.prepare,
+    startInvocationCount: b6HarnessLifecycleCounters.start,
+    clientInvocationCount: b6HarnessLifecycleCounters.client,
+  });
+  if (!admitted.ok || admitted.b6PurposeScopedRoute !== true) {
+    return Object.freeze({
+      ok: false,
+      decision: admitted.decision || OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION,
+      reasons: Object.freeze(admitted.reasons || ['B6_ROUTE_DENIED']),
+      futureRouteImplemented: true,
+      futureRouteSteps: B6_FUTURE_OWNED_ROUTE_STEPS,
+      client: null,
+      ...counts(),
+    });
+  }
+  if (OPS_PILOT_B6_LIVE_ELIGIBILITY !== true) {
+    return Object.freeze({
+      ok: false,
+      decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(['B6_LIVE_ELIGIBILITY_CLOSED', 'LIFECYCLE_NOT_STARTED']),
+      liveEligible: false,
+      futureRouteImplemented: true,
+      futureRouteSteps: B6_FUTURE_OWNED_ROUTE_STEPS,
+      invoked: false,
+      client: null,
+      ...counts(),
+    });
+  }
+  b6HarnessLifecycleCounters.prepare += 1;
+  const controller = createDisposableOpsPilotClusterController({
+    explicitNonProd: true,
+  }, { NODE_ENV: 'test' });
+  const prepared = await controller.prepare();
+  if (!prepared || prepared.ok !== true) {
+    return Object.freeze({
+      ok: false,
+      decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(['B6_FUTURE_PREPARE_DENIED']),
+      client: null,
+      futureRouteImplemented: true,
+      futureRouteSteps: B6_FUTURE_OWNED_ROUTE_STEPS,
+      ...counts(),
+    });
+  }
+  b6HarnessLifecycleCounters.start += 1;
+  const started = await controller.start();
+  if (!started || started.ok !== true) {
+    return Object.freeze({
+      ok: false,
+      decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(['B6_FUTURE_START_DENIED']),
+      client: null,
+      futureRouteImplemented: true,
+      futureRouteSteps: B6_FUTURE_OWNED_ROUTE_STEPS,
+      ...counts(),
+    });
+  }
+  b6HarnessLifecycleCounters.client += 1;
+  const clientResult = await controller.createOwnedClusterClient({});
+  if (!clientResult || clientResult.ok !== true || !clientResult.client) {
+    return Object.freeze({
+      ok: false,
+      decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(['B6_FUTURE_CLIENT_DENIED']),
+      client: null,
+      futureRouteImplemented: true,
+      futureRouteSteps: B6_FUTURE_OWNED_ROUTE_STEPS,
+      ...counts(),
+    });
+  }
+  const suiteMod = await import('../test/b6OwnerAuthorizedDisposableMutation.suite.test.js');
+  const proof = await suiteMod.executeB6PositiveSqlProof({
+    suitePath: admitted.suitePath,
+    purpose,
+    b6LiveEligibility: true,
+    harnessOwnedClient: clientResult.client,
+    session: input.session || null,
+    provenance: input.provenance || null,
+    client: clientResult.client,
+  });
+  return Object.freeze({
+    ok: proof.ok === true,
+    decision: proof.decision,
+    reasons: proof.reasons,
+    client: clientResult.client,
+    futureRouteImplemented: true,
+    futureRouteSteps: B6_FUTURE_OWNED_ROUTE_STEPS,
+    proof,
+    ...counts(),
+  });
+}
+
 
 // Keep realpathSync referenced for future containment hardening without using it at import.
 void realpathSync;

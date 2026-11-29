@@ -1,18 +1,27 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   admitB6SessionAction,
+  bindPersistedIdentifiersFromCanonicalDb,
   createB6AuthorizedLabSession,
+  createNonAuthenticB6SessionSeam,
   createTestOnlyB6SessionFixture,
   invalidateB6AuthorizedLabSession,
+  isB6SessionInFlight,
   isLiveB6AuthorizedLabSession,
+  isNonAuthenticB6SessionSeam,
+  releaseB6InFlightLease,
   triggerB6SessionEmergencyStop,
 } from '../src/b6AuthorizedLabSession.js';
 import { validateB6OperationPlan } from '../src/b6OperationPlan.js';
 import {
   __testOnlyMintB6VerifierIssuedCapability,
-  createGenuineConsumedB6Provenance,
+  classifyB6ConsumptionTrust,
+  getVerifierIssuedCapabilityTrustClass,
   isGenuineConsumedB6Provenance,
+  verifierIssuedCapabilityAuthorizesLiveSubprocess,
 } from '../scripts/s2Tier3OwnerCapabilityVerifier.js';
 
 const basePlan = () => ({
@@ -35,74 +44,150 @@ const basePlan = () => ({
   exp: Date.now() + 600_000,
   expectedNegativeBoundaries: ['DENY_WRONG_PRINCIPAL'],
   workerMcpProductionAuthority: 'DENY',
-
 });
 
-function genuineProvenance() {
-  const verified = {
-    ok: true,
-    claims: {
+function plan() {
+  return validateB6OperationPlan(basePlan());
+}
+
+const request = {
+  action: 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT',
+  principalId: 'synthetic-lab-principal-b6',
+  taskId: 'task-b6-1',
+  resourceId: 'resource-b6-1',
+};
+
+describe('b6AuthorizedLabSession security', () => {
+  it('T01_T03_T05_old_test_only_promotion_cannot_mint_genuine_provenance', () => {
+    const verifierUrl = new URL('../scripts/s2Tier3OwnerCapabilityVerifier.js', import.meta.url);
+    const source = readFileSync(fileURLToPath(verifierUrl), 'utf8');
+    assert.equal(source.includes('function createGenuineConsumedB6Provenance'), false);
+    assert.equal(source.includes('createGenuineConsumedB6Provenance'), false);
+    const mintStart = source.indexOf('function __testOnlyMintB6VerifierIssuedCapability');
+    const mintEnd = source.indexOf('function evaluateB6CapabilityLiveEligibilityFromGovernance');
+    const mintBody = source.slice(mintStart, mintEnd);
+    assert.equal(mintBody.includes('OWNER_INSTALLED'), false);
+    assert.equal(mintBody.includes('TEST_ONLY'), true);
+    const minted = __testOnlyMintB6VerifierIssuedCapability({
       purpose: 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1',
       suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
       operationPlanSha256: 'a'.repeat(64),
-    },
-  };
-  Object.defineProperty(verified, 'ok', { value: true });
-  // verifier latch requires real verify; use marker API with thrown unless we mock
-  try {
-    return createGenuineConsumedB6Provenance(verified, { consumed: true });
-  } catch {
-    return {
+    });
+    assert.equal(getVerifierIssuedCapabilityTrustClass(minted), 'TEST_ONLY');
+    assert.equal(verifierIssuedCapabilityAuthorizesLiveSubprocess(minted), false);
+    assert.equal(isGenuineConsumedB6Provenance(minted), false);
+    const lookalike = {
       kind: 'B6_CONSUMED_OUTER_GRANT_PROVENANCE_V1',
       authenticConsumedB6Grant: true,
       reusable: false,
       testOnly: false,
+      operationPlanSha256: plan().operationPlanSha256,
     };
-  }
-}
-
-describe('b6AuthorizedLabSession security', () => {
-  it('T24/T02 denies TEST_ONLY and plain provenance', () => {
-    const plan = validateB6OperationPlan(basePlan()).plan;
-    assert.equal(createB6AuthorizedLabSession({ plan, genuineConsumedProvenance: null }).ok, false);
-    assert.equal(createB6AuthorizedLabSession({
-      plan,
-      genuineConsumedProvenance: createTestOnlyB6SessionFixture(),
-    }).ok, false);
+    assert.equal(isGenuineConsumedB6Provenance(lookalike), false);
+    assert.equal(classifyB6ConsumptionTrust('TEST_ONLY', true), 'PERMANENTLY_NON_AUTHENTIC');
+    assert.equal(classifyB6ConsumptionTrust('OWNER_INSTALLED', true), 'GENUINE_ELIGIBLE');
+    assert.equal(classifyB6ConsumptionTrust('OWNER_INSTALLED', false), 'DENY');
+    const session = createB6AuthorizedLabSession({
+      plan: plan().plan,
+      genuineConsumedProvenance: minted,
+    });
+    assert.equal(session.ok, false);
+    assert.equal(isLiveB6AuthorizedLabSession(minted), false);
   });
 
-  it('T25/T26 enforces single session, order and budget', () => {
-    const validated = validateB6OperationPlan(basePlan());
-    const plan = validated.plan;
-    const digest = validated.operationPlanSha256;
-    const verified = __testOnlyMintB6VerifierIssuedCapability({
-      purpose: 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1',
-      suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
-      operationPlanSha256: digest,
+  it('T02_T07_T24_denies_unbranded_provenance_caller_clock_and_test_fixtures', () => {
+    const validated = plan();
+    assert.equal(createB6AuthorizedLabSession({
+      plan: validated.plan,
+      genuineConsumedProvenance: null,
+    }).ok, false);
+    assert.equal(createB6AuthorizedLabSession({
+      plan: validated.plan,
+      genuineConsumedProvenance: createTestOnlyB6SessionFixture(),
+    }).decision, 'DENY_TEST_ONLY_PROVENANCE');
+    const clockDenied = createB6AuthorizedLabSession({
+      plan: validated.plan,
+      genuineConsumedProvenance: { testOnly: false },
+      trustedClock: { nowMs: () => 0 },
     });
-    const provenance = createGenuineConsumedB6Provenance(verified, { consumed: true });
-    assert.equal(isGenuineConsumedB6Provenance(provenance), true);
-    const s1 = createB6AuthorizedLabSession({ plan, operationPlanSha256: digest, genuineConsumedProvenance: provenance });
-  assert.equal(s1.ok, true);
-    const s2 = createB6AuthorizedLabSession({ plan, operationPlanSha256: digest, genuineConsumedProvenance: provenance });
-    assert.equal(s2.ok, false);
-    const session = s1.session;
-    const bind = admitB6SessionAction(session, {
-      action: 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT',
-      principalId: 'synthetic-lab-principal-b6',
-      taskId: 'task-b6-1',
-      resourceId: 'resource-b6-1',
+    assert.equal(clockDenied.decision, 'DENY_CALLER_CLOCK');
+    const seamClock = createNonAuthenticB6SessionSeam(validated.plan, {
+      clock: { nowMs: () => 1 },
     });
+    assert.equal(seamClock.decision, 'DENY_CALLER_CLOCK');
+  });
+
+  it('T14_T15_T25_T26_T27_seam_enforces_order_scope_budget_stop_and_is_not_live', () => {
+    const validated = plan();
+    const wide = validateB6OperationPlan({ ...basePlan(), maxOperationCount: 8, attemptId: 'b6-scope' });
+    const scoped = createNonAuthenticB6SessionSeam(wide.plan, { seamKey: 'seam-scope' });
+    assert.equal(admitB6SessionAction(scoped.session, { ...request, principalId: 'other' }).decision, 'DENY_SCOPE_VIOLATION');
+    assert.equal(admitB6SessionAction(scoped.session, { ...request, taskId: 'other-task' }).decision, 'DENY_SCOPE_VIOLATION');
+    assert.equal(admitB6SessionAction(scoped.session, { ...request, resourceId: 'other-resource' }).decision, 'DENY_SCOPE_VIOLATION');
+    const created = createNonAuthenticB6SessionSeam(validated.plan, { seamKey: 'seam-a' });
+    assert.equal(created.ok, true);
+    assert.equal(created.authentic, false);
+    assert.equal(isLiveB6AuthorizedLabSession(created.session), false);
+    assert.equal(isNonAuthenticB6SessionSeam(created.session), true);
+    const duplicate = createNonAuthenticB6SessionSeam(validated.plan, { seamKey: 'seam-a' });
+    assert.equal(duplicate.decision, 'DENY_DUPLICATE_SESSION');
+    const session = created.session;
+    const bind = admitB6SessionAction(session, request);
     assert.equal(bind.ok, true);
-    const badOrder = admitB6SessionAction(session, {
-      action: 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT',
-      principalId: 'synthetic-lab-principal-b6',
-      taskId: 'task-b6-1',
-      resourceId: 'resource-b6-1',
-    });
-    assert.equal(badOrder.ok, false);
-    triggerB6SessionEmergencyStop(session);
+    const badOrder = admitB6SessionAction(session, request);
+    assert.equal(badOrder.decision, 'DENY_ORDER_VIOLATION');
+    assert.equal(triggerB6SessionEmergencyStop(session), true);
+    assert.equal(isNonAuthenticB6SessionSeam(session), false);
     assert.equal(isLiveB6AuthorizedLabSession(session), false);
-    assert.equal(invalidateB6AuthorizedLabSession(session, 'TEST'), false);
+    assert.equal(invalidateB6AuthorizedLabSession(session, 'AGAIN'), false);
+    const callerIds = bindPersistedIdentifiersFromCanonicalDb(session, {
+      canonicalDbResult: {
+        leaseId: 'L1', taskId: 'task-b6-1', claimId: 'C1', fencingEpoch: 1,
+      },
+    });
+    assert.equal(callerIds.decision, 'DENY_CALLER_PERSISTED_IDS');
+    const budgetPlan = validateB6OperationPlan({ ...basePlan(), maxOperationCount: 2, attemptId: 'b6-budget' });
+    const budgetSeam = createNonAuthenticB6SessionSeam(budgetPlan.plan, { seamKey: 'seam-budget' });
+    assert.equal(admitB6SessionAction(budgetSeam.session, request).ok, true);
+    assert.equal(admitB6SessionAction(budgetSeam.session, {
+      ...request,
+      action: 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT',
+    }).ok, true);
+    const budget = admitB6SessionAction(budgetSeam.session, {
+      ...request,
+      action: 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT',
+    });
+    assert.equal(budget.decision, 'DENY_BUDGET_EXCEEDED');
+  });
+
+  it('T13_in_flight_lease_blocks_a_second_admission_until_released', () => {
+    const validated = validateB6OperationPlan({ ...basePlan(), maxOperationCount: 4, attemptId: 'b6-flight' });
+    const created = createNonAuthenticB6SessionSeam(validated.plan, { seamKey: 'seam-flight' });
+    const held = admitB6SessionAction(created.session, request, { holdInFlight: true });
+    assert.equal(held.ok, true);
+    assert.equal(isB6SessionInFlight(created.session), true);
+    const concurrent = admitB6SessionAction(created.session, {
+      ...request,
+      action: 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT',
+    });
+    assert.equal(concurrent.decision, 'DENY_CONCURRENCY');
+    assert.equal(releaseB6InFlightLease(created.session), true);
+    assert.equal(isB6SessionInFlight(created.session), false);
+    const release = admitB6SessionAction(created.session, {
+      ...request,
+      action: 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT',
+    });
+    assert.equal(release.ok, true);
+  });
+
+  it('T02_session_source_uses_only_the_canonical_emergency_stop', () => {
+    const source = readFileSync(
+      fileURLToPath(new URL('../src/b6AuthorizedLabSession.js', import.meta.url)),
+      'utf8',
+    );
+    assert.equal(source.includes('createOperationalEmergencyStop'), true);
+    assert.equal(source.includes('createEmergencyStopController'), false);
+    assert.equal(source.includes('Minimal internal controller'), false);
+    assert.equal(source.includes('markGenuineConsumedB6Provenance'), false);
   });
 });

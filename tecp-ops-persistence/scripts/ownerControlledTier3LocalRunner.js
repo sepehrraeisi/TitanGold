@@ -30,6 +30,7 @@ import {
   OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH,
   OPS_PILOT_B6_CAPABILITY_PURPOSE,
   resolveOwnerRunnerSuiteAdmission,
+  runB6HarnessOwnedRoute,
   brandVerifiedIndependentOwnerCapability,
   cancelOwnerOneShotTicket,
   createDisposableOpsPilotClusterController,
@@ -57,6 +58,7 @@ import {
 import {
   sanitizeCliTransportBoundary,
   projectSanitizedOperationalEvidence,
+  projectLegacyRunnerEvidenceEnvelope,
   sanitizeRunnerFailureResult,
   sanitizeRunnerSuccessResult,
 } from '../src/sanitizedOperationalEvidence.js';
@@ -492,7 +494,7 @@ function lifecycleStageEvidence(stage, result, error = null) {
 }
 
 function evidenceEnvelope(parts = {}) {
-  const raw = Object.freeze({
+  return projectLegacyRunnerEvidenceEnvelope({
     authorization: parts.authorization || null,
     start: parts.start || null,
     stop: parts.stop || null,
@@ -500,7 +502,6 @@ function evidenceEnvelope(parts = {}) {
     failure: parts.failure || null,
     suite: parts.suite || null,
   });
-  return projectSanitizedOperationalEvidence({ evidence: raw });
 }
 
 /**
@@ -641,20 +642,45 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
     };
   }
 
-  let suiteCheck = assertApprovedSuiteAllowlist(request.suitePath);
-  if (!suiteCheck.ok) {
-  suiteCheck = resolveOwnerRunnerSuiteAdmission(request.suitePath, {
-      purpose: request.b6Purpose
-        || request.purpose
-        || request.capabilityPurpose
-        || request.verifiedCapability?.claims?.purpose,
-      verifiedClaims: request.verifiedCapability?.claims,
-    });
-  }
+  const b6PurposeHint = request.b6Purpose
+    || request.purpose
+    || request.capabilityPurpose
+    || request.verifiedCapability?.claims?.purpose
+    || null;
+  const suiteCheck = resolveOwnerRunnerSuiteAdmission(request.suitePath, {
+    purpose: b6PurposeHint,
+    verifiedClaims: request.verifiedCapability?.claims,
+  });
   if (!suiteCheck.ok) {
     return {
       ...deny(OWNER_RUNNER_DECISIONS.DENY_UNAPPROVED_SUITE, suiteCheck.reasons || []),
       evidence: evidenceEnvelope({ failure: suiteCheck }),
+    };
+  }
+  if (suiteCheck.b6PurposeScopedRoute === true) {
+    const b6Route = await runB6HarnessOwnedRoute({
+      suitePath: suiteCheck.suitePath,
+      purpose: b6PurposeHint || S2_OWNER_CAPABILITY_PURPOSE_B6,
+    });
+    return {
+      ...deny(OWNER_RUNNER_DECISIONS.DENY_LIVE_DB_GATE_CLOSED, b6Route.reasons || [
+        'B6_LIVE_ELIGIBILITY_CLOSED',
+      ]),
+      evidence: evidenceEnvelope({
+        failure: {
+          decision: 'B6_LIVE_ELIGIBILITY_CLOSED',
+          liveEligibility: false,
+        },
+        suite: {
+          suitePath: suiteCheck.suitePath,
+          purpose: 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1',
+        },
+      }),
+      postgresActions: 0,
+      dbActions: 0,
+      prepareInvocationCount: b6Route.prepareInvocationCount || 0,
+      startInvocationCount: b6Route.startInvocationCount || 0,
+      clientInvocationCount: b6Route.clientInvocationCount || 0,
     };
   }
 
@@ -1247,23 +1273,6 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
       || suiteCheck.suitePath === OPS_PILOT_APPROVED_TEST_ACTIONS[1]
       || suiteCheck.suitePath === 'tecp-ops-persistence/test/cp2DbFencingDurability.test.js'
       || suiteCheck.suitePath === 'tecp-ops-persistence/test/cp2DbDispatcherIntegration.test.js';
-    const isB6PurposeScopedSuite = suiteCheck.suitePath === OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH
-      || suiteCheck.b6PurposeScopedRoute === true;
-    if (isB6PurposeScopedSuite) {
-      const closed = await boundedEndStopCleanup(controller, clientResult?.client);
-      return {
-        ...deny(OWNER_RUNNER_DECISIONS.DENY_LIVE_DB_GATE_CLOSED, [
-          'B6_LIVE_ELIGIBILITY_CLOSED',
-          'B6_PURPOSE_SCOPED_ROUTE_OFFLINE_ONLY',
-        ]),
-        evidence: evidenceEnvelope({
-          failure: { decision: 'B6_LIVE_ELIGIBILITY_CLOSED' },
-          suitePath: suiteCheck.suitePath,
-          purpose: S2_OWNER_CAPABILITY_PURPOSE_B6,
-        }),
-        postgresActions: started.postgresActions || 0,
-      };
-    }
     const authorityResult = createLiveSuiteExecutionAuthority({
       proofClass: LIVE_SUITE_EXECUTION_AUTHORITY_PROOF_CLASS,
       ownedController: controller,

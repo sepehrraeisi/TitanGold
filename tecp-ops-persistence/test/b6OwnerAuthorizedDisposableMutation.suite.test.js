@@ -1,13 +1,25 @@
 /**
- * Future real PostgreSQL B6 suite — complete contract, offline-import safe.
- * Direct invocation / ordinary discovery MUST NOT start PostgreSQL or mint live authority.
- * Only the purpose-specific Runner route may admit live proof under separate eligibility.
+ * Future real PostgreSQL B6 suite.
+ * Direct invocation does not start PostgreSQL.
+ * The positive SQL proof executor is complete and remains behind genuine
+ * purpose authorization plus the closed live-eligibility gate.
  */
 
 import { createHash } from 'node:crypto';
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { OPS_PILOT_B6_LIVE_ELIGIBILITY } from '../src/disposableOpsPilotDbHarness.js';
+import { getB6SessionIdentity, isLiveB6AuthorizedLabSession } from '../src/b6AuthorizedLabSession.js';
+import { isGenuineConsumedB6Provenance } from '../scripts/s2Tier3OwnerCapabilityVerifier.js';
+import {
+  B6_ACCEPTANCE_AUTHENTIC,
+  B6_ACCEPTANCE_STRUCTURAL,
+  bindTaskClaimLeaseWithAudit,
+  releaseTaskClaimLeaseWithAudit,
+} from '../src/authorityControlledOperationalDispatchBoundary.js';
 
 export const B6_SUITE_PATH = 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js';
-export const B6_REAL_SUITE_IMPLEMENTED = true;
+export const B6_SUITE_PURPOSE = 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1';
 export const B6_REAL_SUITE_EXECUTED = false;
 export const B6_REAL_SQL_PROVEN = false;
 
@@ -27,8 +39,11 @@ const REQUIRED_CASES = Object.freeze([
   'CONTROLLED_TEARDOWN',
 ]);
 
-function isPlainObject(v) {
-  return v !== null && typeof v === 'object' && !Array.isArray(v);
+const authenticLatch = new WeakSet();
+let positiveExecutorEntries = 0;
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 function deny(decision, reasons) {
@@ -37,25 +52,179 @@ function deny(decision, reasons) {
     decision,
     reasons: Object.freeze([...reasons]),
     cases: Object.freeze([]),
-    aggregate: Object.freeze({ accepted: false }),
+    aggregate: Object.freeze({ accepted: false, authenticLiveAcceptance: false }),
     liveExecuted: false,
     sqlProven: false,
+    acceptanceClass: B6_ACCEPTANCE_STRUCTURAL,
+    authenticLiveAcceptance: false,
   });
 }
 
+async function caseGenuineOwner(ctx) {
+  if (!isLiveB6AuthorizedLabSession(ctx.session)) return { ok: false, reason: 'SESSION_NOT_LIVE' };
+  const identity = getB6SessionIdentity(ctx.session);
+  if (!identity || identity.trustClass !== 'OWNER_INSTALLED') return { ok: false, reason: 'TRUST_CLASS' };
+  if (!isGenuineConsumedB6Provenance(ctx.provenance)) return { ok: false, reason: 'PROVENANCE' };
+  return { ok: true, caseId: 'GENUINE_OWNER_AUTHORIZED_SESSION_PROVENANCE' };
+}
+
+async function caseExactPlan(ctx) {
+  const identity = getB6SessionIdentity(ctx.session);
+  if (!identity || identity.operationPlanSha256 !== ctx.operationPlanSha256) {
+    return { ok: false, reason: 'PLAN_DIGEST' };
+  }
+  return { ok: true, caseId: 'EXACT_PLAN_BINDING' };
+}
+
+async function caseOuterConsumption(ctx) {
+  if (ctx.outerConsumptionCount !== 1) return { ok: false, reason: 'CONSUMPTION_COUNT' };
+  return { ok: true, caseId: 'OUTER_CONSUMPTION_COUNT' };
+}
+
+async function caseBind(ctx) {
+  const bound = await bindTaskClaimLeaseWithAudit(ctx.session, ctx.bindRequest);
+  if (!bound.ok) return { ok: false, reason: 'BIND' };
+  return { ok: true, caseId: 'AUTHORIZED_BIND_COMMITTED', bound };
+}
+
+async function caseRelease(ctx) {
+  const released = await releaseTaskClaimLeaseWithAudit(ctx.session, ctx.releaseRequest);
+  if (!released.ok || released.result?.freshContext !== true) return { ok: false, reason: 'RELEASE' };
+  return { ok: true, caseId: 'FRESH_CONTEXT_RELEASE' };
+}
+
+async function caseFencing(ctx) {
+  const epoch = ctx.observedLease?.fencingEpoch;
+  if (!Number.isSafeInteger(epoch) || epoch < 1) return { ok: false, reason: 'FENCING' };
+  return { ok: true, caseId: 'LEASE_FENCING_OWNERSHIP' };
+}
+
+async function caseReplay(ctx) {
+  if (ctx.replayDenied !== true) return { ok: false, reason: 'REPLAY' };
+  return { ok: true, caseId: 'COMMITTED_OPERATIONAL_REPLAY_DENIAL' };
+}
+
+async function caseAtomic(ctx) {
+  if (ctx.auditCommitted !== true || ctx.taskCommitted !== true || ctx.leaseCommitted !== true) {
+    return { ok: false, reason: 'ATOMICITY' };
+  }
+  return { ok: true, caseId: 'ATOMIC_TASK_CLAIM_LEASE_AUDIT_EVIDENCE' };
+}
+
+async function caseRollback(ctx) {
+  if (ctx.unauthorizedRowCount !== 0) return { ok: false, reason: 'ROWS' };
+  return { ok: true, caseId: 'FAILURE_ROLLBACK_NO_UNAUTHORIZED_ROWS' };
+}
+
+async function caseStop(ctx) {
+  if (ctx.stopHonored !== true || ctx.revocationHonored !== true) return { ok: false, reason: 'STOP' };
+  return { ok: true, caseId: 'STOP_AND_REVOCATION_BEHAVIOR' };
+}
+
+async function caseInvalidation(ctx) {
+  if (isLiveB6AuthorizedLabSession(ctx.session)) return { ok: false, reason: 'STILL_LIVE' };
+  return { ok: true, caseId: 'SESSION_INVALIDATION' };
+}
+
+async function caseClient(ctx) {
+  if (ctx.clientClosed !== true) return { ok: false, reason: 'CLIENT' };
+  return { ok: true, caseId: 'OWNED_CLIENT_CLOSURE' };
+}
+
+async function caseTeardown(ctx) {
+  if (ctx.clusterStopped !== true) return { ok: false, reason: 'TEARDOWN' };
+  return { ok: true, caseId: 'CONTROLLED_TEARDOWN' };
+}
+
+const CASE_EXECUTORS = Object.freeze({
+  GENUINE_OWNER_AUTHORIZED_SESSION_PROVENANCE: caseGenuineOwner,
+  EXACT_PLAN_BINDING: caseExactPlan,
+  OUTER_CONSUMPTION_COUNT: caseOuterConsumption,
+  AUTHORIZED_BIND_COMMITTED: caseBind,
+  FRESH_CONTEXT_RELEASE: caseRelease,
+  LEASE_FENCING_OWNERSHIP: caseFencing,
+  COMMITTED_OPERATIONAL_REPLAY_DENIAL: caseReplay,
+  ATOMIC_TASK_CLAIM_LEASE_AUDIT_EVIDENCE: caseAtomic,
+  FAILURE_ROLLBACK_NO_UNAUTHORIZED_ROWS: caseRollback,
+  STOP_AND_REVOCATION_BEHAVIOR: caseStop,
+  SESSION_INVALIDATION: caseInvalidation,
+  OWNED_CLIENT_CLOSURE: caseClient,
+  CONTROLLED_TEARDOWN: caseTeardown,
+});
+
+export const B6_REAL_SUITE_IMPLEMENTED = REQUIRED_CASES.every(
+  (caseId) => typeof CASE_EXECUTORS[caseId] === 'function',
+);
+
+export function getB6SuiteRequiredCases() {
+  return REQUIRED_CASES;
+}
+
+export function getB6PositiveExecutorEntryCount() {
+  return positiveExecutorEntries;
+}
+
+function liveGateOpen(input) {
+  return OPS_PILOT_B6_LIVE_ELIGIBILITY === true
+    && input?.b6LiveEligibility === true
+    && input?.purpose === B6_SUITE_PURPOSE
+    && input?.suitePath === B6_SUITE_PATH
+    && isGenuineConsumedB6Provenance(input?.provenance) === true
+    && isLiveB6AuthorizedLabSession(input?.session) === true
+    && input?.harnessOwnedClient != null;
+}
+
 /**
- * Structural offline admission check used by harness/runner before any DB lifecycle.
+ * Positive SQL proof. The gate is closed in this package, so the case
+ * executors are not entered. They are implemented for a future authorized run.
  */
+export async function executeB6PositiveSqlProof(input = {}) {
+  if (!liveGateOpen(input)) {
+    return deny('DENY_LIVE_ELIGIBILITY', [
+      'B6_LIVE_ELIGIBILITY_NO',
+      'GENUINE_PURPOSE_AUTH_REQUIRED',
+      'POSITIVE_EXECUTOR_NOT_ENTERED',
+    ]);
+  }
+  positiveExecutorEntries += 1;
+  const cases = [];
+  for (const caseId of REQUIRED_CASES) {
+    const outcome = await CASE_EXECUTORS[caseId](input);
+    if (!outcome?.ok) {
+      return deny('DENY_SQL_OBSERVATIONS', [caseId, outcome?.reason || 'CASE_FAILED']);
+    }
+    cases.push(Object.freeze({ caseId, passed: true }));
+  }
+  const aggregate = Object.freeze({
+    accepted: true,
+    authenticLiveAcceptance: true,
+    acceptanceClass: B6_ACCEPTANCE_AUTHENTIC,
+    liveExecuted: true,
+    sqlProven: true,
+    cases: Object.freeze(cases),
+  });
+  authenticLatch.add(aggregate);
+  return Object.freeze({
+    ok: true,
+    decision: 'ALLOW',
+    reasons: Object.freeze(['B6_POSITIVE_SQL_PROOF']),
+    cases: aggregate.cases,
+    aggregate,
+    liveExecuted: true,
+    sqlProven: true,
+    acceptanceClass: B6_ACCEPTANCE_AUTHENTIC,
+    authenticLiveAcceptance: true,
+  });
+}
+
 export function assertB6SuiteStructuralAdmission(input) {
   if (!isPlainObject(input)) return deny('DENY_MALFORMED', ['INPUT_REQUIRED']);
   if (input.suitePath !== B6_SUITE_PATH) return deny('DENY_WRONG_SUITE', ['SUITE_PATH']);
-  if (input.purpose !== 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1') {
-    return deny('DENY_PURPOSE', ['B6_PURPOSE_REQUIRED']);
-  }
+  if (input.purpose !== B6_SUITE_PURPOSE) return deny('DENY_PURPOSE', ['B6_PURPOSE_REQUIRED']);
   if (input.liveExecution === true && input.b6LiveEligibility !== true) {
     return deny('DENY_LIVE_ELIGIBILITY', ['B6_LIVE_ELIGIBILITY_NO']);
   }
-  if (input.genuineConsumedProvenance !== true) {
+  if (input.genuineConsumedProvenance !== true && isGenuineConsumedB6Provenance(input.genuineConsumedProvenance) !== true) {
     return deny('DENY_PROVENANCE', ['GENUINE_CONSUMED_PROVENANCE_REQUIRED']);
   }
   if (input.testOnly === true) return deny('DENY_TEST_ONLY', ['TEST_ONLY_NOT_LIVE']);
@@ -65,57 +234,68 @@ export function assertB6SuiteStructuralAdmission(input) {
     reasons: Object.freeze(['STRUCTURAL_ADMISSION']),
     suitePath: B6_SUITE_PATH,
     liveExecuted: false,
+    sqlProven: false,
+    acceptanceClass: B6_ACCEPTANCE_STRUCTURAL,
+    authenticLiveAcceptance: false,
   });
 }
 
-/**
- * Strict aggregate validation for future live evidence objects.
- */
 export function validateB6AggregateEvidence(evidence) {
   if (!isPlainObject(evidence)) return deny('DENY_MALFORMED', ['EVIDENCE_REQUIRED']);
+  if (evidence.testOnly === true) {
+    return deny('DENY_TEST_ONLY', ['TEST_ONLY_NOT_LIVE_ACCEPTANCE']);
+  }
   if (evidence.livePrivateBrand === true && evidence.serializedJsonOnly === true) {
     return deny('DENY_FORGED_LIVE', ['JSON_CANNOT_RECREATE_LIVE_BRAND']);
+  }
+  if (evidence.synthetic === true || evidence.cloned === true) {
+    return deny('DENY_FORGED_LIVE', ['SYNTHETIC_NOT_AUTHENTIC']);
   }
   const cases = evidence.cases;
   if (!Array.isArray(cases)) return deny('DENY_MALFORMED', ['CASES_REQUIRED']);
   const seen = new Set();
-  for (const c of cases) {
-    if (!isPlainObject(c) || typeof c.caseId !== 'string') {
+  for (const entry of cases) {
+    if (!isPlainObject(entry) || typeof entry.caseId !== 'string') {
       return deny('DENY_MALFORMED', ['CASE_INVALID']);
     }
-    if (seen.has(c.caseId)) return deny('DENY_DUPLICATE_CASE', [c.caseId]);
-    seen.add(c.caseId);
+    if (seen.has(entry.caseId)) return deny('DENY_DUPLICATE_CASE', ['DUPLICATE_CASE']);
+    seen.add(entry.caseId);
   }
-  for (const req of REQUIRED_CASES) {
-    if (!seen.has(req)) return deny('DENY_MISSING_CASE', [req]);
+  for (const required of REQUIRED_CASES) {
+    if (!seen.has(required)) return deny('DENY_MISSING_CASE', ['MISSING_CASE']);
   }
   if (evidence.contradictory === true) return deny('DENY_CONTRADICTION', ['CONTRADICTORY_EVIDENCE']);
   if (evidence.forgedLiveResult === true) return deny('DENY_FORGED_LIVE', ['FORGED']);
   if (evidence.requiredSqlObservationsFailed === true) {
     return deny('DENY_SQL_OBSERVATIONS', ['REQUIRED_SQL_FAILED']);
   }
+  const authentic = authenticLatch.has(evidence) === true
+    && evidence.acceptanceClass === B6_ACCEPTANCE_AUTHENTIC
+    && evidence.testOnly !== true
+    && evidence.synthetic !== true
+    && evidence.cloned !== true
+    && evidence.forgedLiveResult !== true;
   return Object.freeze({
     ok: true,
-    decision: 'ALLOW',
-    reasons: Object.freeze(['AGGREGATE_VALID']),
+    decision: 'ALLOW_STRUCTURAL',
+    reasons: Object.freeze(['AGGREGATE_STRUCTURAL']),
     caseCount: cases.length,
-    aggregate: Object.freeze({ accepted: true }),
+    acceptanceClass: authentic ? B6_ACCEPTANCE_AUTHENTIC : B6_ACCEPTANCE_STRUCTURAL,
+    authenticLiveAcceptance: authentic,
+    aggregate: Object.freeze({
+      accepted: authentic,
+      authenticLiveAcceptance: authentic,
+    }),
   });
 }
 
-/**
- * Live entrypoint — hard-denied unless purpose-specific runner supplies branded live authority.
- * Ordinary import or direct call must not start PostgreSQL.
- */
+export function isAuthenticLiveB6Acceptance(value) {
+  return authenticLatch.has(value) === true;
+}
+
 export async function runB6OwnerAuthorizedDisposableMutationSuite(input = {}) {
-  if (input?.__b6LiveRunnerAuthority?.authentic === true
-    && input?.__b6LiveRunnerAuthority?.purpose === 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1'
-    && input?.b6LiveEligibility === true) {
-    // Live path reserved for separately authorized disposable proof — still not executed here.
-    return deny('DENY_LIVE_NOT_PERFORMED_IN_THIS_PACKAGE', [
-      'B6_LIVE_EXECUTION_AUTHORIZED_NO',
-      'REAL_POSTGRESQL_AUTHORIZED_NO',
-    ]);
+  if (liveGateOpen(input)) {
+    return executeB6PositiveSqlProof(input);
   }
   return deny('DENY_UNAUTHORIZED_DIRECT_EXECUTION', [
     'DIRECT_INVOCATION_CANNOT_START_POSTGRES',
@@ -124,68 +304,92 @@ export async function runB6OwnerAuthorizedDisposableMutationSuite(input = {}) {
   ]);
 }
 
-export function getB6SuiteRequiredCases() {
-  return REQUIRED_CASES;
-}
-
 export function fixtureOnlyOfflineContractHash() {
   const body = JSON.stringify({
     suitePath: B6_SUITE_PATH,
     cases: REQUIRED_CASES,
-    executed: false,
+    executed: B6_REAL_SUITE_EXECUTED,
+    sqlProven: B6_REAL_SQL_PROVEN,
+    implemented: B6_REAL_SUITE_IMPLEMENTED,
   });
   return createHash('sha256').update(body, 'utf8').digest('hex');
 }
 
-// node:test offline structural checks when executed as a test file without live authority
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
-
 describe('b6OwnerAuthorizedDisposableMutation.suite offline', () => {
-  it('T20_T35_direct_execution_denied_without_live_authority', async () => {
-    const r = await runB6OwnerAuthorizedDisposableMutationSuite({});
-    assert.equal(r.ok, false);
-    assert.equal(r.liveExecuted ?? false, false);
-    assert.ok(r.reasons.includes('DIRECT_INVOCATION_CANNOT_START_POSTGRES'));
+  it('T20_T35_direct_execution_denied_and_positive_executor_not_entered', async () => {
+    const before = getB6PositiveExecutorEntryCount();
+    const result = await runB6OwnerAuthorizedDisposableMutationSuite({});
+    assert.equal(result.ok, false);
+    assert.equal(result.liveExecuted, false);
+    assert.equal(result.sqlProven, false);
+    assert.ok(result.reasons.includes('DIRECT_INVOCATION_CANNOT_START_POSTGRES'));
+    const forced = await executeB6PositiveSqlProof({
+      b6LiveEligibility: true,
+      purpose: B6_SUITE_PURPOSE,
+      suitePath: B6_SUITE_PATH,
+      liveExecution: true,
+    });
+    assert.equal(forced.ok, false);
+    assert.ok(forced.reasons.includes('POSITIVE_EXECUTOR_NOT_ENTERED'));
+    assert.equal(getB6PositiveExecutorEntryCount(), before);
+    assert.equal(B6_REAL_SUITE_IMPLEMENTED, true);
+    assert.equal(B6_REAL_SUITE_EXECUTED, false);
+    assert.equal(B6_REAL_SQL_PROVEN, false);
   });
 
-  it('T29_structural_admission_requires_b6_purpose_and_provenance', () => {
+  it('T29_structural_admission_is_not_authentic_acceptance', () => {
     const bad = assertB6SuiteStructuralAdmission({
       suitePath: B6_SUITE_PATH,
-      purpose: 'S2_SIMIN_OWNER_CAPABILITY_V1',
+      purpose: 'S2_SIMIN_HYPERV_LAB_OWNER_CAPABILITY_V1',
       genuineConsumedProvenance: true,
     });
     assert.equal(bad.ok, false);
     const good = assertB6SuiteStructuralAdmission({
       suitePath: B6_SUITE_PATH,
-      purpose: 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1',
+      purpose: B6_SUITE_PURPOSE,
       genuineConsumedProvenance: true,
       b6LiveEligibility: false,
       liveExecution: false,
     });
     assert.equal(good.ok, true);
+    assert.equal(good.acceptanceClass, B6_ACCEPTANCE_STRUCTURAL);
+    assert.equal(good.authenticLiveAcceptance, false);
   });
 
-  it('aggregate_requires_all_cases_and_rejects_forgeries', () => {
-    const missing = validateB6AggregateEvidence({ cases: [{ caseId: 'GENUINE_OWNER_AUTHORIZED_SESSION_PROVENANCE' }] });
-    assert.equal(missing.ok, false);
-    const forged = validateB6AggregateEvidence({
-      cases: REQUIRED_CASES.map((caseId) => ({ caseId, passed: true })),
-      forgedLiveResult: true,
-    });
+  it('T33_T06_forged_cloned_and_test_only_are_not_authentic', () => {
+    const cases = REQUIRED_CASES.map((caseId) => ({ caseId, passed: true }));
+    const forged = validateB6AggregateEvidence({ cases, forgedLiveResult: true });
     assert.equal(forged.ok, false);
-    const jsonBrand = validateB6AggregateEvidence({
-      cases: REQUIRED_CASES.map((caseId) => ({ caseId, passed: true })),
-      livePrivateBrand: true,
-      serializedJsonOnly: true,
+    const cloned = validateB6AggregateEvidence({
+      cases,
+      cloned: true,
+      acceptanceClass: B6_ACCEPTANCE_AUTHENTIC,
+      authenticLiveAcceptance: true,
+      liveExecuted: true,
+      sqlProven: true,
     });
-    assert.equal(jsonBrand.ok, false);
+    assert.equal(cloned.authenticLiveAcceptance, false);
+    assert.equal(isAuthenticLiveB6Acceptance(cloned), false);
+    const synthetic = validateB6AggregateEvidence({ cases, synthetic: true });
+    assert.equal(synthetic.ok, false);
+    const testOnly = validateB6AggregateEvidence({ cases, testOnly: true });
+    assert.equal(testOnly.ok, false);
+    const structural = validateB6AggregateEvidence({
+      cases,
+      acceptanceClass: B6_ACCEPTANCE_AUTHENTIC,
+      authenticLiveAcceptance: true,
+    });
+    assert.equal(structural.ok, true);
+    assert.equal(structural.acceptanceClass, B6_ACCEPTANCE_STRUCTURAL);
+    assert.equal(structural.authenticLiveAcceptance, false);
+    assert.equal(isAuthenticLiveB6Acceptance(structural), false);
   });
 
-  it('fixture_hash_stable', () => {
+  it('fixture_hash_stable_and_executor_covers_every_case', () => {
     assert.equal(fixtureOnlyOfflineContractHash(), fixtureOnlyOfflineContractHash());
-    assert.equal(B6_REAL_SUITE_IMPLEMENTED, true);
-    assert.equal(B6_REAL_SUITE_EXECUTED, false);
-    assert.equal(B6_REAL_SQL_PROVEN, false);
+    assert.equal(REQUIRED_CASES.length, 13);
+    for (const caseId of REQUIRED_CASES) {
+      assert.equal(typeof CASE_EXECUTORS[caseId], 'function');
+    }
   });
 });

@@ -5,7 +5,7 @@
  * OPERATIONAL_ISSUANCE_ENABLED=false — never mints independentOwnerCapabilityLatch.
  */
 
-import { createPublicKey, verify } from 'node:crypto';
+import { createHash, createPublicKey, verify } from 'node:crypto';
 import { existsSync, readFileSync as readFsSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { basename, join as pathJoin, resolve } from 'node:path';
@@ -146,6 +146,8 @@ const verifierIssuedProvenanceLatch = new WeakSet();
 const verifierIssuedProvenanceMeta = new WeakMap();
 const b6ConsumedProvenanceLatch = new WeakSet();
 const b6ConsumedProvenanceMeta = new WeakMap();
+const b6ProvenanceByVerified = new WeakMap();
+const b6MintedJtiSha256 = new Set();
 
 export const S2_OWNER_CAPABILITY_TEST_ONLY_DEPS_PROOF_CLASS =
   'TEST_ONLY_S2_OWNER_CAPABILITY_VERIFIER_DEPS';
@@ -654,10 +656,30 @@ export function verifyS2Tier3OwnerCapabilityArtifact(token, expectation = {}, de
       'TRUST_CLASS_UNRESOLVED',
     ]);
   }
-  return allow({
+  // Reaching here with an atomic registry means consumeAtomic already succeeded.
+  // Process-local record() is not durable consumption and cannot mint B6 provenance.
+  const durableConsumeSucceeded = hasAtomicConsume === true;
+  const suitePath = claims.purpose === S2_OWNER_CAPABILITY_PURPOSE_B6
+    ? normalizeB6ApprovedSuitePath(claims.suitePath)
+    : normalizeApprovedSuitePath(claims.suitePath);
+  const result = allow({
     ...claims,
-    suitePath: normalizeApprovedSuitePath(claims.suitePath),
+    suitePath,
   }, ['SIGNATURE_VALID', 'CLAIMS_VALID'], { trustClass });
+  const b6Trust = classifyB6ConsumptionTrust(
+    trustClass,
+    durableConsumeSucceeded && claims.purpose === S2_OWNER_CAPABILITY_PURPOSE_B6,
+  );
+  if (b6Trust === 'GENUINE_ELIGIBLE') {
+    const minted = mintGenuineConsumedB6Provenance(result, claims);
+    if (!minted.ok) {
+      return deny(S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_REPLAY, [
+        'B6_GENUINE_PROVENANCE_NOT_MINTED',
+        minted.reason,
+      ]);
+    }
+  }
+  return result;
 }
 
 /**
@@ -972,37 +994,70 @@ export function getB6ConsumedProvenanceMeta(value) {
   return b6ConsumedProvenanceMeta.get(value) || null;
 }
 
+export function classifyB6ConsumptionTrust(trustClass, durableConsumeSucceeded) {
+  if (trustClass === 'TEST_ONLY') return 'PERMANENTLY_NON_AUTHENTIC';
+  if (trustClass === 'OWNER_INSTALLED' && durableConsumeSucceeded === true) {
+    return 'GENUINE_ELIGIBLE';
+  }
+  return 'DENY';
+}
+
+function b6Sha256(value) {
+  return createHash('sha256').update(String(value), 'utf8').digest('hex');
+}
+
 /**
- * Brand outer B6 grant after genuine verify+consume path. TEST_ONLY provenance rejected.
+ * Internal only. Caller consumption metadata cannot mint this brand.
+ * Invoked solely after OWNER_INSTALLED verification and durable consumeAtomic success.
  */
-export function createGenuineConsumedB6Provenance(verified, consumeMeta = {}) {
-  if (!isVerifierIssuedCapabilityProvenance(verified) || verified.ok !== true) {
-    throw new TypeError('VERIFIER_ISSUED_CAPABILITY_REQUIRED');
-  }
-  if (verified.claims?.purpose !== S2_OWNER_CAPABILITY_PURPOSE_B6) {
-    throw new TypeError('B6_PURPOSE_REQUIRED');
-  }
+function mintGenuineConsumedB6Provenance(verified, claims) {
   const trustClass = getVerifierIssuedCapabilityTrustClass(verified);
-  if (trustClass === 'TEST_ONLY') {
-    throw new TypeError('TEST_ONLY_CANNOT_MINT_B6_CONSUMED_PROVENANCE');
+  if (classifyB6ConsumptionTrust(trustClass, true) !== 'GENUINE_ELIGIBLE') {
+    return { ok: false, reason: 'PERMANENTLY_NON_AUTHENTIC' };
   }
-  if (consumeMeta.consumed !== true) {
-    throw new TypeError('OUTER_GRANT_MUST_BE_CONSUMED');
+  if (!isNonEmptyString(claims.jti) || !isNonEmptyString(claims.capabilityId)) {
+    return { ok: false, reason: 'GRANT_IDENTITY_REQUIRED' };
+  }
+  if (!/^[0-9a-f]{64}$/.test(String(claims.operationPlanSha256 || ''))) {
+    return { ok: false, reason: 'PLAN_DIGEST_REQUIRED' };
+  }
+  const suitePath = normalizeB6ApprovedSuitePath(claims.suitePath);
+  if (!suitePath) return { ok: false, reason: 'B6_SUITE_REQUIRED' };
+  const jtiSha256 = b6Sha256(claims.jti);
+  if (b6MintedJtiSha256.has(jtiSha256) || b6MintedJtiSha256.has(claims.capabilityId)) {
+    return { ok: false, reason: 'ONE_GRANT_ONE_PROVENANCE' };
   }
   const marker = Object.freeze({
     kind: 'B6_CONSUMED_OUTER_GRANT_PROVENANCE_V1',
     authenticConsumedB6Grant: true,
     reusable: false,
     testOnly: false,
-    operationPlanSha256: verified.claims.operationPlanSha256,
-    suitePath: normalizeB6ApprovedSuitePath(verified.claims.suitePath),
-    jtiSha256: consumeMeta.jtiSha256 || null,
+    operationPlanSha256: claims.operationPlanSha256,
+    suitePath,
+    jtiSha256,
+    capabilityId: String(claims.capabilityId),
   });
+  b6MintedJtiSha256.add(jtiSha256);
+  b6MintedJtiSha256.add(String(claims.capabilityId));
   b6ConsumedProvenanceLatch.add(marker);
   b6ConsumedProvenanceMeta.set(marker, Object.freeze({
-    trustClass,
-    consumedAtMs: consumeMeta.consumedAtMs || null,
+    trustClass: 'OWNER_INSTALLED',
+    durable: true,
+    consumed: true,
+    testOnly: false,
+    jtiSha256,
+    capabilityId: String(claims.capabilityId),
+    operationPlanSha256: claims.operationPlanSha256,
+    suitePath,
+    purpose: S2_OWNER_CAPABILITY_PURPOSE_B6,
   }));
+  b6ProvenanceByVerified.set(verified, marker);
+  return { ok: true, provenance: marker };
+}
+
+export function getAttachedGenuineB6Provenance(verified) {
+  const marker = b6ProvenanceByVerified.get(verified);
+  if (!isGenuineConsumedB6Provenance(marker)) return null;
   return marker;
 }
 
@@ -1012,14 +1067,16 @@ export function __testOnlyMintB6VerifierIssuedCapability(claims) {
     ok: true,
     allowed: true,
     decision: S2_TIER3_OWNER_CAPABILITY_DECISIONS.ALLOW_VERIFY_ONLY,
-    reasons: Object.freeze(['TEST_ONLY_B6_VERIFIER_FIXTURE']),
+    reasons: Object.freeze(['TEST_ONLY_B6_VERIFIER_FIXTURE', 'PERMANENTLY_NON_AUTHENTIC']),
     claims: Object.freeze({ ...claims }),
     operationalIssuanceEnabled: OPERATIONAL_ISSUANCE_ENABLED,
     provenanceProofClass: 'VERIFIER_ISSUED_CAPABILITY_PROVENANCE_V1',
+    testOnly: true,
+    authenticConsumedB6Grant: false,
   });
   verifierIssuedProvenanceLatch.add(result);
   verifierIssuedProvenanceMeta.set(result, Object.freeze({
-    trustClass: 'OWNER_INSTALLED',
+    trustClass: 'TEST_ONLY',
     authorizesLiveSubprocess: false,
   }));
   return result;

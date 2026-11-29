@@ -1,38 +1,102 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  S2_EVIDENCE_REDACTION_001,
   assertNoRawSecretCanaries,
+  projectLegacyRunnerEvidenceEnvelope,
   projectSanitizedOperationalEvidence,
   sanitizeCliTransportBoundary,
   sanitizeRunnerFailureResult,
   sanitizeRunnerSuccessResult,
 } from '../src/sanitizedOperationalEvidence.js';
 
+const CANARY = 'CANARY_SECRET_B6_QA008_DO_NOT_LEAK';
+const RAW_JTI = 'raw-jti-canary-b6-qa008';
+const TOKEN = 'header.payload.signature-canary';
+const SHA = 'ab'.repeat(32);
+
 describe('sanitizedOperationalEvidence', () => {
-  it('T16/T32 excludes raw jti and tokens from projection', () => {
-    const raw = {
+  it('T16_T32_schema_projection_drops_free_form_secrets_and_keeps_legacy_containers', () => {
+    assert.equal(S2_EVIDENCE_REDACTION_001, 'OPEN');
+    const projected = projectSanitizedOperationalEvidence({
       ok: true,
-      jti: 'secret-jti-abc',
-      capabilityToken: 'header.payload.sig',
-      nested: { password: 'x' },
-      jtiSha256: 'safe-hash',
       decision: 'ALLOW',
-    };
-    const out = projectSanitizedOperationalEvidence(raw);
-    const text = JSON.stringify(out);
-    assert.equal(text.includes('secret-jti-abc'), false);
-    assert.equal(text.includes('header.payload'), false);
-    assert.equal(out.jtiSha256, 'safe-hash');
-    const canary = assertNoRawSecretCanaries(out, ['secret-jti-abc', 'header.payload']);
+      jti: RAW_JTI,
+      capabilityToken: TOKEN,
+      password: CANARY,
+      message: CANARY,
+      nested: { password: CANARY },
+      jtiSha256: SHA,
+      reasons: ['SIGNATURE_VALID', CANARY],
+    });
+    const envelope = projectLegacyRunnerEvidenceEnvelope({
+      authorization: {
+        decision: 'ALLOW',
+        token: TOKEN,
+        password: CANARY,
+        jti: RAW_JTI,
+        jtiSha256: SHA,
+      },
+      start: { ok: true, decision: 'ALLOW', message: CANARY },
+      stop: { decision: 'ALLOW' },
+      cleanup: { clientClosed: true },
+      failure: { decision: 'DENY', stack: CANARY, errorClass: 'Error' },
+      suite: {
+        suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
+        purpose: 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1',
+        ownerInstruction: CANARY,
+      },
+    });
+    const text = JSON.stringify({ projected, envelope });
+    const canary = assertNoRawSecretCanaries(envelope, [CANARY, RAW_JTI, TOKEN]);
     assert.equal(canary.ok, true);
+    assert.equal(text.includes(CANARY), false);
+    assert.equal(text.includes(RAW_JTI), false);
+    assert.equal(text.includes(TOKEN), false);
+    assert.equal(projected.jtiSha256, SHA);
+    assert.deepEqual([...projected.reasons], ['SIGNATURE_VALID']);
+    assert.equal(envelope.authorization.decision, 'ALLOW');
+    assert.equal(envelope.authorization.jtiSha256, SHA);
+    assert.equal(envelope.start.ok, true);
+    assert.equal(envelope.stop.decision, 'ALLOW');
+    assert.equal(envelope.cleanup.clientClosed, true);
+    assert.equal(envelope.failure.decision, 'DENY');
+    assert.equal(envelope.failure.errorClass, 'Error');
+    assert.equal(
+      envelope.suite.suitePath,
+      'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
+    );
+    assert.equal(envelope.redactionFinding, 'S2_EVIDENCE_REDACTION_001_OPEN');
   });
 
-  it('runner sanitizers preserve safe aggregates', () => {
-    const ok = sanitizeRunnerSuccessResult({ ok: true, decision: 'ALLOW', sqlSuccessCount: 2 });
-    assert.equal(ok.ok, true);
-    const fail = sanitizeRunnerFailureResult({ decision: 'DENY' }, new Error('boom'));
-    assert.equal(fail.ok, false);
-    const cli = sanitizeCliTransportBoundary({ cliExitCode: 1, transportClassification: 'OFFLINE_CLI' });
+  it('T18_T32_runner_sanitizers_do_not_copy_error_messages_or_stdout', () => {
+    const success = sanitizeRunnerSuccessResult({
+      ok: true,
+      decision: 'ALLOW',
+      sqlSuccessCount: 2,
+      message: CANARY,
+      jtiSha256: SHA,
+    });
+    assert.equal(success.ok, true);
+    assert.equal(success.sqlSuccessCount, 2);
+    assert.equal(JSON.stringify(success).includes(CANARY), false);
+    const failure = sanitizeRunnerFailureResult(
+      { decision: 'DENY', reasons: ['RUNNER_FAILURE'] },
+      new Error(CANARY),
+    );
+    assert.equal(failure.ok, false);
+    assert.equal(failure.errorClass, 'Error');
+    assert.equal(JSON.stringify(failure).includes(CANARY), false);
+    const cli = sanitizeCliTransportBoundary({
+      cliExitCode: 1,
+      transportClassification: 'OFFLINE_CLI',
+      stdoutSafe: CANARY,
+      stderrSafe: CANARY,
+      token: TOKEN,
+    });
     assert.equal(cli.observedSqlExecution, false);
+    assert.equal(cli.cliExitCode, 1);
+    assert.equal(JSON.stringify(cli).includes(CANARY), false);
+    assert.equal(JSON.stringify(cli).includes(TOKEN), false);
   });
 });

@@ -1,179 +1,263 @@
 /**
- * TECP-OPS-PILOT-001 S2 B6 — allowlisted public evidence projection.
- * Does not claim historical R6 artifacts were repaired. S2_EVIDENCE_REDACTION_001 remains OPEN
- * until external launcher/capture QA under separate authorization.
+ * TECP-OPS-PILOT-001 S2 B6 — schema-aware public evidence projection.
+ * Legacy A/B runner containers are preserved. Free-form strings, raw secrets,
+ * and error messages are not copied.
+ * S2_EVIDENCE_REDACTION_001 remains OPEN until a separate launcher/capture
+ * authorization. This module does not close that finding and does not edit launchers.
  */
 
-const ALLOWLIST_KEYS = new Set([
-  'ok', 'decision', 'reasons', 'reason', 'status', 'outcome', 'caseId', 'caseName',
-  'passed', 'failed', 'skipped', 'aggregate', 'accepted', 'denied',
-  'jtiSha256', 'jtiCount', 'replay', 'durability', 'durable', 'replayDenied',
-  'authorizationConsumed', 'reusable', 'standingAuthority', 'operational',
-  'authenticMutationAuthority', 'testOnly', 'exactScopeMatch',
-  'sqlAttemptCount', 'sqlSuccessCount', 'sqlRollbackCount', 'committed',
-  'transactionObservation', 'leaseIdPresent', 'fencingEpochPresent',
-  'bindOutcome', 'releaseOutcome', 'sessionInvalidated', 'clientClosed',
-  'operationPlanSha256', 'suitePath', 'purpose', 'venue', 'repositoryId',
-  'canonicalSha', 'governanceRevision', 'errorClass', 'errorCode',
-  'classification', 'provenanceClass', 'commitOutcome', 'uncertain',
-  'stopActive', 'revoked', 'freshContext', 'crossTransactionDenied',
-  'legacySuiteContractPreserved', 'b6RouteAdmitted', 'liveEligibility',
-  'observations', 'cases', 'summary', 'diagnosticsSafe',
-  'stdoutSafe', 'stderrSafe', 'cliExitCode', 'transportClassification',
-  'observedSqlExecution', 'kid', 'publicKeySpkiSha256', 'ttlMs',
-  'iat', 'nbf', 'exp', 'scopeCount', 'attemptId',
+export const S2_EVIDENCE_REDACTION_001 = 'OPEN';
+
+const LEGACY_CONTAINERS = new Set([
+  'authorization',
+  'start',
+  'stop',
+  'cleanup',
+  'failure',
+  'suite',
+  'evidence',
 ]);
 
-const FORBIDDEN_KEY_PATTERNS = [
-  /^jti$/i,
-  /capabilityJti/i,
-  /rawJti/i,
-  /privateKey/i,
-  /password/i,
-  /secret/i,
-  /token$/i,
-  /signature$/i,
-  /encoded$/i,
-  /connectionString/i,
-  /databaseUrl/i,
-  /ownerInstruction/i,
-  /capabilityToken/i,
-  /presentationId/i,
-  /operationPresentation/i,
-];
+const CODE = /^[A-Z0-9_.:-]{1,96}$/;
+const IDENT = /^[A-Za-z][A-Za-z0-9_]{0,64}$/;
+const SHA256 = /^[0-9a-f]{64}$/;
+const SHA1 = /^[0-9a-f]{40}$/;
+const SUITE_PATH = /^tecp-ops-persistence\/test\/[A-Za-z0-9._-]+\.test\.js$/;
+const PURPOSE = /^[A-Z0-9_]+$/;
 
-const MAX_STRING = 512;
-const MAX_DEPTH = 8;
-const MAX_ARRAY = 64;
+const FIELD_SCHEMA = Object.freeze({
+  ok: 'bool',
+  allowed: 'bool',
+  decision: 'code',
+  reasons: 'codeList',
+  reason: 'code',
+  status: 'code',
+  outcome: 'code',
+  caseId: 'code',
+  caseName: 'code',
+  passed: 'bool',
+  failed: 'bool',
+  skipped: 'bool',
+  aggregate: 'object',
+  accepted: 'bool',
+  denied: 'bool',
+  jtiSha256: 'sha256',
+  jtiCount: 'int',
+  replay: 'code',
+  durability: 'code',
+  durable: 'bool',
+  replayDenied: 'bool',
+  authorizationConsumed: 'bool',
+  reusable: 'bool',
+  standingAuthority: 'bool',
+  operational: 'bool',
+  authenticMutationAuthority: 'bool',
+  authenticLiveAcceptance: 'bool',
+  testOnly: 'bool',
+  exactScopeMatch: 'bool',
+  sqlAttemptCount: 'int',
+  sqlSuccessCount: 'int',
+  sqlRollbackCount: 'int',
+  committed: 'bool',
+  transactionObservation: 'code',
+  leaseIdPresent: 'bool',
+  fencingEpochPresent: 'bool',
+  bindOutcome: 'code',
+  releaseOutcome: 'code',
+  sessionInvalidated: 'bool',
+  clientClosed: 'bool',
+  operationPlanSha256: 'sha256',
+  suitePath: 'suitePath',
+  purpose: 'purpose',
+  venue: 'code',
+  repositoryId: 'identPath',
+  canonicalSha: 'sha1',
+  governanceRevision: 'code',
+  errorClass: 'ident',
+  errorCode: 'code',
+  classification: 'code',
+  provenanceClass: 'code',
+  commitOutcome: 'code',
+  uncertain: 'bool',
+  stopActive: 'bool',
+  revoked: 'bool',
+  freshContext: 'bool',
+  crossTransactionDenied: 'bool',
+  legacySuiteContractPreserved: 'bool',
+  b6RouteAdmitted: 'bool',
+  liveEligibility: 'bool',
+  observations: 'objectList',
+  cases: 'objectList',
+  summary: 'object',
+  diagnosticsSafe: 'code',
+  transportClassification: 'code',
+  observedSqlExecution: 'bool',
+  cliExitCode: 'int',
+  kid: 'ident',
+  publicKeySpkiSha256: 'sha256',
+  ttlMs: 'int',
+  iat: 'int',
+  nbf: 'int',
+  exp: 'int',
+  scopeCount: 'int',
+  attemptId: 'code',
+  acceptanceClass: 'code',
+  redactionFinding: 'code',
+  postgresActions: 'int',
+  dbActions: 'int',
+  prepareInvocationCount: 'int',
+  startInvocationCount: 'int',
+  clientInvocationCount: 'int',
+  liveExecuted: 'bool',
+  sqlProven: 'bool',
+  implemented: 'bool',
+});
+
+const MAX_DEPTH = 6;
+const MAX_ARRAY = 32;
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function isForbiddenKey(key) {
-  const k = String(key);
-  if (ALLOWLIST_KEYS.has(k)) {
-    // still block raw jti even if somehow allowlisted incorrectly
-    if (k === 'jti') return true;
-    return false;
-  }
-  for (const re of FORBIDDEN_KEY_PATTERNS) {
-    if (re.test(k)) return true;
-  }
-  // non-allowlisted keys are excluded (allowlist projection)
-  return true;
+function asCode(value) {
+  if (typeof value !== 'string' || !CODE.test(value)) return undefined;
+  if (/SECRET|PASSWORD|TOKEN|PRIVATE|CREDENTIAL|CANARY/.test(value)) return undefined;
+  return value;
 }
 
-function sanitizeString(value) {
-  const s = String(value);
-  if (s.length <= MAX_STRING) return s;
-  return `${s.slice(0, MAX_STRING)}…[truncated]`;
+function asIdent(value) {
+  return typeof value === 'string' && IDENT.test(value) ? value : undefined;
 }
 
-function projectValue(value, depth) {
-  if (depth > MAX_DEPTH) return '[MAX_DEPTH]';
-  if (value == null) return value;
-  if (typeof value === 'boolean' || typeof value === 'number') {
-    if (typeof value === 'number' && !Number.isFinite(value)) return null;
-    return value;
+function projectField(kind, value, depth) {
+  if (depth > MAX_DEPTH) return undefined;
+  switch (kind) {
+    case 'bool':
+      return typeof value === 'boolean' ? value : undefined;
+    case 'int':
+      return Number.isSafeInteger(value) ? value : undefined;
+    case 'code':
+      return asCode(value);
+    case 'ident':
+      return asIdent(value);
+    case 'sha256':
+      return typeof value === 'string' && SHA256.test(value) ? value : undefined;
+    case 'sha1':
+      return typeof value === 'string' && SHA1.test(value) ? value : undefined;
+    case 'suitePath':
+      return typeof value === 'string' && SUITE_PATH.test(value) ? value : undefined;
+    case 'purpose':
+      return typeof value === 'string' && PURPOSE.test(value) ? value : undefined;
+    case 'identPath':
+      return typeof value === 'string' && /^[A-Za-z0-9._/-]{1,80}$/.test(value) ? value : undefined;
+    case 'codeList':
+      if (!Array.isArray(value)) return undefined;
+      return Object.freeze(value.filter((item) => asCode(item) != null).slice(0, MAX_ARRAY));
+    case 'object':
+      return isPlainObject(value) ? projectSchemaObject(value, depth + 1) : undefined;
+    case 'objectList':
+      if (!Array.isArray(value)) return undefined;
+      return Object.freeze(
+        value
+          .slice(0, MAX_ARRAY)
+          .filter((item) => isPlainObject(item))
+          .map((item) => projectSchemaObject(item, depth + 1)),
+      );
+    default:
+      return undefined;
   }
-  if (typeof value === 'string') return sanitizeString(value);
-  if (typeof value === 'bigint') return String(value);
-  if (typeof value === 'function') return undefined;
-  if (value instanceof Error) {
-    return Object.freeze({
-      errorClass: value.name || 'Error',
-      errorCode: value.code || null,
-      message: sanitizeString(value.message || 'error'),
-    });
-  }
-  if (Array.isArray(value)) {
-    const out = [];
-    for (let i = 0; i < Math.min(value.length, MAX_ARRAY); i += 1) {
-      const v = projectValue(value[i], depth + 1);
-      if (v !== undefined) out.push(v);
+}
+
+function projectSchemaObject(value, depth) {
+  if (!isPlainObject(value) || depth > MAX_DEPTH) return Object.freeze({});
+  const out = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (LEGACY_CONTAINERS.has(key)) {
+      if (isPlainObject(child)) out[key] = projectSchemaObject(child, depth + 1);
+      continue;
     }
-    return out;
+    const kind = FIELD_SCHEMA[key];
+    if (!kind) continue;
+    const projected = projectField(kind, child, depth);
+    if (projected !== undefined) out[key] = projected;
   }
-  if (isPlainObject(value)) {
-    const out = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (isForbiddenKey(k)) continue;
-      // allow nested objects under allowlisted container keys only
-      if (!ALLOWLIST_KEYS.has(k) && !isPlainObject(v) && !Array.isArray(v)) continue;
-      if (!ALLOWLIST_KEYS.has(k)) continue;
-      const pv = projectValue(v, depth + 1);
-      if (pv !== undefined) out[k] = pv;
-    }
-    return out;
-  }
-  return undefined;
+  return Object.freeze(out);
 }
 
-/**
- * Project a safe public evidence copy. Original object is not mutated.
- */
-export function projectSanitizedOperationalEvidence(input) {
-  if (input == null) {
-    return Object.freeze({ ok: false, decision: 'DENY', reasons: Object.freeze(['EVIDENCE_INPUT_REQUIRED']) });
-  }
-  const projected = projectValue(input, 0);
-  if (!isPlainObject(projected)) {
-    return Object.freeze({
-      ok: false,
-      decision: 'DENY',
-      reasons: Object.freeze(['EVIDENCE_PROJECTION_FAILED']),
-      classification: 'SANITIZED_OPERATIONAL_EVIDENCE_V1',
-    });
-  }
+function withRedactionStatus(projected) {
   return Object.freeze({
     ...projected,
     classification: 'SANITIZED_OPERATIONAL_EVIDENCE_V1',
+    redactionFinding: 'S2_EVIDENCE_REDACTION_001_OPEN',
   });
+}
+
+export function projectSanitizedOperationalEvidence(input) {
+  if (!isPlainObject(input)) {
+    return withRedactionStatus({
+      ok: false,
+      decision: 'DENY',
+      reasons: Object.freeze(['EVIDENCE_INPUT_REQUIRED']),
+    });
+  }
+  return withRedactionStatus(projectSchemaObject(input, 0));
+}
+
+/**
+ * Preserve the legacy runner evidence container keys and schema-project their contents.
+ */
+export function projectLegacyRunnerEvidenceEnvelope(parts = {}) {
+  const source = isPlainObject(parts) ? parts : {};
+  const envelope = {};
+  for (const key of ['authorization', 'start', 'stop', 'cleanup', 'failure', 'suite']) {
+    envelope[key] = isPlainObject(source[key]) ? projectSchemaObject(source[key], 1) : null;
+  }
+  return withRedactionStatus(envelope);
 }
 
 export function sanitizeRunnerSuccessResult(result) {
   return projectSanitizedOperationalEvidence({
     ok: result?.ok === true,
-    decision: result?.decision || (result?.ok ? 'ALLOW' : 'DENY'),
+    decision: asCode(result?.decision) || (result?.ok === true ? 'ALLOW' : 'DENY'),
     suitePath: result?.suitePath,
     purpose: result?.purpose,
     aggregate: result?.aggregate,
     cases: result?.cases,
     observations: result?.observations,
-    jtiSha256: result?.jtiSha256 || result?.authorization?.jtiSha256,
+    jtiSha256: result?.jtiSha256,
     jtiCount: result?.jtiCount,
     replay: result?.replay,
     durability: result?.durability,
     sqlAttemptCount: result?.sqlAttemptCount,
     sqlSuccessCount: result?.sqlSuccessCount,
+    sqlRollbackCount: result?.sqlRollbackCount,
     bindOutcome: result?.bindOutcome,
     releaseOutcome: result?.releaseOutcome,
-    sessionInvalidated: result?.sessionInvalidated,
-    clientClosed: result?.clientClosed,
+    sessionInvalidated: result?.sessionInvalidated === true,
+    clientClosed: result?.clientClosed === true,
     operationPlanSha256: result?.operationPlanSha256,
     liveEligibility: result?.liveEligibility === true,
     authenticMutationAuthority: result?.authenticMutationAuthority === true,
+    authenticLiveAcceptance: result?.authenticLiveAcceptance === true,
     testOnly: result?.testOnly === true,
-    standingAuthority: result?.standingAuthority === true,
-    operational: result?.operational === true,
+    standingAuthority: false,
+    operational: false,
+    acceptanceClass: result?.acceptanceClass,
+    postgresActions: result?.postgresActions,
   });
 }
 
 export function sanitizeRunnerFailureResult(result, err) {
   const base = isPlainObject(result) ? result : {};
-  const errProj = err instanceof Error
-    ? { errorClass: err.name, errorCode: err.code || null, message: sanitizeString(err.message || '') }
-    : (typeof err === 'string' ? { errorClass: 'Error', message: sanitizeString(err) } : null);
   return projectSanitizedOperationalEvidence({
     ok: false,
-    decision: base.decision || 'DENY',
-    reasons: base.reasons || ['RUNNER_FAILURE'],
+    decision: asCode(base.decision) || 'DENY',
+    reasons: Array.isArray(base.reasons) ? base.reasons : ['RUNNER_FAILURE'],
     suitePath: base.suitePath,
     purpose: base.purpose,
-    errorClass: errProj?.errorClass || base.errorClass,
-    errorCode: errProj?.errorCode || base.errorCode,
-    diagnosticsSafe: errProj?.message || base.diagnosticsSafe,
+    errorClass: err instanceof Error ? err.name : base.errorClass,
+    errorCode: err instanceof Error ? err.code : base.errorCode,
     jtiSha256: base.jtiSha256,
     jtiCount: base.jtiCount,
     sessionInvalidated: base.sessionInvalidated === true,
@@ -181,29 +265,32 @@ export function sanitizeRunnerFailureResult(result, err) {
     liveEligibility: false,
     operational: false,
     standingAuthority: false,
+    authenticLiveAcceptance: false,
+    testOnly: base.testOnly === true,
   });
 }
 
 export function sanitizeCliTransportBoundary(payload) {
-  const projected = projectSanitizedOperationalEvidence(payload);
+  const projected = projectSanitizedOperationalEvidence(isPlainObject(payload) ? payload : {});
   return Object.freeze({
     ...projected,
-    transportClassification: payload?.transportClassification || 'OFFLINE_CLI',
+    transportClassification: asCode(payload?.transportClassification) || 'OFFLINE_CLI',
     observedSqlExecution: payload?.observedSqlExecution === true,
     cliExitCode: Number.isSafeInteger(payload?.cliExitCode) ? payload.cliExitCode : null,
-    stdoutSafe: typeof payload?.stdoutSafe === 'string' ? sanitizeString(payload.stdoutSafe) : undefined,
-    stderrSafe: typeof payload?.stderrSafe === 'string' ? sanitizeString(payload.stderrSafe) : undefined,
   });
 }
 
 export function assertNoRawSecretCanaries(evidence, canaries) {
   const text = JSON.stringify(evidence);
   const hits = [];
-  for (const c of canaries || []) {
-    if (typeof c === 'string' && c.length > 0 && text.includes(c)) hits.push('CANARY_LEAK');
+  for (const canary of canaries || []) {
+    if (typeof canary === 'string' && canary.length > 0 && text.includes(canary)) {
+      hits.push('CANARY_LEAK');
+    }
   }
   return Object.freeze({
     ok: hits.length === 0,
     hits: Object.freeze(hits),
+    redactionFinding: S2_EVIDENCE_REDACTION_001,
   });
 }
