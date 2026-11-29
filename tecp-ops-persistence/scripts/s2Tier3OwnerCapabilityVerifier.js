@@ -28,7 +28,11 @@ import {
   OPS_PILOT_OWNER_TRUST_REGISTRY_RELATIVE_DIR,
   OPS_PILOT_PINNED_MAIN_SHA,
   OPS_PILOT_TIER3_AUTHORIZED,
+  OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH,
+  OPS_PILOT_B6_LIVE_ELIGIBILITY,
+  OPS_PILOT_B6_CAPABILITY_PURPOSE,
   normalizeApprovedSuitePath,
+  normalizeB6ApprovedSuitePath,
 } from '../src/disposableOpsPilotDbHarness.js';
 
 export const OPERATIONAL_ISSUANCE_ENABLED = false;
@@ -36,6 +40,8 @@ export const S2_OWNER_CAPABILITY_KIND = 'TECP_OPS_S2_TIER3_OWNER_CAPABILITY_V1';
 export const S2_OWNER_CAPABILITY_PURPOSE = 'S2_WSL_LAB_OWNER_CAPABILITY_V1';
 export const S2_OWNER_CAPABILITY_PURPOSE_WSL_LEGACY = S2_OWNER_CAPABILITY_PURPOSE;
 export const S2_OWNER_CAPABILITY_PURPOSE_SIMIN = 'S2_SIMIN_HYPERV_LAB_OWNER_CAPABILITY_V1';
+export const S2_OWNER_CAPABILITY_PURPOSE_B6 = 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1';
+export const S2_OWNER_CAPABILITY_ISSUER_B6 = 'titangold-owner-s2-b6-simin-hyperv-lab';
 export const S2_OWNER_CAPABILITY_REPOSITORY_ID = 'sepehrraeisi/TitanGold';
 export const S2_OWNER_CAPABILITY_ALG = 'Ed25519';
 export const S2_OWNER_CAPABILITY_ISSUER = 'titangold-owner-s2-wsl-lab';
@@ -88,6 +94,22 @@ const CLAIM_KEY_ORDER_LEGACY_WSL = Object.freeze([
   'repositoryId',
   'suitePath',
 ]);
+const CLAIM_KEY_ORDER_B6 = Object.freeze([
+  'alg',
+  'capabilityId',
+  'exp',
+  'iss',
+  'jti',
+  'kid',
+  'kind',
+  'nbf',
+  'operationPlanSha256',
+  'pinnedMainSha',
+  'purpose',
+  'repositoryId',
+  'suitePath',
+  'venue',
+]);
 const CLAIM_KEY_ORDER_SIMIN = Object.freeze([
   'alg',
   'capabilityId',
@@ -122,6 +144,8 @@ const ownerInstalledAuthoritativeBindings = new WeakMap();
  */
 const verifierIssuedProvenanceLatch = new WeakSet();
 const verifierIssuedProvenanceMeta = new WeakMap();
+const b6ConsumedProvenanceLatch = new WeakSet();
+const b6ConsumedProvenanceMeta = new WeakMap();
 
 export const S2_OWNER_CAPABILITY_TEST_ONLY_DEPS_PROOF_CLASS =
   'TEST_ONLY_S2_OWNER_CAPABILITY_VERIFIER_DEPS';
@@ -225,6 +249,7 @@ function canonicalJson(value, keyOrder = CLAIM_KEY_ORDER_LEGACY_WSL) {
 }
 
 function claimKeyOrderForPurpose(purpose) {
+  if (purpose === S2_OWNER_CAPABILITY_PURPOSE_B6) return CLAIM_KEY_ORDER_B6;
   if (purpose === S2_OWNER_CAPABILITY_PURPOSE_SIMIN) return CLAIM_KEY_ORDER_SIMIN;
   return CLAIM_KEY_ORDER_LEGACY_WSL;
 }
@@ -357,6 +382,7 @@ function validateClaimShape(claims, expectation = {}) {
       return 'LEGACY_WSL_PURPOSE_FOR_SIMIN';
     }
     if (claims.purpose !== S2_OWNER_CAPABILITY_PURPOSE_SIMIN) return 'WRONG_PURPOSE';
+    if (normalizeB6ApprovedSuitePath(claims.suitePath)) return 'WRONG_SUITE';
     if (claims.iss !== S2_OWNER_CAPABILITY_ISSUER_SIMIN) return 'MALFORMED';
     if (claims.venue !== S2_OWNER_CAPABILITY_VENUE_SIMIN) return 'WRONG_VENUE';
     if (expectation.venue && expectation.venue !== claims.venue) return 'WRONG_VENUE';
@@ -371,6 +397,7 @@ function validateClaimShape(claims, expectation = {}) {
   } else {
     if (claims.pinnedMainSha !== OPS_PILOT_PINNED_MAIN_SHA) return 'WRONG_SHA';
     if (claims.purpose !== S2_OWNER_CAPABILITY_PURPOSE) return 'WRONG_PURPOSE';
+    if (normalizeB6ApprovedSuitePath(claims.suitePath)) return 'WRONG_SUITE';
     if (claims.iss !== S2_OWNER_CAPABILITY_ISSUER) return 'MALFORMED';
   }
   const suite = normalizeApprovedSuitePath(claims.suitePath);
@@ -385,6 +412,27 @@ function validateClaimShape(claims, expectation = {}) {
   if (claims.exp - claims.nbf > OPS_PILOT_MAX_ONESHOT_TTL_MS) return 'EXCESSIVE_TTL';
   if (expectation.capabilityId && expectation.capabilityId !== claims.capabilityId) {
     return 'WRONG_CAPABILITY_ID';
+  }
+
+  if (claims.purpose === S2_OWNER_CAPABILITY_PURPOSE_B6) {
+    if (expectPurpose && expectPurpose !== S2_OWNER_CAPABILITY_PURPOSE_B6) return 'WRONG_PURPOSE';
+    if (claims.iss !== S2_OWNER_CAPABILITY_ISSUER_B6) return 'MALFORMED';
+    if (claims.venue !== S2_OWNER_CAPABILITY_VENUE_SIMIN) return 'WRONG_VENUE';
+    if (!/^[0-9a-f]{64}$/.test(String(claims.operationPlanSha256 || ''))) return 'MALFORMED';
+    const b6Suite = normalizeB6ApprovedSuitePath(claims.suitePath);
+    if (!b6Suite) return 'WRONG_SUITE';
+    if (expectation.suitePath && expectation.suitePath !== b6Suite) return 'WRONG_SUITE';
+    if (OPS_PILOT_B6_LIVE_ELIGIBILITY !== false) return 'WRONG_PURPOSE';
+    if (!/^[0-9a-f]{40}$/.test(String(claims.pinnedMainSha || ''))) return 'WRONG_SHA';
+    if (expectation.pinnedMainSha && claims.pinnedMainSha !== expectation.pinnedMainSha) {
+      return 'WRONG_SHA';
+    }
+    if (expectation.operationPlanSha256
+      && expectation.operationPlanSha256 !== claims.operationPlanSha256) {
+      return 'WRONG_CAPABILITY_ID';
+    }
+  } else if (normalizeB6ApprovedSuitePath(claims.suitePath)) {
+    return 'WRONG_PURPOSE';
   }
   return null;
 }
@@ -911,6 +959,82 @@ export function runS2Tier3OwnerCapabilityVerifierCli(argv = process.argv, deps =
   const token = argv[2] || '';
   // CLI never enables test mode implicitly. Absent trusted deps => fail closed.
   return verifyS2Tier3OwnerCapabilityArtifact(token, {}, deps || {});
+}
+
+
+
+export function isGenuineConsumedB6Provenance(value) {
+  return value != null && typeof value === 'object' && b6ConsumedProvenanceLatch.has(value);
+}
+
+export function getB6ConsumedProvenanceMeta(value) {
+  if (!isGenuineConsumedB6Provenance(value)) return null;
+  return b6ConsumedProvenanceMeta.get(value) || null;
+}
+
+/**
+ * Brand outer B6 grant after genuine verify+consume path. TEST_ONLY provenance rejected.
+ */
+export function createGenuineConsumedB6Provenance(verified, consumeMeta = {}) {
+  if (!isVerifierIssuedCapabilityProvenance(verified) || verified.ok !== true) {
+    throw new TypeError('VERIFIER_ISSUED_CAPABILITY_REQUIRED');
+  }
+  if (verified.claims?.purpose !== S2_OWNER_CAPABILITY_PURPOSE_B6) {
+    throw new TypeError('B6_PURPOSE_REQUIRED');
+  }
+  const trustClass = getVerifierIssuedCapabilityTrustClass(verified);
+  if (trustClass === 'TEST_ONLY') {
+    throw new TypeError('TEST_ONLY_CANNOT_MINT_B6_CONSUMED_PROVENANCE');
+  }
+  if (consumeMeta.consumed !== true) {
+    throw new TypeError('OUTER_GRANT_MUST_BE_CONSUMED');
+  }
+  const marker = Object.freeze({
+    kind: 'B6_CONSUMED_OUTER_GRANT_PROVENANCE_V1',
+    authenticConsumedB6Grant: true,
+    reusable: false,
+    testOnly: false,
+    operationPlanSha256: verified.claims.operationPlanSha256,
+    suitePath: normalizeB6ApprovedSuitePath(verified.claims.suitePath),
+    jtiSha256: consumeMeta.jtiSha256 || null,
+  });
+  b6ConsumedProvenanceLatch.add(marker);
+  b6ConsumedProvenanceMeta.set(marker, Object.freeze({
+    trustClass,
+    consumedAtMs: consumeMeta.consumedAtMs || null,
+  }));
+  return marker;
+}
+
+export function __testOnlyMintB6VerifierIssuedCapability(claims) {
+  if (!isPlainObject(claims)) throw new TypeError('CLAIMS_REQUIRED');
+  const result = Object.freeze({
+    ok: true,
+    allowed: true,
+    decision: S2_TIER3_OWNER_CAPABILITY_DECISIONS.ALLOW_VERIFY_ONLY,
+    reasons: Object.freeze(['TEST_ONLY_B6_VERIFIER_FIXTURE']),
+    claims: Object.freeze({ ...claims }),
+    operationalIssuanceEnabled: OPERATIONAL_ISSUANCE_ENABLED,
+    provenanceProofClass: 'VERIFIER_ISSUED_CAPABILITY_PROVENANCE_V1',
+  });
+  verifierIssuedProvenanceLatch.add(result);
+  verifierIssuedProvenanceMeta.set(result, Object.freeze({
+    trustClass: 'OWNER_INSTALLED',
+    authorizesLiveSubprocess: false,
+  }));
+  return result;
+}
+
+export function evaluateB6CapabilityLiveEligibilityFromGovernance() {
+  if (OPS_PILOT_B6_LIVE_ELIGIBILITY !== false) {
+    return deny(S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_LIVE_SPAWN_INELIGIBLE, [
+      'B6_LIVE_ELIGIBILITY_NOT_EFFECTIVE',
+    ], { liveSpawnEligible: false, b6LiveEligibility: true });
+  }
+  return deny(S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_LIVE_SPAWN_INELIGIBLE, [
+    'B6_LIVE_ELIGIBILITY=NO',
+    'GOVERNANCE_CLOSED',
+  ], { liveSpawnEligible: false, b6LiveEligibility: false });
 }
 
 if (isDirectVerifierCliEntrypoint()) {

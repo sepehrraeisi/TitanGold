@@ -27,6 +27,9 @@ import {
   TIER3_FINAL_EXECUTION_CONTRACT,
   TIER3_REQUIRED_EXTERNAL_TRUST_COMPONENTS,
   assertApprovedSuiteAllowlist,
+  OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH,
+  OPS_PILOT_B6_CAPABILITY_PURPOSE,
+  resolveOwnerRunnerSuiteAdmission,
   brandVerifiedIndependentOwnerCapability,
   cancelOwnerOneShotTicket,
   createDisposableOpsPilotClusterController,
@@ -52,6 +55,12 @@ import {
   observeCanonicalRepositoryHeadSha,
 } from '../src/disposableOpsPilotDbHarness.js';
 import {
+  sanitizeCliTransportBoundary,
+  projectSanitizedOperationalEvidence,
+  sanitizeRunnerFailureResult,
+  sanitizeRunnerSuccessResult,
+} from '../src/sanitizedOperationalEvidence.js';
+import {
   applyDisposableOpsPilotSchemaBootstrap,
 } from '../src/disposableOpsPilotSchemaBootstrap.js';
 import {
@@ -66,6 +75,7 @@ import {
   isVerifierIssuedCapabilityProvenance,
   verifierIssuedCapabilityAuthorizesLiveSubprocess,
   verifyS2Tier3OwnerCapabilityArtifact,
+  S2_OWNER_CAPABILITY_PURPOSE_B6,
 } from './s2Tier3OwnerCapabilityVerifier.js';
 
 export const OWNER_RUNNER_MODE = 'OWNER_CONTROLLED_TIER3_LOCAL_RUNNER_DEFAULT_DENY';
@@ -482,7 +492,7 @@ function lifecycleStageEvidence(stage, result, error = null) {
 }
 
 function evidenceEnvelope(parts = {}) {
-  return Object.freeze({
+  const raw = Object.freeze({
     authorization: parts.authorization || null,
     start: parts.start || null,
     stop: parts.stop || null,
@@ -490,6 +500,7 @@ function evidenceEnvelope(parts = {}) {
     failure: parts.failure || null,
     suite: parts.suite || null,
   });
+  return projectSanitizedOperationalEvidence({ evidence: raw });
 }
 
 /**
@@ -560,6 +571,9 @@ async function loadSuiteExecutor(suitePath) {
   if (suitePath === OPS_PILOT_APPROVED_TEST_ACTIONS[1]) {
     return import('../test/cp2DbDispatcherIntegration.test.js');
   }
+  if (suitePath === OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH) {
+    return import('../test/b6OwnerAuthorizedDisposableMutation.suite.test.js');
+  }
   return null;
 }
 
@@ -627,7 +641,16 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
     };
   }
 
-  const suiteCheck = assertApprovedSuiteAllowlist(request.suitePath);
+  let suiteCheck = assertApprovedSuiteAllowlist(request.suitePath);
+  if (!suiteCheck.ok) {
+  suiteCheck = resolveOwnerRunnerSuiteAdmission(request.suitePath, {
+      purpose: request.b6Purpose
+        || request.purpose
+        || request.capabilityPurpose
+        || request.verifiedCapability?.claims?.purpose,
+      verifiedClaims: request.verifiedCapability?.claims,
+    });
+  }
   if (!suiteCheck.ok) {
     return {
       ...deny(OWNER_RUNNER_DECISIONS.DENY_UNAPPROVED_SUITE, suiteCheck.reasons || []),
@@ -654,6 +677,7 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
       ? '0000000000000000000000000000000000000000'
       : (request.repositorySha || OPS_PILOT_PINNED_MAIN_SHA),
     approvedActions: [suiteCheck.suitePath],
+    b6PurposeScopedRoute: suiteCheck.b6PurposeScopedRoute === true,
     executablePath: request.executablePath || execPath,
     harnessModulePath: request.harnessModulePath || resolve(
       dirname(RUNNER_MODULE_PATH),
@@ -1223,6 +1247,23 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
       || suiteCheck.suitePath === OPS_PILOT_APPROVED_TEST_ACTIONS[1]
       || suiteCheck.suitePath === 'tecp-ops-persistence/test/cp2DbFencingDurability.test.js'
       || suiteCheck.suitePath === 'tecp-ops-persistence/test/cp2DbDispatcherIntegration.test.js';
+    const isB6PurposeScopedSuite = suiteCheck.suitePath === OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH
+      || suiteCheck.b6PurposeScopedRoute === true;
+    if (isB6PurposeScopedSuite) {
+      const closed = await boundedEndStopCleanup(controller, clientResult?.client);
+      return {
+        ...deny(OWNER_RUNNER_DECISIONS.DENY_LIVE_DB_GATE_CLOSED, [
+          'B6_LIVE_ELIGIBILITY_CLOSED',
+          'B6_PURPOSE_SCOPED_ROUTE_OFFLINE_ONLY',
+        ]),
+        evidence: evidenceEnvelope({
+          failure: { decision: 'B6_LIVE_ELIGIBILITY_CLOSED' },
+          suitePath: suiteCheck.suitePath,
+          purpose: S2_OWNER_CAPABILITY_PURPOSE_B6,
+        }),
+        postgresActions: started.postgresActions || 0,
+      };
+    }
     const authorityResult = createLiveSuiteExecutionAuthority({
       proofClass: LIVE_SUITE_EXECUTION_AUTHORITY_PROOF_CLASS,
       ownedController: controller,
@@ -1774,13 +1815,13 @@ const __autoCli = isDirectCliEntrypoint();
 if (__autoCli) {
   runOwnerControlledTier3LocalRunnerCli(process.argv).then((result) => {
     // Structured evidence only — never spawn PostgreSQL from default CLI.
-    process.stdout.write(`${JSON.stringify({
+    process.stdout.write(`${JSON.stringify(sanitizeCliTransportBoundary({
       ok: result.ok,
       decision: result.decision,
       reasons: result.reasons,
       postgresActions: result.postgresActions,
       ownerInvocationIndependentlyVerifiable: result.ownerInvocationIndependentlyVerifiable,
-    })}\n`);
+    }))}\n`);
     process.exitCode = result.ok ? 0 : 1;
   }).catch((error) => {
     process.stderr.write(`${String(error && error.stack ? error.stack : error)}\n`);

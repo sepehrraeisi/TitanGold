@@ -93,6 +93,15 @@ export const OPS_PILOT_APPROVED_TEST_ACTIONS = Object.freeze([
   'tecp-ops-persistence/test/cp2DbDispatcherIntegration.test.js',
 ]);
 
+/** Purpose-scoped B6 suite — NOT appended to legacy two-entry allowlist. */
+export const OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH = Object.freeze(
+  'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
+);
+/** Governance: live B6 remains ineligible in this offline implementation slice. */
+export const OPS_PILOT_B6_LIVE_ELIGIBILITY = false;
+export const OPS_PILOT_B6_CAPABILITY_PURPOSE = 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1';
+
+
 /**
  * Non-executable future Tier-3 contract (documentation + offline readiness only).
  * Does not authorize PostgreSQL, Worker, MCP mutation, dispatch, or Production.
@@ -601,6 +610,8 @@ export function evaluateOwnerControlledLocalRunnerEvidence(evidence = {}, deps =
     if (s.endsWith('.test.js')) {
       const allowed = OPS_PILOT_APPROVED_TEST_ACTIONS.some(
         (a) => s === a || s.endsWith(`/${a}`) || s.endsWith(a),
+      ) || (
+        normalizeB6ApprovedSuitePath(s) != null && evidence.b6PurposeScopedRoute === true
       );
       if (!allowed) {
         return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, [
@@ -2578,13 +2589,18 @@ export function assertHarnessSourceHasNoEagerPgImport(sourceText) {
 
 export function assertHarnessSourceHasOwnedClientConnectBeforeLatch(sourceText) {
   const text = String(sourceText || '');
-  const connectIdx = text.indexOf('await client.connect()');
-  const latchIdx = text.indexOf('ownedClusterClientLatch.add(client)');
+  const fnStart = text.indexOf('export function assertHarnessSourceHasOwnedClientConnectBeforeLatch');
+  const fnEnd = text.indexOf('export function assertHarnessSourceHasClientEndBeforePostgresStop', fnStart);
+  const scanText = fnStart >= 0 && fnEnd > fnStart
+    ? text.slice(0, fnStart) + text.slice(fnEnd)
+    : text;
+  const connectIdx = scanText.indexOf('await client.connect()');
+  const latchIdx = scanText.indexOf('ownedClusterClientLatch.add(client)');
   // Build needles at runtime so this helper source cannot false-positive itself.
   const createdEmit = "reasons: Object.freeze(['LIVE_OWNED_UNIX_SOCKET_CLIENT_" + "CREATED'])";
   const connectedToken = 'LIVE_OWNED_UNIX_SOCKET_CLIENT_' + 'CONNECTED';
-  const createdOnlyReason = text.includes(createdEmit);
-  const connectedReason = text.includes(connectedToken);
+  const createdOnlyReason = scanText.includes(createdEmit);
+  const connectedReason = scanText.includes(connectedToken);
   const ok = connectIdx >= 0
     && latchIdx >= 0
     && connectIdx < latchIdx
@@ -2613,6 +2629,61 @@ export function assertHarnessSourceHasClientEndBeforePostgresStop(sourceText) {
   });
 }
 
+
+export function normalizeB6ApprovedSuitePath(suitePath) {
+  const s = String(suitePath || '');
+  const approved = OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH;
+  if (s === approved || s.endsWith(`/${approved}`) || s.endsWith(approved)) {
+    return approved;
+  }
+  return null;
+}
+export const B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_SUITE_PATH = OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH;
+export const B6_OWNER_CAPABILITY_PURPOSE = OPS_PILOT_B6_CAPABILITY_PURPOSE;
+export const normalizeB6SuitePath = normalizeB6ApprovedSuitePath;
+
+
+export function assertB6PurposeSuitePairing(suitePath, purpose) {
+  const normalized = normalizeB6ApprovedSuitePath(suitePath);
+  if (!normalized) {
+    return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, [
+      'B6_SUITE_PATH_REQUIRED',
+      String(suitePath || 'MISSING'),
+    ]);
+  }
+  if (purpose !== OPS_PILOT_B6_CAPABILITY_PURPOSE) {
+    return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, [
+      'B6_PURPOSE_REQUIRED',
+      `GOT=${String(purpose || 'MISSING')}`,
+    ]);
+  }
+  if (OPS_PILOT_B6_LIVE_ELIGIBILITY !== false) {
+    return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY, [
+      'B6_LIVE_ELIGIBILITY_CLOSED',
+    ]);
+  }
+  return Object.freeze({
+    ok: true,
+    allowed: true,
+    suitePath: normalized,
+    route: 'B6_PURPOSE_SCOPED',
+    liveEligible: false,
+    b6PurposeScopedRoute: true,
+  });
+}
+
+export function resolveOwnerRunnerSuiteAdmission(suitePath, options = {}) {
+  const legacy = assertApprovedSuiteAllowlist(suitePath);
+  if (legacy.ok) {
+    return Object.freeze({ ...legacy, route: 'LEGACY_A_B', b6PurposeScopedRoute: false });
+  }
+  const purpose = options.purpose
+    || options.capabilityPurpose
+    || options.verifiedClaims?.purpose
+    || null;
+  return assertB6PurposeSuitePairing(suitePath, purpose);
+}
+
 export function normalizeApprovedSuitePath(suitePath) {
   const s = String(suitePath || '');
   for (const approved of OPS_PILOT_APPROVED_TEST_ACTIONS) {
@@ -2622,6 +2693,7 @@ export function normalizeApprovedSuitePath(suitePath) {
   }
   return null;
 }
+
 
 export function assertApprovedSuiteAllowlist(suitePath) {
   const normalized = normalizeApprovedSuitePath(suitePath);

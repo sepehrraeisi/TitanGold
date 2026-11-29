@@ -2515,3 +2515,29 @@ describe('S2 G3 A02 fencing epoch offline contract', () => {
     assert.equal(Math.max(1, epoch - 1), epoch);
   });
 });
+
+describe('S2 B6 purpose-scoped routing regressions', () => {
+  it('T28 preserves legacy two-suite allowlist unchanged', () => {
+    assert.deepEqual([...OPS_PILOT_APPROVED_TEST_ACTIONS], [
+      'tecp-ops-persistence/test/cp2DbFencingDurability.test.js',
+      'tecp-ops-persistence/test/cp2DbDispatcherIntegration.test.js',
+    ]);
+    assert.equal(OPS_PILOT_APPROVED_TEST_ACTIONS.length, 2);
+  });
+
+  it('T21/T22 purpose pairing and wrong path fail closed', async () => {
+    const h = await import('../src/disposableOpsPilotDbHarness.js');
+    const b6 = h.OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH;
+    assert.equal(h.assertB6PurposeSuitePairing(b6, h.OPS_PILOT_B6_CAPABILITY_PURPOSE).ok, true);
+    assert.equal(h.assertB6PurposeSuitePairing(b6, 'S2_SIMIN_HYPERV_LAB_OWNER_CAPABILITY_V1').ok, false);
+    assert.equal(h.assertApprovedSuiteAllowlist(b6).ok, false);
+    assert.equal(
+      h.resolveOwnerRunnerSuiteAdmission(
+        b6,
+        { purpose: h.OPS_PILOT_B6_CAPABILITY_PURPOSE },
+      ).ok,
+      true,
+    );
+    assert.equal(h.normalizeB6ApprovedSuitePath('wrong/path.test.js'), null);
+  });
+});
