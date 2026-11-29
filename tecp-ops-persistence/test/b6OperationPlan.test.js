@@ -24,9 +24,26 @@ const basePlan = () => ({
   permittedOperations: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
   maxOperationCount: 2,
   allowedOrdering: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
-  leaseIdempotencyBindingRules: { bindKey: 'canonical' },
+  leaseIdempotencyBindingRules: {
+    failedAttemptsConsumeBudget: true,
+    fencingEpochDistinctFromObservedVersion: true,
+    releaseExpectedVersionSource: 'OBSERVED_LEASE_VERSION',
+    bindAndReleaseUseDistinctTransactions: true,
+    idempotencyBindsTaskActorResourceLease: true,
+  },
   exp: Date.now() + 600_000,
-  expectedNegativeBoundaries: ['DENY_WRONG_PRINCIPAL'],
+  expectedNegativeBoundaries: [
+    {
+      scenarioId: 'DENY_WRONG_PRINCIPAL',
+      consumesAttempt: true,
+      authorization: 'INCLUDED_IN_GRANT_BUDGET',
+    },
+    {
+      scenarioId: 'DENY_REPLAY',
+      consumesAttempt: true,
+      authorization: 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
+    },
+  ],
   workerMcpProductionAuthority: 'DENY',
 });
 
@@ -67,5 +84,37 @@ describe('b6OperationPlan offline contract', () => {
     assert.equal(left, right);
     assert.match(left, /^b6op1_/);
     assert.notEqual(encodeB6OperationId(['AB', 'C']), encodeB6OperationId(['A', 'BC']));
+  });
+
+  it('T23_semantic_lease_rules_and_negative_scenarios_fail_closed', () => {
+    assert.equal(
+      validateB6OperationPlan({ ...basePlan(), leaseIdempotencyBindingRules: { bindKey: 'canonical' } }).ok,
+      false,
+    );
+    assert.equal(
+      validateB6OperationPlan({
+        ...basePlan(),
+        leaseIdempotencyBindingRules: {
+          ...basePlan().leaseIdempotencyBindingRules,
+          failedAttemptsConsumeBudget: false,
+        },
+      }).decision,
+      B6_OPERATION_PLAN_DECISIONS.DENY_SCOPE_EXPANSION,
+    );
+    assert.equal(
+      validateB6OperationPlan({ ...basePlan(), expectedNegativeBoundaries: ['DENY_WRONG_PRINCIPAL'] }).ok,
+      false,
+    );
+    assert.equal(
+      validateB6OperationPlan({
+        ...basePlan(),
+        expectedNegativeBoundaries: [{
+          scenarioId: 'DENY_WRONG_PRINCIPAL',
+          consumesAttempt: false,
+          authorization: 'INCLUDED_IN_GRANT_BUDGET',
+        }],
+      }).reasons.includes('FAILED_ATTEMPTS_MUST_COUNT'),
+      true,
+    );
   });
 });

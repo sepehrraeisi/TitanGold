@@ -99,4 +99,54 @@ describe('sanitizedOperationalEvidence', () => {
     assert.equal(JSON.stringify(cli).includes(CANARY), false);
     assert.equal(JSON.stringify(cli).includes(TOKEN), false);
   });
+
+  it('T16_preserves_A_B_nested_sql_and_B06_dual_denial_fields', () => {
+    const projected = projectSanitizedOperationalEvidence({
+      caseId: 'B06',
+      proofName: 'forged_lease_context_DENY',
+      sqlAttempted: 2,
+      sqlObservedSuccess: 1,
+      sqlBacked: true,
+      passed: false,
+      expectedOutcome: 'FORGED_LEASE_DUAL_DENY_PUBLIC_BRAND_AND_CALLER_OBJECT',
+      actualOutcome: 'FORGED_LEASE_DUAL_DENY_PUBLIC_BRAND_AND_CALLER_OBJECT',
+      transactionEvidence: {
+        sqlObserved: true,
+        queryCount: 2,
+        provenance: 'COUNTED_EXPLICIT_SUITE_QUERIES',
+        committed: false,
+        rolledBack: true,
+        fakeLive: false,
+        offlineOnly: false,
+        inert: false,
+        message: CANARY,
+      },
+      assertionEvidence: {
+        rejectDecision: 'DENY_PUBLIC_BRAND_NOT_DB_AUTHORITY',
+        projectDecision: 'DENY_CALLER_OBJECT',
+        rejectReason: 'CALLER_CLAIMED_DB_PROVEN_WITHOUT_MODULE_BRAND',
+        projectReason: 'CALLER_FORGED_VALIDATION',
+        forgedRowCount: 0,
+        rejectOk: true,
+        projectOk: true,
+        stack: CANARY,
+      },
+      durabilityEvidence: { forgedLeaseAbsent: true },
+      sideEffectEvidence: { rowsWritten: 0 },
+      failureReason: null,
+      catalogKey: 'valid_lease_current_fencing_ALLOW',
+    });
+    assert.equal(projected.sqlAttempted, 2);
+    assert.equal(projected.sqlObservedSuccess, 1);
+    assert.equal(projected.transactionEvidence.queryCount, 2);
+    assert.equal(projected.transactionEvidence.provenance, 'COUNTED_EXPLICIT_SUITE_QUERIES');
+    assert.equal(projected.transactionEvidence.rolledBack, true);
+    assert.equal(projected.assertionEvidence.rejectDecision, 'DENY_PUBLIC_BRAND_NOT_DB_AUTHORITY');
+    assert.equal(projected.assertionEvidence.projectReason, 'CALLER_FORGED_VALIDATION');
+    assert.equal(projected.actualOutcome, 'FORGED_LEASE_DUAL_DENY_PUBLIC_BRAND_AND_CALLER_OBJECT');
+    assert.equal(projected.failureReason, null);
+    assert.equal(projected.durabilityEvidence.forgedLeaseAbsent, true);
+    assert.equal(JSON.stringify(projected).includes(CANARY), false);
+    assert.equal(projected.redactionFinding, 'S2_EVIDENCE_REDACTION_001_OPEN');
+  });
 });

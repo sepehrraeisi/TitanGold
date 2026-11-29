@@ -13,6 +13,39 @@ export const B6_PERMITTED_ACTIONS = Object.freeze({
 });
 export const B6_WORKER_MCP_PRODUCTION_AUTHORITY = Object.freeze({ DENY: 'DENY' });
 
+/** Semantic lease-binding rules. Failed attempts consume the plan budget. */
+export const B6_REQUIRED_LEASE_IDEMPOTENCY_BINDING_RULES = Object.freeze({
+  failedAttemptsConsumeBudget: true,
+  fencingEpochDistinctFromObservedVersion: true,
+  releaseExpectedVersionSource: 'OBSERVED_LEASE_VERSION',
+  bindAndReleaseUseDistinctTransactions: true,
+  idempotencyBindsTaskActorResourceLease: true,
+});
+
+export const B6_NEGATIVE_AUTHORIZATION = Object.freeze({
+  INCLUDED_IN_GRANT_BUDGET: 'INCLUDED_IN_GRANT_BUDGET',
+  FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED: 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
+});
+
+const NEGATIVE_SCENARIO_IDS = new Set([
+  'DENY_WRONG_PRINCIPAL',
+  'DENY_WRONG_TASK',
+  'DENY_WRONG_RESOURCE',
+  'DENY_UNSUPPORTED_ACTION',
+  'DENY_ORDER_VIOLATION',
+  'DENY_REPLAY',
+  'DENY_FOREIGN_LEASE',
+  'DENY_STALE_FENCING',
+  'DENY_EXPIRED_LEASE',
+  'DENY_STOP',
+  'DENY_REVOKED',
+  'DENY_CROSS_TRANSACTION',
+  'DENY_COMMIT_UNCERTAIN',
+]);
+
+const LEASE_RULE_KEYS = Object.freeze(Object.keys(B6_REQUIRED_LEASE_IDEMPOTENCY_BINDING_RULES));
+const NEGATIVE_KEYS = new Set(['scenarioId', 'consumesAttempt', 'authorization']);
+
 export const B6_OPERATION_PLAN_DECISIONS = Object.freeze({
   ALLOW: 'ALLOW',
   DENY_MALFORMED: 'DENY_MALFORMED',
@@ -233,10 +266,11 @@ export function validateB6OperationPlan(input, options = {}) {
     return deny(B6_OPERATION_PLAN_DECISIONS.DENY_INVALID_ORDERING, ['ORDERING_EXCEEDS_MAX']);
   }
 
-  if (!isPlainObject(input.leaseIdempotencyBindingRules)) {
-    return deny(B6_OPERATION_PLAN_DECISIONS.DENY_INVALID_TYPE, ['LEASE_IDEMPOTENCY_RULES']);
+  const leaseRulesResult = validateLeaseIdempotencyBindingRules(input.leaseIdempotencyBindingRules);
+  if (!leaseRulesResult.ok) {
+    return deny(leaseRulesResult.decision, leaseRulesResult.reasons);
   }
-  const leaseRules = freezeDeep(input.leaseIdempotencyBindingRules);
+  const leaseRules = leaseRulesResult.rules;
 
   if (!Number.isSafeInteger(input.exp) || input.exp <= 0) {
     return deny(B6_OPERATION_PLAN_DECISIONS.DENY_INVALID_TYPE, ['EXP']);
@@ -246,13 +280,11 @@ export function validateB6OperationPlan(input, options = {}) {
     return deny(B6_OPERATION_PLAN_DECISIONS.DENY_EXPIRED, ['PLAN_EXPIRED']);
   }
 
-  if (!Array.isArray(input.expectedNegativeBoundaries)) {
-    return deny(B6_OPERATION_PLAN_DECISIONS.DENY_INVALID_TYPE, ['EXPECTED_NEGATIVE_BOUNDARIES']);
+  const negativesResult = validateExpectedNegativeBoundaries(input.expectedNegativeBoundaries);
+  if (!negativesResult.ok) {
+    return deny(negativesResult.decision, negativesResult.reasons);
   }
-  const negatives = Object.freeze(input.expectedNegativeBoundaries.map((n) => {
-    if (!isNonEmptyString(n)) throw new TypeError('NEGATIVE_BOUNDARY_INVALID');
-    return n;
-  }));
+  const negatives = negativesResult.scenarios;
 
   if (input.workerMcpProductionAuthority !== B6_WORKER_MCP_PRODUCTION_AUTHORITY.DENY) {
     return deny(B6_OPERATION_PLAN_DECISIONS.DENY_SCOPE_EXPANSION, ['WORKER_MCP_MUST_DENY']);
@@ -300,6 +332,149 @@ export function validateB6OperationPlan(input, options = {}) {
     plan: normalized,
     operationPlanSha256: digest,
   });
+}
+
+function validateLeaseIdempotencyBindingRules(rules) {
+  if (!isPlainObject(rules)) {
+    return {
+      ok: false,
+      decision: B6_OPERATION_PLAN_DECISIONS.DENY_INVALID_TYPE,
+      reasons: ['LEASE_IDEMPOTENCY_RULES'],
+    };
+  }
+  const keys = Object.keys(rules);
+  for (const key of keys) {
+    if (!LEASE_RULE_KEYS.includes(key)) {
+      return {
+        ok: false,
+        decision: B6_OPERATION_PLAN_DECISIONS.DENY_UNKNOWN_FIELD,
+        reasons: [`UNKNOWN_LEASE_RULE:${key}`],
+      };
+    }
+  }
+  for (const key of LEASE_RULE_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(rules, key)) {
+      return {
+        ok: false,
+        decision: B6_OPERATION_PLAN_DECISIONS.DENY_MALFORMED,
+        reasons: [`MISSING_LEASE_RULE:${key}`],
+      };
+    }
+  }
+  if (rules.failedAttemptsConsumeBudget !== true) {
+    return {
+      ok: false,
+      decision: B6_OPERATION_PLAN_DECISIONS.DENY_SCOPE_EXPANSION,
+      reasons: ['FAILED_ATTEMPTS_MUST_CONSUME_BUDGET'],
+    };
+  }
+  if (rules.fencingEpochDistinctFromObservedVersion !== true) {
+    return {
+      ok: false,
+      decision: B6_OPERATION_PLAN_DECISIONS.DENY_SCOPE_EXPANSION,
+      reasons: ['FENCING_EPOCH_IS_NOT_TASK_VERSION'],
+    };
+  }
+  if (rules.releaseExpectedVersionSource !== 'OBSERVED_LEASE_VERSION') {
+    return {
+      ok: false,
+      decision: B6_OPERATION_PLAN_DECISIONS.DENY_SCOPE_EXPANSION,
+      reasons: ['EXPECTED_VERSION_SOURCE'],
+    };
+  }
+  if (rules.bindAndReleaseUseDistinctTransactions !== true) {
+    return {
+      ok: false,
+      decision: B6_OPERATION_PLAN_DECISIONS.DENY_SCOPE_EXPANSION,
+      reasons: ['DISTINCT_TRANSACTIONS_REQUIRED'],
+    };
+  }
+  if (rules.idempotencyBindsTaskActorResourceLease !== true) {
+    return {
+      ok: false,
+      decision: B6_OPERATION_PLAN_DECISIONS.DENY_SCOPE_EXPANSION,
+      reasons: ['IDEMPOTENCY_BINDING_REQUIRED'],
+    };
+  }
+  return { ok: true, rules: freezeDeep(rules) };
+}
+
+function validateExpectedNegativeBoundaries(value) {
+  if (!Array.isArray(value) || value.length === 0) {
+    return {
+      ok: false,
+      decision: B6_OPERATION_PLAN_DECISIONS.DENY_INVALID_TYPE,
+      reasons: ['EXPECTED_NEGATIVE_BOUNDARIES'],
+    };
+  }
+  const seen = new Set();
+  const scenarios = [];
+  for (const item of value) {
+    if (!isPlainObject(item)) {
+      return {
+        ok: false,
+        decision: B6_OPERATION_PLAN_DECISIONS.DENY_INVALID_TYPE,
+        reasons: ['NEGATIVE_BOUNDARY_OBJECT_REQUIRED'],
+      };
+    }
+    const keys = Object.keys(item);
+    for (const key of keys) {
+      if (!NEGATIVE_KEYS.has(key)) {
+        return {
+          ok: false,
+          decision: B6_OPERATION_PLAN_DECISIONS.DENY_UNKNOWN_FIELD,
+          reasons: [`UNKNOWN_NEGATIVE_FIELD:${key}`],
+        };
+      }
+    }
+    for (const key of NEGATIVE_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(item, key)) {
+        return {
+          ok: false,
+          decision: B6_OPERATION_PLAN_DECISIONS.DENY_MALFORMED,
+          reasons: [`MISSING_NEGATIVE_FIELD:${key}`],
+        };
+      }
+    }
+    if (!NEGATIVE_SCENARIO_IDS.has(item.scenarioId)) {
+      return {
+        ok: false,
+        decision: B6_OPERATION_PLAN_DECISIONS.DENY_SCOPE_EXPANSION,
+        reasons: [`UNKNOWN_SCENARIO:${String(item.scenarioId)}`],
+      };
+    }
+    if (seen.has(item.scenarioId)) {
+      return {
+        ok: false,
+        decision: B6_OPERATION_PLAN_DECISIONS.DENY_DUPLICATE_OR_AMBIGUOUS,
+        reasons: [`DUPLICATE_SCENARIO:${item.scenarioId}`],
+      };
+    }
+    seen.add(item.scenarioId);
+    if (item.consumesAttempt !== true) {
+      return {
+        ok: false,
+        decision: B6_OPERATION_PLAN_DECISIONS.DENY_SCOPE_EXPANSION,
+        reasons: ['FAILED_ATTEMPTS_MUST_COUNT'],
+      };
+    }
+    if (
+      item.authorization !== B6_NEGATIVE_AUTHORIZATION.INCLUDED_IN_GRANT_BUDGET
+      && item.authorization !== B6_NEGATIVE_AUTHORIZATION.FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED
+    ) {
+      return {
+        ok: false,
+        decision: B6_OPERATION_PLAN_DECISIONS.DENY_SCOPE_EXPANSION,
+        reasons: ['NEGATIVE_AUTHORIZATION'],
+      };
+    }
+    scenarios.push(Object.freeze({
+      scenarioId: item.scenarioId,
+      consumesAttempt: true,
+      authorization: item.authorization,
+    }));
+  }
+  return { ok: true, scenarios: Object.freeze(scenarios) };
 }
 
 export function assertPlanDigestBinding(plan, operationPlanSha256) {

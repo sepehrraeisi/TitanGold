@@ -22,8 +22,11 @@ export const B6_SUITE_PATH = 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposa
 export const B6_SUITE_PURPOSE = 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1';
 export const B6_REAL_SUITE_EXECUTED = false;
 export const B6_REAL_SQL_PROVEN = false;
+export const AUTHENTIC_LIVE_AGGREGATE_PASS_OBSERVED = false;
+export const B6_SQL_CASE_ACCEPTANCE = 'SQL_CASE_ACCEPTANCE';
+export const B6_LIFECYCLE_ACCEPTANCE = 'LIFECYCLE_ACCEPTANCE';
 
-const REQUIRED_CASES = Object.freeze([
+const REQUIRED_SQL_CASES = Object.freeze([
   'GENUINE_OWNER_AUTHORIZED_SESSION_PROVENANCE',
   'EXACT_PLAN_BINDING',
   'OUTER_CONSUMPTION_COUNT',
@@ -35,8 +38,16 @@ const REQUIRED_CASES = Object.freeze([
   'FAILURE_ROLLBACK_NO_UNAUTHORIZED_ROWS',
   'STOP_AND_REVOCATION_BEHAVIOR',
   'SESSION_INVALIDATION',
+]);
+
+const REQUIRED_LIFECYCLE_CASES = Object.freeze([
   'OWNED_CLIENT_CLOSURE',
   'CONTROLLED_TEARDOWN',
+]);
+
+const REQUIRED_CASES = Object.freeze([
+  ...REQUIRED_SQL_CASES,
+  ...REQUIRED_LIFECYCLE_CASES,
 ]);
 
 const authenticLatch = new WeakSet();
@@ -105,15 +116,20 @@ async function caseReplay(ctx) {
 }
 
 async function caseAtomic(ctx) {
-  if (ctx.auditCommitted !== true || ctx.taskCommitted !== true || ctx.leaseCommitted !== true) {
+  const tx = ctx.canonical?.auditEvidence;
+  if (!tx || tx.auditOk !== true || tx.evidenceOk !== true || tx.taskOk !== true || tx.leaseOk !== true) {
     return { ok: false, reason: 'ATOMICITY' };
   }
-  return { ok: true, caseId: 'ATOMIC_TASK_CLAIM_LEASE_AUDIT_EVIDENCE' };
+  if (tx.source !== 'CANONICAL_RETURN') return { ok: false, reason: 'ATOMICITY_SOURCE' };
+  return { ok: true, caseId: 'ATOMIC_TASK_CLAIM_LEASE_AUDIT_EVIDENCE', acceptanceKind: B6_SQL_CASE_ACCEPTANCE };
 }
 
 async function caseRollback(ctx) {
-  if (ctx.unauthorizedRowCount !== 0) return { ok: false, reason: 'ROWS' };
-  return { ok: true, caseId: 'FAILURE_ROLLBACK_NO_UNAUTHORIZED_ROWS' };
+  const rows = ctx.canonical?.rowObservation;
+  if (!rows || rows.source !== 'READ_ONLY_SQL' || rows.unauthorizedRowCount !== 0) {
+    return { ok: false, reason: 'ROWS' };
+  }
+  return { ok: true, caseId: 'FAILURE_ROLLBACK_NO_UNAUTHORIZED_ROWS', acceptanceKind: B6_SQL_CASE_ACCEPTANCE };
 }
 
 async function caseStop(ctx) {
@@ -126,14 +142,19 @@ async function caseInvalidation(ctx) {
   return { ok: true, caseId: 'SESSION_INVALIDATION' };
 }
 
-async function caseClient(ctx) {
-  if (ctx.clientClosed !== true) return { ok: false, reason: 'CLIENT' };
-  return { ok: true, caseId: 'OWNED_CLIENT_CLOSURE' };
+async function caseClient(lifecycle) {
+  if (lifecycle?.clientEndValidated !== true || lifecycle?.source !== 'LIFECYCLE_OWNER') {
+    return { ok: false, reason: 'CLIENT' };
+  }
+  return { ok: true, caseId: 'OWNED_CLIENT_CLOSURE', acceptanceKind: B6_LIFECYCLE_ACCEPTANCE };
 }
 
-async function caseTeardown(ctx) {
-  if (ctx.clusterStopped !== true) return { ok: false, reason: 'TEARDOWN' };
-  return { ok: true, caseId: 'CONTROLLED_TEARDOWN' };
+async function caseTeardown(lifecycle) {
+  if (lifecycle?.stopValidated !== true || lifecycle?.cleanupValidated !== true) {
+    return { ok: false, reason: 'TEARDOWN' };
+  }
+  if (lifecycle?.source !== 'LIFECYCLE_OWNER') return { ok: false, reason: 'TEARDOWN_SOURCE' };
+  return { ok: true, caseId: 'CONTROLLED_TEARDOWN', acceptanceKind: B6_LIFECYCLE_ACCEPTANCE };
 }
 
 const CASE_EXECUTORS = Object.freeze({
@@ -170,8 +191,27 @@ function liveGateOpen(input) {
     && input?.purpose === B6_SUITE_PURPOSE
     && input?.suitePath === B6_SUITE_PATH
     && isGenuineConsumedB6Provenance(input?.provenance) === true
-    && isLiveB6AuthorizedLabSession(input?.session) === true
-    && input?.harnessOwnedClient != null;
+    && isLiveB6AuthorizedLabSession(input?.session) === true;
+}
+
+function sqlCaseRecord(caseId, canonical) {
+  return Object.freeze({
+    caseId,
+    passed: true,
+    acceptanceKind: B6_SQL_CASE_ACCEPTANCE,
+    sqlAttempted: canonical.sqlAttempted,
+    sqlObservedSuccess: canonical.sqlObservedSuccess,
+    transactionOutcome: canonical.transactionOutcome,
+    rowObservation: Object.freeze({
+      unauthorizedRowCount: canonical.unauthorizedRowCount,
+      source: 'READ_ONLY_SQL',
+    }),
+    binding: Object.freeze({
+      leaseIdPresent: canonical.leaseIdPresent === true,
+      fencingEpochPresent: canonical.fencingEpochPresent === true,
+      observedVersionPresent: canonical.observedVersionPresent === true,
+    }),
+  });
 }
 
 /**
@@ -188,12 +228,16 @@ export async function executeB6PositiveSqlProof(input = {}) {
   }
   positiveExecutorEntries += 1;
   const cases = [];
-  for (const caseId of REQUIRED_CASES) {
+  for (const caseId of REQUIRED_SQL_CASES) {
     const outcome = await CASE_EXECUTORS[caseId](input);
     if (!outcome?.ok) {
       return deny('DENY_SQL_OBSERVATIONS', [caseId, outcome?.reason || 'CASE_FAILED']);
     }
-    cases.push(Object.freeze({ caseId, passed: true }));
+    const canonical = input.canonical;
+    if (!canonical || canonical.source !== 'CANONICAL_RETURN') {
+      return deny('DENY_SQL_OBSERVATIONS', [caseId, 'CANONICAL_RETURN_REQUIRED']);
+    }
+    cases.push(sqlCaseRecord(caseId, canonical));
   }
   const aggregate = Object.freeze({
     accepted: true,
@@ -240,6 +284,39 @@ export function assertB6SuiteStructuralAdmission(input) {
   });
 }
 
+function caseCarriesSqlProof(entry) {
+  if (entry.acceptanceKind === B6_LIFECYCLE_ACCEPTANCE) {
+    return entry.clientEndValidated === true || entry.stopValidated === true;
+  }
+  return entry.acceptanceKind === B6_SQL_CASE_ACCEPTANCE
+    && Number.isSafeInteger(entry.sqlAttempted)
+    && typeof entry.transactionOutcome === 'string'
+    && isPlainObject(entry.rowObservation)
+    && Number.isSafeInteger(entry.rowObservation.unauthorizedRowCount)
+    && isPlainObject(entry.binding)
+    && typeof entry.binding.leaseIdPresent === 'boolean';
+}
+
+export function evaluateB6BoundedNegative(scenario) {
+  const authorization = scenario?.authorization;
+  if (authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED') {
+    return Object.freeze({
+      ok: false,
+      executed: false,
+      attempts: 0,
+      decision: 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
+      realAttempts: 0,
+    });
+  }
+  return Object.freeze({
+    ok: false,
+    executed: false,
+    attempts: 0,
+    decision: 'NOT_EXECUTED_OFFLINE',
+    realAttempts: 0,
+  });
+}
+
 export function validateB6AggregateEvidence(evidence) {
   if (!isPlainObject(evidence)) return deny('DENY_MALFORMED', ['EVIDENCE_REQUIRED']);
   if (evidence.testOnly === true) {
@@ -260,6 +337,10 @@ export function validateB6AggregateEvidence(evidence) {
     }
     if (seen.has(entry.caseId)) return deny('DENY_DUPLICATE_CASE', ['DUPLICATE_CASE']);
     seen.add(entry.caseId);
+    const thin = Object.keys(entry).every((key) => key === 'caseId' || key === 'passed');
+    if (thin || !caseCarriesSqlProof(entry)) {
+      return deny('DENY_MALFORMED', ['THIN_CASE_NOT_SQL_PROOF', entry.caseId]);
+    }
   }
   for (const required of REQUIRED_CASES) {
     if (!seen.has(required)) return deny('DENY_MISSING_CASE', ['MISSING_CASE']);
@@ -291,6 +372,23 @@ export function validateB6AggregateEvidence(evidence) {
 
 export function isAuthenticLiveB6Acceptance(value) {
   return authenticLatch.has(value) === true;
+}
+
+export async function executeB6LifecycleAcceptance(lifecycle) {
+  const client = await caseClient(lifecycle);
+  const teardown = await caseTeardown(lifecycle);
+  if (!client.ok || !teardown.ok) {
+    return deny('DENY_LIFECYCLE', [client.reason || teardown.reason || 'LIFECYCLE']);
+  }
+  return Object.freeze({
+    ok: true,
+    decision: 'ALLOW',
+    reasons: Object.freeze(['LIFECYCLE_ACCEPTANCE']),
+    acceptanceKind: B6_LIFECYCLE_ACCEPTANCE,
+    liveExecuted: false,
+    sqlProven: false,
+    authenticLiveAcceptance: false,
+  });
 }
 
 export async function runB6OwnerAuthorizedDisposableMutationSuite(input = {}) {
@@ -357,7 +455,31 @@ describe('b6OwnerAuthorizedDisposableMutation.suite offline', () => {
   });
 
   it('T33_T06_forged_cloned_and_test_only_are_not_authentic', () => {
-    const cases = REQUIRED_CASES.map((caseId) => ({ caseId, passed: true }));
+    const thin = REQUIRED_CASES.map((caseId) => ({ caseId, passed: true }));
+    const thinResult = validateB6AggregateEvidence({ cases: thin });
+    assert.equal(thinResult.ok, false);
+    assert.ok(thinResult.reasons.includes('THIN_CASE_NOT_SQL_PROOF'));
+    const sqlCase = (caseId) => ({
+      caseId,
+      passed: true,
+      acceptanceKind: 'SQL_CASE_ACCEPTANCE',
+      sqlAttempted: 1,
+      sqlObservedSuccess: 1,
+      transactionOutcome: 'COMMITTED',
+      rowObservation: { unauthorizedRowCount: 0, source: 'READ_ONLY_SQL' },
+      binding: { leaseIdPresent: true, fencingEpochPresent: true, observedVersionPresent: true },
+    });
+    const lifecycleCase = (caseId, extra) => ({
+      caseId,
+      passed: true,
+      acceptanceKind: 'LIFECYCLE_ACCEPTANCE',
+      ...extra,
+    });
+    const cases = [
+      ...REQUIRED_CASES.filter((id) => id !== 'OWNED_CLIENT_CLOSURE' && id !== 'CONTROLLED_TEARDOWN').map(sqlCase),
+      lifecycleCase('OWNED_CLIENT_CLOSURE', { clientEndValidated: true }),
+      lifecycleCase('CONTROLLED_TEARDOWN', { stopValidated: true, cleanupValidated: true }),
+    ];
     const forged = validateB6AggregateEvidence({ cases, forgedLiveResult: true });
     assert.equal(forged.ok, false);
     const cloned = validateB6AggregateEvidence({
@@ -368,7 +490,7 @@ describe('b6OwnerAuthorizedDisposableMutation.suite offline', () => {
       liveExecuted: true,
       sqlProven: true,
     });
-    assert.equal(cloned.authenticLiveAcceptance, false);
+    assert.equal(cloned.ok, false);
     assert.equal(isAuthenticLiveB6Acceptance(cloned), false);
     const synthetic = validateB6AggregateEvidence({ cases, synthetic: true });
     assert.equal(synthetic.ok, false);
@@ -383,6 +505,13 @@ describe('b6OwnerAuthorizedDisposableMutation.suite offline', () => {
     assert.equal(structural.acceptanceClass, B6_ACCEPTANCE_STRUCTURAL);
     assert.equal(structural.authenticLiveAcceptance, false);
     assert.equal(isAuthenticLiveB6Acceptance(structural), false);
+    assert.equal(AUTHENTIC_LIVE_AGGREGATE_PASS_OBSERVED, false);
+    const future = evaluateB6BoundedNegative({
+      authorization: 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
+    });
+    assert.equal(future.attempts, 0);
+    assert.equal(future.realAttempts, 0);
+    assert.equal(future.executed, false);
   });
 
   it('fixture_hash_stable_and_executor_covers_every_case', () => {

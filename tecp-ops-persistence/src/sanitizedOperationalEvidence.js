@@ -19,7 +19,9 @@ const LEGACY_CONTAINERS = new Set([
 ]);
 
 const CODE = /^[A-Z0-9_.:-]{1,96}$/;
+const SLUG = /^[A-Za-z0-9_.:-]{1,120}$/;
 const IDENT = /^[A-Za-z][A-Za-z0-9_]{0,64}$/;
+const SECRET_WORD = /SECRET|PASSWORD|TOKEN|PRIVATE|CREDENTIAL|CANARY/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const SHA1 = /^[0-9a-f]{40}$/;
 const SUITE_PATH = /^tecp-ops-persistence\/test\/[A-Za-z0-9._-]+\.test\.js$/;
@@ -111,6 +113,57 @@ const FIELD_SCHEMA = Object.freeze({
   liveExecuted: 'bool',
   sqlProven: 'bool',
   implemented: 'bool',
+  proofName: 'slug',
+  catalogKey: 'slug',
+  executed: 'bool',
+  sqlBacked: 'bool',
+  expectedOutcome: 'slug',
+  actualOutcome: 'slug',
+  assertionEvidence: 'object',
+  transactionEvidence: 'object',
+  durabilityEvidence: 'object',
+  sideEffectEvidence: 'object',
+  failureReason: 'slugOrNull',
+  sqlAttempted: 'int',
+  sqlObservedSuccess: 'int',
+  sqlAssertionPassed: 'bool',
+  evidenceVersion: 'slug',
+  executionProvenance: 'slugOrNull',
+  queryCount: 'int',
+  sqlObserved: 'bool',
+  provenance: 'slug',
+  fakeLive: 'bool',
+  offlineOnly: 'bool',
+  inert: 'bool',
+  rolledBack: 'bool',
+  committedReplayPreserved: 'bool',
+  rejectDecision: 'slug',
+  projectDecision: 'slug',
+  rejectReason: 'slug',
+  projectReason: 'slug',
+  forgedRowCount: 'int',
+  rejectOk: 'bool',
+  projectOk: 'bool',
+  forgedLeaseAbsent: 'bool',
+  rowsWritten: 'int',
+  compositionDecision: 'slug',
+  taskCount: 'int',
+  auditCount: 'int',
+  evidenceCount: 'int',
+  jtiDurable: 'bool',
+  taskDurable: 'bool',
+  unauthorizedCommitAbsent: 'bool',
+  proofClass: 'slug',
+  transactionOutcome: 'slug',
+  acceptanceKind: 'slug',
+  leaseIdPresent: 'bool',
+  observedVersionPresent: 'bool',
+  rowObservation: 'object',
+  binding: 'object',
+  unauthorizedRowCount: 'int',
+  clientEndValidated: 'bool',
+  stopValidated: 'bool',
+  cleanupValidated: 'bool',
 });
 
 const MAX_DEPTH = 6;
@@ -122,7 +175,13 @@ function isPlainObject(value) {
 
 function asCode(value) {
   if (typeof value !== 'string' || !CODE.test(value)) return undefined;
-  if (/SECRET|PASSWORD|TOKEN|PRIVATE|CREDENTIAL|CANARY/.test(value)) return undefined;
+  if (SECRET_WORD.test(value)) return undefined;
+  return value;
+}
+
+function asSlug(value) {
+  if (typeof value !== 'string' || !SLUG.test(value)) return undefined;
+  if (SECRET_WORD.test(value)) return undefined;
   return value;
 }
 
@@ -139,6 +198,11 @@ function projectField(kind, value, depth) {
       return Number.isSafeInteger(value) ? value : undefined;
     case 'code':
       return asCode(value);
+    case 'slug':
+      return asSlug(value);
+    case 'slugOrNull':
+      if (value === null) return null;
+      return asSlug(value);
     case 'ident':
       return asIdent(value);
     case 'sha256':

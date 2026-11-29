@@ -463,7 +463,7 @@ async function boundedEndStopCleanup(controller, client) {
   } catch (error) {
     clientEndResult = deny(OWNER_RUNNER_DECISIONS.DENY_CLIENT_CLOSE_FAILED, [
       'OWNED_CLIENT_END_THREW',
-      error.message || String(error),
+      'RUNNER_STAGE_FAILED',
     ]);
   }
   let stopped = null;
@@ -489,7 +489,7 @@ function lifecycleStageEvidence(stage, result, error = null) {
     stage,
     validatedSuccessful: isValidatedSuccessfulLifecycleResult(result),
     result: result == null ? null : result,
-    error: error == null ? null : String(error && error.message ? error.message : error),
+    errorClass: error == null ? null : (error.name || 'Error'),
   });
 }
 
@@ -663,13 +663,14 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
       purpose: b6PurposeHint || S2_OWNER_CAPABILITY_PURPOSE_B6,
     });
     return {
-      ...deny(OWNER_RUNNER_DECISIONS.DENY_LIVE_DB_GATE_CLOSED, b6Route.reasons || [
-        'B6_LIVE_ELIGIBILITY_CLOSED',
-      ]),
+      ok: b6Route.ok === true,
+      allowed: b6Route.ok === true,
+      decision: b6Route.decision,
+      reasons: b6Route.reasons || [],
       evidence: evidenceEnvelope({
-        failure: {
-          decision: 'B6_LIVE_ELIGIBILITY_CLOSED',
-          liveEligibility: false,
+        failure: b6Route.ok === true ? null : {
+          decision: b6Route.decision || 'DENY',
+          liveEligibility: b6Route.liveEligible === true,
         },
         suite: {
           suitePath: suiteCheck.suitePath,
@@ -681,6 +682,7 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
       prepareInvocationCount: b6Route.prepareInvocationCount || 0,
       startInvocationCount: b6Route.startInvocationCount || 0,
       clientInvocationCount: b6Route.clientInvocationCount || 0,
+      liveEligibility: b6Route.liveEligible === true,
     };
   }
 
@@ -1438,13 +1440,13 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
       } catch (error) {
         suiteResult = deny(OWNER_RUNNER_DECISIONS.DENY_INVALID_REQUEST, [
           'SUITE_ORCHESTRATION_THREW',
-          error.message || String(error),
+          'RUNNER_STAGE_FAILED',
         ]);
       }
     } catch (error) {
       suiteResult = deny(OWNER_RUNNER_DECISIONS.DENY_INVALID_REQUEST, [
         'SUITE_LOAD_OR_ORCHESTRATION_THREW',
-        error.message || String(error),
+        'RUNNER_STAGE_FAILED',
       ]);
     } finally {
       // Disconnect before Postmaster stop / disposable cleanup, including suite/load failures.
@@ -1671,7 +1673,7 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
   } catch (error) {
     suiteResult = deny(OWNER_RUNNER_DECISIONS.DENY_INVALID_REQUEST, [
       'SUITE_ORCHESTRATION_THREW',
-      error.message || String(error),
+      'RUNNER_STAGE_FAILED',
     ]);
   }
 
@@ -1833,7 +1835,7 @@ if (__autoCli) {
     }))}\n`);
     process.exitCode = result.ok ? 0 : 1;
   }).catch((error) => {
-    process.stderr.write(`${String(error && error.stack ? error.stack : error)}\n`);
+    process.stderr.write(`${JSON.stringify({ ok: false, decision: 'DENY_RUNNER_FAILURE', errorClass: error && error.name ? error.name : 'Error' })}\n`);
     process.exitCode = 2;
   });
 }

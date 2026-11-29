@@ -12,8 +12,8 @@ import {
   isB6SessionInFlight,
   isLiveB6AuthorizedLabSession,
   isNonAuthenticB6SessionSeam,
-  releaseB6InFlightLease,
   triggerB6SessionEmergencyStop,
+  withB6AdmittedInFlight,
 } from '../src/b6AuthorizedLabSession.js';
 import { validateB6OperationPlan } from '../src/b6OperationPlan.js';
 import {
@@ -40,9 +40,19 @@ const basePlan = () => ({
   permittedOperations: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
   maxOperationCount: 2,
   allowedOrdering: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
-  leaseIdempotencyBindingRules: { bindKey: 'canonical' },
+  leaseIdempotencyBindingRules: {
+    failedAttemptsConsumeBudget: true,
+    fencingEpochDistinctFromObservedVersion: true,
+    releaseExpectedVersionSource: 'OBSERVED_LEASE_VERSION',
+    bindAndReleaseUseDistinctTransactions: true,
+    idempotencyBindsTaskActorResourceLease: true,
+  },
   exp: Date.now() + 600_000,
-  expectedNegativeBoundaries: ['DENY_WRONG_PRINCIPAL'],
+  expectedNegativeBoundaries: [{
+    scenarioId: 'DENY_WRONG_PRINCIPAL',
+    consumesAttempt: true,
+    authorization: 'INCLUDED_IN_GRANT_BUDGET',
+  }],
   workerMcpProductionAuthority: 'DENY',
 });
 
@@ -160,24 +170,38 @@ describe('b6AuthorizedLabSession security', () => {
     assert.equal(budget.decision, 'DENY_BUDGET_EXCEEDED');
   });
 
-  it('T13_in_flight_lease_blocks_a_second_admission_until_released', () => {
+  it('T13_in_flight_lease_is_private_and_held_across_await', async () => {
+    const source = readFileSync(
+      fileURLToPath(new URL('../src/b6AuthorizedLabSession.js', import.meta.url)),
+      'utf8',
+    );
+    assert.equal(source.includes('export function releaseB6InFlightLease'), false);
+    assert.equal(source.includes('releaseB6InFlightLease'), false);
     const validated = validateB6OperationPlan({ ...basePlan(), maxOperationCount: 4, attemptId: 'b6-flight' });
     const created = createNonAuthenticB6SessionSeam(validated.plan, { seamKey: 'seam-flight' });
-    const held = admitB6SessionAction(created.session, request, { holdInFlight: true });
-    assert.equal(held.ok, true);
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const pending = withB6AdmittedInFlight(created.session, request, async () => {
+      assert.equal(isB6SessionInFlight(created.session), true);
+      const concurrent = admitB6SessionAction(created.session, {
+        ...request,
+        action: 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT',
+      });
+      assert.equal(concurrent.decision, 'DENY_CONCURRENCY');
+      await gate;
+      return Object.freeze({ ok: true });
+    });
+    await new Promise((resolve) => setImmediate(resolve));
     assert.equal(isB6SessionInFlight(created.session), true);
-    const concurrent = admitB6SessionAction(created.session, {
-      ...request,
-      action: 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT',
-    });
-    assert.equal(concurrent.decision, 'DENY_CONCURRENCY');
-    assert.equal(releaseB6InFlightLease(created.session), true);
+    release();
+    const finished = await pending;
+    assert.equal(finished.ok, true);
     assert.equal(isB6SessionInFlight(created.session), false);
-    const release = admitB6SessionAction(created.session, {
+    const next = admitB6SessionAction(created.session, {
       ...request,
       action: 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT',
     });
-    assert.equal(release.ok, true);
+    assert.equal(next.ok, true);
   });
 
   it('T02_session_source_uses_only_the_canonical_emergency_stop', () => {

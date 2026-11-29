@@ -191,7 +191,15 @@ function checkpoint(session) {
     latchTerminal(session, 'EMERGENCY_STOP');
     return deny(B6_LAB_SESSION_DECISIONS.DENY_EMERGENCY_STOP, ['STOP_ACTIVE']);
   }
-  return Object.freeze({ ok: true, decision: B6_LAB_SESSION_DECISIONS.ALLOW, priv, now });
+  return Object.freeze({
+    ok: true,
+    decision: B6_LAB_SESSION_DECISIONS.ALLOW,
+    authentic: priv.authentic === true,
+    testOnly: priv.testOnly === true,
+    inFlight: priv.inFlight === true,
+    attempted: priv.attempted,
+    now,
+  });
 }
 
 function rejectCallerClock(input) {
@@ -251,14 +259,35 @@ export function createB6AuthorizedLabSession(input) {
     return deny(B6_LAB_SESSION_DECISIONS.DENY_INVALID_PLAN, ['PLAN_NOT_VALIDATED']);
   }
   const digest = getValidatedB6OperationPlanDigest(plan);
-  if (!digest || meta.operationPlanSha256 !== digest || provenance.operationPlanSha256 !== digest) {
+  if (!digest || meta.operationPlanSha256 !== digest) {
     return deny(B6_LAB_SESSION_DECISIONS.DENY_INVALID_PLAN, ['PLAN_DIGEST_BINDING']);
+  }
+  if (provenance.operationPlanSha256 != null && provenance.operationPlanSha256 !== digest) {
+    return deny(B6_LAB_SESSION_DECISIONS.DENY_INVALID_PLAN, ['PUBLIC_DIGEST_CONFLICT']);
+  }
+  if (
+    meta.purpose !== 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1'
+    || meta.repository !== plan.repositoryId
+    || meta.canonicalMain !== plan.canonicalMainSha
+    || meta.venue !== plan.venue
+    || meta.suitePath !== plan.suitePath
+    || meta.governanceRevision !== plan.governanceRevision
+    || meta.rule02Blob !== plan.rule02Blob
+    || meta.rule02Digest !== plan.rule02Digest
+  ) {
+    return deny(B6_LAB_SESSION_DECISIONS.DENY_INVALID_PLAN, ['PLAN_GRANT_BINDING']);
+  }
+  if (!Number.isSafeInteger(meta.expiry) || plan.exp > meta.expiry) {
+    return deny(B6_LAB_SESSION_DECISIONS.DENY_EXPIRED, ['PLAN_EXPIRES_AFTER_GRANT']);
   }
   if (input.operationPlanSha256 != null && input.operationPlanSha256 !== digest) {
     return deny(B6_LAB_SESSION_DECISIONS.DENY_INVALID_PLAN, ['CALLER_DIGEST_MISMATCH']);
   }
-  if (meta.suitePath !== plan.suitePath || provenance.suitePath !== plan.suitePath) {
+  if (meta.suitePath !== plan.suitePath) {
     return deny(B6_LAB_SESSION_DECISIONS.DENY_INVALID_PLAN, ['SUITE_BINDING']);
+  }
+  if (provenance.suitePath != null && provenance.suitePath !== plan.suitePath) {
+    return deny(B6_LAB_SESSION_DECISIONS.DENY_INVALID_PLAN, ['PUBLIC_SUITE_CONFLICT']);
   }
   if (typeof meta.jtiSha256 !== 'string' || meta.jtiSha256.length !== 64) {
     return deny(B6_LAB_SESSION_DECISIONS.DENY_MISSING_GENUINE_PROVENANCE, ['JTI_SHA256_REQUIRED']);
@@ -304,6 +333,14 @@ export function createB6AuthorizedLabSession(input) {
       capabilityId: meta.capabilityId,
       operationPlanSha256: digest,
       suitePath: privatePlan.suitePath,
+      repository: meta.repository,
+      canonicalMain: meta.canonicalMain,
+      purpose: meta.purpose,
+      venue: meta.venue,
+      expiry: meta.expiry,
+      governanceRevision: meta.governanceRevision,
+      rule02Blob: meta.rule02Blob,
+      rule02Digest: meta.rule02Digest,
       trustClass: 'OWNER_INSTALLED',
     }),
   });
@@ -348,15 +385,17 @@ export function assertB6SessionSecurityCheckpoint(session) {
     ok: true,
     decision: B6_LAB_SESSION_DECISIONS.ALLOW,
     reasons: Object.freeze(['CHECKPOINT_CLEAR']),
-    authentic: gate.priv.authentic === true,
-    testOnly: gate.priv.testOnly === true,
+    authentic: gate.authentic === true,
+    testOnly: gate.testOnly === true,
+    inFlight: gate.inFlight === true,
   });
 }
 
 export function admitB6SessionAction(session, request, options = {}) {
   const gate = checkpoint(session);
   if (!gate.ok) return gate;
-  const { priv } = gate;
+  const priv = sessionPriv.get(session);
+  if (!priv) return deny(B6_LAB_SESSION_DECISIONS.DENY_INVALIDATED, ['SESSION_UNKNOWN']);
   if (priv.inFlight === true) {
     priv.attempted += 1;
     if (priv.attempted > priv.plan.maxOperationCount) {
@@ -423,11 +462,25 @@ export function admitB6SessionAction(session, request, options = {}) {
   }
 }
 
-export function releaseB6InFlightLease(session) {
+function clearInFlightPrivately(session) {
   const priv = sessionPriv.get(session);
   if (!priv) return false;
   priv.inFlight = false;
   return true;
+}
+
+/**
+ * Holds the private in-flight lease across the awaited work, then clears it.
+ * There is no public release. Callers cannot clear another attempt's lease.
+ */
+export async function withB6AdmittedInFlight(session, request, work) {
+  const admission = admitB6SessionAction(session, request, { holdInFlight: true });
+  if (!admission.ok) return admission;
+  try {
+    return await work(admission.admission);
+  } finally {
+    clearInFlightPrivately(session);
+  }
 }
 
 export function isB6SessionInFlight(session) {

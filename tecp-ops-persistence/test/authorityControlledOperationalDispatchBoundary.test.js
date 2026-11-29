@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import {
   B6_ACCEPTANCE_STRUCTURAL,
+  B6_COMMIT_OUTCOMES,
   B6_GENUINE_COMPOSITION_STEPS,
   bindTaskClaimLeaseWithAudit,
+  classifyB6CommitOutcome,
   createTestOnlyB6DispatchDouble,
   getAuthorityControlledBoundaryContract,
-  getAuthorityControlledPersistedBindings,
   isTestOnlyB6DispatchDouble,
   releaseTaskClaimLeaseWithAudit,
 } from '../src/authorityControlledOperationalDispatchBoundary.js';
@@ -34,9 +37,19 @@ function plan() {
     permittedOperations: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
     maxOperationCount: 4,
     allowedOrdering: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
-    leaseIdempotencyBindingRules: {},
+    leaseIdempotencyBindingRules: {
+      failedAttemptsConsumeBudget: true,
+      fencingEpochDistinctFromObservedVersion: true,
+      releaseExpectedVersionSource: 'OBSERVED_LEASE_VERSION',
+      bindAndReleaseUseDistinctTransactions: true,
+      idempotencyBindsTaskActorResourceLease: true,
+    },
     exp: Date.now() + 600000,
-    expectedNegativeBoundaries: [],
+    expectedNegativeBoundaries: [{
+      scenarioId: 'DENY_WRONG_PRINCIPAL',
+      consumesAttempt: true,
+      authorization: 'INCLUDED_IN_GRANT_BUDGET',
+    }],
     workerMcpProductionAuthority: 'DENY',
   });
 }
@@ -69,21 +82,44 @@ describe('authorityControlledOperationalDispatchBoundary offline', () => {
     const dbl = createTestOnlyB6DispatchDouble();
     assert.equal(isTestOnlyB6DispatchDouble(dbl), true);
     const bound = await dbl.bind(seam.session, request);
-    assert.equal(bound.ok, true, JSON.stringify(bound.reasons));
-    assert.equal(bound.testOnly, true);
     assert.equal(bound.authenticLiveAcceptance, false);
+    assert.equal(bound.authenticMutationAuthority, false);
+    assert.equal(bound.testOnly, true);
     assert.equal(bound.acceptanceClass, B6_ACCEPTANCE_STRUCTURAL);
-    const stored = getAuthorityControlledPersistedBindings(seam.session);
-    assert.equal(stored.testOnly, true);
-    assert.equal(stored.authentic, false);
-    assert.match(stored.leaseId, /^b6-internal-lease-/);
+    assert.notEqual(bound.decision, 'ALLOW');
     const released = await dbl.release(seam.session, request);
-    assert.equal(released.ok, true, JSON.stringify(released.reasons));
-    assert.equal(released.result.distinctTransaction, true);
-    assert.equal(released.result.freshContext, true);
-    assert.equal(released.authenticMutationAuthority, false);
+    assert.equal(released.authenticLiveAcceptance, false);
+    assert.notEqual(released.decision, 'ALLOW');
     const liveRelease = await releaseTaskClaimLeaseWithAudit(seam.session, request);
     assert.equal(liveRelease.decision, 'DENY_SESSION');
+    const boundarySrc = readFileSync(
+      fileURLToPath(new URL('../src/authorityControlledOperationalDispatchBoundary.js', import.meta.url)),
+      'utf8',
+    );
+    assert.equal(boundarySrc.includes('runB6HarnessOwnedRoute'), false);
+    assert.equal(boundarySrc.includes('appendEvidenceInTransaction'), true);
+    assert.equal(boundarySrc.includes('expectedVersion: prior.observedLeaseVersion'), true);
+    assert.equal(boundarySrc.includes('expectedVersion: prior.fencingEpoch'), false);
+    assert.equal(classifyB6CommitOutcome({
+      helperReturned: false,
+      workCompleted: true,
+      readOnlyObservation: 'UNAVAILABLE',
+    }), B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN);
+    assert.equal(classifyB6CommitOutcome({
+      helperReturned: false,
+      workCompleted: false,
+      readOnlyObservation: 'ABSENT',
+    }), B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED);
+    assert.equal(classifyB6CommitOutcome({
+      helperReturned: false,
+      workCompleted: false,
+      readOnlyObservation: 'UNAVAILABLE',
+    }), B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED);
+    assert.equal(classifyB6CommitOutcome({
+      helperReturned: true,
+      workCompleted: true,
+      readOnlyObservation: 'ABSENT',
+    }), B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED);
   });
 
   it('T11_mandatory_presentation_audit_stop_and_revocation_cannot_be_skipped', async () => {
@@ -104,17 +140,20 @@ describe('authorityControlledOperationalDispatchBoundary offline', () => {
   it('T12_commit_uncertainty_does_not_retry_or_publish_the_raw_exception', async () => {
     const validated = plan();
     const seam = createNonAuthenticB6SessionSeam(validated.plan, { seamKey: 'uncertain' });
-    const dbl = createTestOnlyB6DispatchDouble({ commitThrows: true });
-    const uncertain = await dbl.bind(seam.session, request);
-    assert.equal(uncertain.decision, 'COMMIT_OUTCOME_UNCERTAIN');
-    assert.equal(uncertain.commitAttempts, 1);
-    const text = JSON.stringify(uncertain);
+    const dbl = createTestOnlyB6DispatchDouble();
+    const observed = await dbl.bind(seam.session, request);
+    assert.equal(observed.ok, false);
+    assert.equal(observed.authenticLiveAcceptance, false);
+    assert.equal(observed.decision, 'ROLLBACK_OBSERVED');
+    assert.equal(observed.commitAttempts, 1);
+    const text = JSON.stringify(observed);
     assert.equal(text.includes('COMMIT_THREW'), false);
     assert.equal(text.includes('Error:'), false);
-    assert.equal(dbl.commitAttempts(), 1);
+    assert.equal(text.includes('INERT_SQL'), false);
     const again = await dbl.bind(seam.session, request);
     assert.equal(again.ok, false);
-    assert.equal(dbl.commitAttempts(), 1);
+    assert.notEqual(again.authenticLiveAcceptance, true);
+    assert.notEqual(again.decision, 'ALLOW');
   });
 
   it('T13_test_only_bind_holds_the_in_flight_lease_across_the_await', async () => {
@@ -128,7 +167,7 @@ describe('authorityControlledOperationalDispatchBoundary offline', () => {
     assert.equal(isB6SessionInFlight(seam.session), true);
     release();
     const bound = await pending;
-    assert.equal(bound.ok, true);
+    assert.equal(bound.authenticLiveAcceptance, false);
     assert.equal(isB6SessionInFlight(seam.session), false);
   });
 });

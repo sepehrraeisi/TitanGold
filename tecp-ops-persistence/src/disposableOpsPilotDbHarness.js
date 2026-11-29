@@ -2665,20 +2665,39 @@ export function assertB6PurposeSuitePairing(suitePath, purpose) {
       `GOT=${String(purpose || 'MISSING')}`,
     ]);
   }
-  if (OPS_PILOT_B6_LIVE_ELIGIBILITY !== false) {
-    return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY, [
-      'B6_LIVE_ELIGIBILITY_CLOSED',
-    ]);
-  }
   return Object.freeze({
     ok: true,
     allowed: true,
     suitePath: normalized,
     route: 'B6_PURPOSE_SCOPED',
-    liveEligible: false,
+    liveEligible: OPS_PILOT_B6_LIVE_ELIGIBILITY === true,
     b6PurposeScopedRoute: true,
   });
 }
+
+/**
+ * Governance eligibility. Rule02 currently keeps B6 ineligible.
+ * The true branch is the coherent future path and is not activated by env or TEST_ONLY.
+ */
+export function assertB6LiveExecutionEligibility() {
+  if (OPS_PILOT_B6_LIVE_ELIGIBILITY === true) {
+    return Object.freeze({
+      ok: true,
+      allowed: true,
+      decision: 'ALLOW',
+      reasons: Object.freeze(['B6_LIVE_ELIGIBILITY_OPEN']),
+      liveEligible: true,
+      activatedByEnv: false,
+      activatedByTestOnly: false,
+    });
+  }
+  return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY, [
+    'B6_LIVE_ELIGIBILITY_CLOSED',
+    'RULE02_B6_NO',
+  ]);
+}
+
+
 
 export function resolveOwnerRunnerSuiteAdmission(suitePath, options = {}) {
   const purpose = options.purpose
@@ -3522,6 +3541,55 @@ export function evaluateTier3FinalExecutionReadiness(input = {}, deps = {}) {
 
 
 const b6HarnessLifecycleCounters = { prepare: 0, start: 0, client: 0 };
+const b6OwnedBrand = new WeakMap();
+const b6ClientBySession = new WeakMap();
+
+function brandB6OwnedClient(session, client, binding) {
+  const frozen = Object.freeze({
+    controllerId: String(binding.controllerId),
+    attemptId: String(binding.attemptId),
+    suitePath: String(binding.suitePath),
+    grantId: String(binding.grantId),
+    sessionId: String(binding.sessionId),
+    lifecycleId: String(binding.lifecycleId),
+  });
+  b6OwnedBrand.set(client, frozen);
+  b6ClientBySession.set(session, client);
+  return frozen;
+}
+
+export function readB6OwnedClientBinding(session) {
+  const client = b6ClientBySession.get(session);
+  if (!client) return null;
+  const binding = b6OwnedBrand.get(client);
+  if (!binding) return null;
+  return Object.freeze({
+    controllerId: binding.controllerId,
+    attemptId: binding.attemptId,
+    suitePath: binding.suitePath,
+    grantId: binding.grantId,
+    sessionId: binding.sessionId,
+    lifecycleId: binding.lifecycleId,
+  });
+}
+
+export function readB6LifecycleOwnedClient(session) {
+  const client = b6ClientBySession.get(session);
+  const binding = client ? b6OwnedBrand.get(client) : null;
+  if (!client || !binding) return null;
+  return client;
+}
+
+export function isB6PrivatelyOwnedClient(client, expected) {
+  const binding = b6OwnedBrand.get(client);
+  if (!binding || !expected || typeof expected !== 'object') return false;
+  return binding.controllerId === expected.controllerId
+    && binding.attemptId === expected.attemptId
+    && binding.suitePath === expected.suitePath
+    && binding.grantId === expected.grantId
+    && binding.sessionId === expected.sessionId
+    && binding.lifecycleId === expected.lifecycleId;
+}
 
 export function resetB6HarnessLifecycleCounters() {
   b6HarnessLifecycleCounters.prepare = 0;
@@ -3538,18 +3606,63 @@ export function readB6HarnessLifecycleCounters() {
 }
 
 export const B6_FUTURE_OWNED_ROUTE_STEPS = Object.freeze([
+  'NONCONSUMING_ADMISSION',
+  'DURABLE_CONSUME',
+  'TICKET',
   'EXACT_PATH_AND_PURPOSE',
   'LIVE_ELIGIBILITY',
   'PREPARE',
   'START',
   'OWNED_CLIENT',
+  'SCHEMA_BOOTSTRAP',
+  'SESSION',
   'SUITE_EXECUTOR',
+  'BIND_RELEASE_BOUNDARY',
+  'CLIENT_CLOSE',
+  'STOP',
+  'CLEANUP',
+  'AGGREGATE',
+  'SANITIZE',
 ]);
 
+async function b6CloseLifecycle(controller, client) {
+  let clientEndValidated = false;
+  let stopValidated = false;
+  let cleanupValidated = false;
+  if (client != null) {
+    try {
+      const ended = await endOwnedClusterClient(client);
+      clientEndValidated = isValidatedSuccessfulOwnedClientEnd(ended) === true;
+    } catch {
+      clientEndValidated = false;
+    }
+  }
+  try {
+    const stopped = await controller.stop();
+    stopValidated = stopped?.ok === true;
+  } catch {
+    stopValidated = false;
+  }
+  try {
+    const cleaned = await controller.cleanup();
+    cleanupValidated = cleaned?.ok === true;
+  } catch {
+    cleanupValidated = false;
+  }
+  return Object.freeze({
+    source: 'LIFECYCLE_OWNER',
+    clientEndValidated,
+    stopValidated,
+    cleanupValidated,
+  });
+}
+
 /**
- * B6 live route. While OPS_PILOT_B6_LIVE_ELIGIBILITY is false this returns
- * before prepare, start, or owned-client acquisition. The future branch is the
- * complete harness-owned sequence and is not entered in this package.
+ * Single B6 lifecycle owner.
+ * While governance eligibility is closed this returns before prepare, start,
+ * client acquisition, schema bootstrap, session creation, and the suite.
+ * The boundary is not called from here to open the cluster; the suite calls
+ * the boundary only after this owner has branded the client.
  */
 export async function runB6HarnessOwnedRoute(input = {}) {
   const purpose = input && (input.purpose || input.capabilityPurpose) || null;
@@ -3570,11 +3683,12 @@ export async function runB6HarnessOwnedRoute(input = {}) {
       ...counts(),
     });
   }
-  if (OPS_PILOT_B6_LIVE_ELIGIBILITY !== true) {
+  const eligibility = assertB6LiveExecutionEligibility();
+  if (!eligibility.ok) {
     return Object.freeze({
       ok: false,
-      decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
-      reasons: Object.freeze(['B6_LIVE_ELIGIBILITY_CLOSED', 'LIFECYCLE_NOT_STARTED']),
+      decision: eligibility.decision || OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(eligibility.reasons || ['B6_LIVE_ELIGIBILITY_CLOSED']),
       liveEligible: false,
       futureRouteImplemented: true,
       futureRouteSteps: B6_FUTURE_OWNED_ROUTE_STEPS,
@@ -3583,6 +3697,21 @@ export async function runB6HarnessOwnedRoute(input = {}) {
       ...counts(),
     });
   }
+
+  const { isGenuineConsumedB6Provenance, getB6ConsumedProvenanceMeta } = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
+  if (isGenuineConsumedB6Provenance(input.provenance) !== true) {
+    return Object.freeze({
+      ok: false,
+      decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(['GENUINE_CONSUMED_PROVENANCE_REQUIRED', 'LIFECYCLE_NOT_STARTED']),
+      liveEligible: true,
+      client: null,
+      futureRouteImplemented: true,
+      futureRouteSteps: B6_FUTURE_OWNED_ROUTE_STEPS,
+      ...counts(),
+    });
+  }
+
   b6HarnessLifecycleCounters.prepare += 1;
   const controller = createDisposableOpsPilotClusterController({
     explicitNonProd: true,
@@ -3602,6 +3731,7 @@ export async function runB6HarnessOwnedRoute(input = {}) {
   b6HarnessLifecycleCounters.start += 1;
   const started = await controller.start();
   if (!started || started.ok !== true) {
+    await b6CloseLifecycle(controller, null);
     return Object.freeze({
       ok: false,
       decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
@@ -3615,6 +3745,7 @@ export async function runB6HarnessOwnedRoute(input = {}) {
   b6HarnessLifecycleCounters.client += 1;
   const clientResult = await controller.createOwnedClusterClient({});
   if (!clientResult || clientResult.ok !== true || !clientResult.client) {
+    await b6CloseLifecycle(controller, null);
     return Object.freeze({
       ok: false,
       decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
@@ -3625,24 +3756,77 @@ export async function runB6HarnessOwnedRoute(input = {}) {
       ...counts(),
     });
   }
+  const client = clientResult.client;
+  const meta = getB6ConsumedProvenanceMeta(input.provenance);
+  const { createB6AuthorizedLabSession, getB6SessionIdentity } = await import('./b6AuthorizedLabSession.js');
+  const sessionResult = createB6AuthorizedLabSession({
+    plan: input.plan,
+    genuineConsumedProvenance: input.provenance,
+  });
+  if (!sessionResult.ok) {
+    const lifecycle = await b6CloseLifecycle(controller, client);
+    return Object.freeze({
+      ok: false,
+      decision: sessionResult.decision,
+      reasons: sessionResult.reasons,
+      client: null,
+      lifecycle,
+      futureRouteImplemented: true,
+      futureRouteSteps: B6_FUTURE_OWNED_ROUTE_STEPS,
+      ...counts(),
+    });
+  }
+  const identity = getB6SessionIdentity(sessionResult.session);
+  brandB6OwnedClient(sessionResult.session, client, {
+    controllerId: 'B6_SINGLE_CONTROLLER',
+    attemptId: input.plan.attemptId,
+    suitePath: admitted.suitePath,
+    grantId: identity.capabilityId,
+    sessionId: identity.jtiSha256,
+    lifecycleId: `b6-lifecycle-${meta.jtiSha256}`,
+  });
+  const bootstrapMod = await import('./disposableOpsPilotSchemaBootstrap.js');
+  const bootstrap = await bootstrapMod.applyDisposableOpsPilotSchemaBootstrap({
+    phase: 'FULL',
+    clusterClient: client,
+    dlpProofClient: client,
+    suitePath: admitted.suitePath,
+    repositoryHeadSha: meta.canonicalMain,
+    authorizesRealSql: false,
+  });
+  if (!bootstrap.ok) {
+    const lifecycle = await b6CloseLifecycle(controller, client);
+    return Object.freeze({
+      ok: false,
+      decision: bootstrap.decision,
+      reasons: bootstrap.reasons,
+      client: null,
+      lifecycle,
+      futureRouteImplemented: true,
+      futureRouteSteps: B6_FUTURE_OWNED_ROUTE_STEPS,
+      ...counts(),
+    });
+  }
   const suiteMod = await import('../test/b6OwnerAuthorizedDisposableMutation.suite.test.js');
   const proof = await suiteMod.executeB6PositiveSqlProof({
     suitePath: admitted.suitePath,
     purpose,
     b6LiveEligibility: true,
-    harnessOwnedClient: clientResult.client,
-    session: input.session || null,
-    provenance: input.provenance || null,
-    client: clientResult.client,
+    provenance: input.provenance,
+    session: sessionResult.session,
+    operationPlanSha256: meta.operationPlanSha256,
   });
+  const lifecycle = await b6CloseLifecycle(controller, client);
+  const lifecycleProof = await suiteMod.executeB6LifecycleAcceptance(lifecycle);
   return Object.freeze({
-    ok: proof.ok === true,
-    decision: proof.decision,
+    ok: proof.ok === true && lifecycleProof.ok === true,
+    decision: proof.ok === true ? lifecycleProof.decision : proof.decision,
     reasons: proof.reasons,
-    client: clientResult.client,
+    client: null,
     futureRouteImplemented: true,
     futureRouteSteps: B6_FUTURE_OWNED_ROUTE_STEPS,
     proof,
+    lifecycle,
     ...counts(),
   });
 }
