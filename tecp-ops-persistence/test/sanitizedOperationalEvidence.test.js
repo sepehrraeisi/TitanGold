@@ -1,0 +1,212 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  S2_EVIDENCE_REDACTION_001,
+  assertNoRawSecretCanaries,
+  projectLegacyRunnerEvidenceEnvelope,
+  projectSanitizedOperationalEvidence,
+  sanitizeCliTransportBoundary,
+  sanitizeRunnerFailureResult,
+  sanitizeRunnerSuccessResult,
+} from '../src/sanitizedOperationalEvidence.js';
+
+const CANARY = 'CANARY_SECRET_B6_QA008_DO_NOT_LEAK';
+const RAW_JTI = 'raw-jti-canary-b6-qa008';
+const TOKEN = 'header.payload.signature-canary';
+const SHA = 'ab'.repeat(32);
+
+describe('sanitizedOperationalEvidence', () => {
+  it('T16_T32_schema_projection_drops_free_form_secrets_and_keeps_legacy_containers', () => {
+    assert.equal(S2_EVIDENCE_REDACTION_001, 'OPEN');
+    const projected = projectSanitizedOperationalEvidence({
+      ok: true,
+      decision: 'ALLOW',
+      jti: RAW_JTI,
+      capabilityToken: TOKEN,
+      password: CANARY,
+      message: CANARY,
+      nested: { password: CANARY },
+      jtiSha256: SHA,
+      reasons: ['SIGNATURE_VALID', CANARY],
+    });
+    const envelope = projectLegacyRunnerEvidenceEnvelope({
+      authorization: {
+        decision: 'ALLOW',
+        token: TOKEN,
+        password: CANARY,
+        jti: RAW_JTI,
+        jtiSha256: SHA,
+      },
+      start: { ok: true, decision: 'ALLOW', message: CANARY },
+      stop: { decision: 'ALLOW' },
+      cleanup: { clientClosed: true },
+      failure: { decision: 'DENY', stack: CANARY, errorClass: 'Error' },
+      suite: {
+        suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
+        purpose: 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1',
+        ownerInstruction: CANARY,
+      },
+    });
+    const text = JSON.stringify({ projected, envelope });
+    const canary = assertNoRawSecretCanaries(envelope, [CANARY, RAW_JTI, TOKEN]);
+    assert.equal(canary.ok, true);
+    assert.equal(text.includes(CANARY), false);
+    assert.equal(text.includes(RAW_JTI), false);
+    assert.equal(text.includes(TOKEN), false);
+    assert.equal(projected.jtiSha256, SHA);
+    assert.deepEqual([...projected.reasons], ['SIGNATURE_VALID']);
+    assert.equal(envelope.authorization.decision, 'ALLOW');
+    assert.equal(envelope.authorization.jtiSha256, SHA);
+    assert.equal(envelope.start.ok, true);
+    assert.equal(envelope.stop.decision, 'ALLOW');
+    assert.equal(envelope.cleanup.clientClosed, true);
+    assert.equal(envelope.failure.decision, 'DENY');
+    assert.equal(envelope.failure.errorClass, 'Error');
+    assert.equal(
+      envelope.suite.suitePath,
+      'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
+    );
+    assert.equal(envelope.redactionFinding, 'S2_EVIDENCE_REDACTION_001_OPEN');
+  });
+
+  it('T18_T32_runner_sanitizers_do_not_copy_error_messages_or_stdout', () => {
+    const success = sanitizeRunnerSuccessResult({
+      ok: true,
+      decision: 'ALLOW',
+      sqlSuccessCount: 2,
+      message: CANARY,
+      jtiSha256: SHA,
+    });
+    assert.equal(success.ok, true);
+    assert.equal(success.sqlSuccessCount, 2);
+    assert.equal(JSON.stringify(success).includes(CANARY), false);
+    const failure = sanitizeRunnerFailureResult(
+      { decision: 'DENY', reasons: ['RUNNER_FAILURE'] },
+      new Error(CANARY),
+    );
+    assert.equal(failure.ok, false);
+    assert.equal(failure.errorClass, 'Error');
+    assert.equal(JSON.stringify(failure).includes(CANARY), false);
+    const cli = sanitizeCliTransportBoundary({
+      cliExitCode: 1,
+      transportClassification: 'OFFLINE_CLI',
+      stdoutSafe: CANARY,
+      stderrSafe: CANARY,
+      token: TOKEN,
+    });
+    assert.equal(cli.observedSqlExecution, false);
+    assert.equal(cli.cliExitCode, 1);
+    assert.equal(JSON.stringify(cli).includes(CANARY), false);
+    assert.equal(JSON.stringify(cli).includes(TOKEN), false);
+  });
+
+  it('T16_preserves_A_B_nested_sql_and_B06_dual_denial_fields', () => {
+    const projected = projectSanitizedOperationalEvidence({
+      caseId: 'B06',
+      proofName: 'forged_lease_context_DENY',
+      sqlAttempted: 2,
+      sqlObservedSuccess: 1,
+      sqlBacked: true,
+      passed: false,
+      expectedOutcome: 'FORGED_LEASE_DUAL_DENY_PUBLIC_BRAND_AND_CALLER_OBJECT',
+      actualOutcome: 'FORGED_LEASE_DUAL_DENY_PUBLIC_BRAND_AND_CALLER_OBJECT',
+      transactionEvidence: {
+        sqlObserved: true,
+        queryCount: 2,
+        provenance: 'COUNTED_EXPLICIT_SUITE_QUERIES',
+        committed: false,
+        rolledBack: true,
+        fakeLive: false,
+        offlineOnly: false,
+        inert: false,
+        message: CANARY,
+      },
+      assertionEvidence: {
+        rejectDecision: 'DENY_PUBLIC_BRAND_NOT_DB_AUTHORITY',
+        projectDecision: 'DENY_CALLER_OBJECT',
+        rejectReason: 'CALLER_CLAIMED_DB_PROVEN_WITHOUT_MODULE_BRAND',
+        projectReason: 'CALLER_FORGED_VALIDATION',
+        forgedRowCount: 0,
+        rejectOk: true,
+        projectOk: true,
+        stack: CANARY,
+      },
+      durabilityEvidence: { forgedLeaseAbsent: true },
+      sideEffectEvidence: { rowsWritten: 0 },
+      failureReason: null,
+      catalogKey: 'valid_lease_current_fencing_ALLOW',
+    });
+    assert.equal(projected.sqlAttempted, 2);
+    assert.equal(projected.sqlObservedSuccess, 1);
+    assert.equal(projected.transactionEvidence.queryCount, 2);
+    assert.equal(projected.transactionEvidence.provenance, 'COUNTED_EXPLICIT_SUITE_QUERIES');
+    assert.equal(projected.transactionEvidence.rolledBack, true);
+    assert.equal(projected.assertionEvidence.rejectDecision, 'DENY_PUBLIC_BRAND_NOT_DB_AUTHORITY');
+    assert.equal(projected.assertionEvidence.projectReason, 'CALLER_FORGED_VALIDATION');
+    assert.equal(projected.actualOutcome, 'FORGED_LEASE_DUAL_DENY_PUBLIC_BRAND_AND_CALLER_OBJECT');
+    assert.equal(projected.failureReason, null);
+    assert.equal(projected.durabilityEvidence.forgedLeaseAbsent, true);
+    assert.equal(JSON.stringify(projected).includes(CANARY), false);
+    assert.equal(projected.redactionFinding, 'S2_EVIDENCE_REDACTION_001_OPEN');
+  });
+
+  it('T16_T32_verifier_runner_harness_boundary_and_cli_producers_drop_canaries', () => {
+    const producers = [
+      sanitizeCliTransportBoundary({
+        ok: false,
+        decision: 'DENY_LIVE_SPAWN_INELIGIBLE',
+        reasons: ['B6_LIVE_ELIGIBILITY=NO', 'RULE02_B6_NO'],
+        jti: RAW_JTI,
+        signature: TOKEN,
+        stack: CANARY,
+      }),
+      sanitizeRunnerFailureResult({
+        decision: 'DENY',
+        reasons: ['B6_LIVE_ELIGIBILITY_CLOSED'],
+        jti: RAW_JTI,
+        ownerInstruction: CANARY,
+      }, new Error(CANARY)),
+      sanitizeRunnerSuccessResult({
+        ok: false,
+        decision: 'DENY',
+        jti: RAW_JTI,
+        signature: TOKEN,
+        message: CANARY,
+      }),
+      projectSanitizedOperationalEvidence({
+        decision: 'ROLLBACK_OBSERVED',
+        reasons: ['ROLLBACK_OBSERVED', 'NO_BLIND_RETRY'],
+        commitOutcome: 'ROLLBACK_OBSERVED',
+        jti: RAW_JTI,
+        token: TOKEN,
+        stack: CANARY,
+        testOnly: true,
+      }),
+    ];
+    const text = JSON.stringify(producers);
+    assert.equal(text.includes(CANARY), false);
+    assert.equal(text.includes(RAW_JTI), false);
+    assert.equal(text.includes(TOKEN), false);
+    assert.equal(producers[0].redactionFinding, 'S2_EVIDENCE_REDACTION_001_OPEN');
+    assert.equal(S2_EVIDENCE_REDACTION_001, 'OPEN');
+  });
+});
+
+describe('S2 B6 R6 evidence identity retention', () => {
+  it('keeps fencing and version and does not treat public authentic labels as proof', async () => {
+    const evidence = await import('../src/sanitizedOperationalEvidence.js');
+    const plain = {
+      authenticLiveAcceptance: true,
+      acceptanceClass: 'AUTHENTIC_LIVE_ACCEPTANCE',
+      fencingEpoch: 4,
+      observedLeaseVersion: 2,
+      fencingEpochPresent: true,
+    };
+    assert.equal(evidence.hasPrivateProducerEvidence(plain), false);
+    const projected = evidence.sanitizeRunnerSuccessResult(plain);
+    assert.equal(projected.fencingEpoch, 4);
+    assert.equal(projected.observedLeaseVersion, 2);
+    assert.equal(projected.authenticLiveAcceptance, false);
+    assert.equal(projected.acceptanceClass, 'STRUCTURAL_CONTRACT_VALIDATION');
+  });
+});

@@ -27,6 +27,10 @@ import {
   TIER3_FINAL_EXECUTION_CONTRACT,
   TIER3_REQUIRED_EXTERNAL_TRUST_COMPONENTS,
   assertApprovedSuiteAllowlist,
+  OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH,
+  OPS_PILOT_B6_CAPABILITY_PURPOSE,
+  resolveOwnerRunnerSuiteAdmission,
+  runB6HarnessOwnedRoute,
   brandVerifiedIndependentOwnerCapability,
   cancelOwnerOneShotTicket,
   createDisposableOpsPilotClusterController,
@@ -52,6 +56,13 @@ import {
   observeCanonicalRepositoryHeadSha,
 } from '../src/disposableOpsPilotDbHarness.js';
 import {
+  sanitizeCliTransportBoundary,
+  projectSanitizedOperationalEvidence,
+  projectLegacyRunnerEvidenceEnvelope,
+  sanitizeRunnerFailureResult,
+  sanitizeRunnerSuccessResult,
+} from '../src/sanitizedOperationalEvidence.js';
+import {
   applyDisposableOpsPilotSchemaBootstrap,
 } from '../src/disposableOpsPilotSchemaBootstrap.js';
 import {
@@ -66,6 +77,7 @@ import {
   isVerifierIssuedCapabilityProvenance,
   verifierIssuedCapabilityAuthorizesLiveSubprocess,
   verifyS2Tier3OwnerCapabilityArtifact,
+  S2_OWNER_CAPABILITY_PURPOSE_B6,
 } from './s2Tier3OwnerCapabilityVerifier.js';
 
 export const OWNER_RUNNER_MODE = 'OWNER_CONTROLLED_TIER3_LOCAL_RUNNER_DEFAULT_DENY';
@@ -451,7 +463,7 @@ async function boundedEndStopCleanup(controller, client) {
   } catch (error) {
     clientEndResult = deny(OWNER_RUNNER_DECISIONS.DENY_CLIENT_CLOSE_FAILED, [
       'OWNED_CLIENT_END_THREW',
-      error.message || String(error),
+      'RUNNER_STAGE_FAILED',
     ]);
   }
   let stopped = null;
@@ -477,12 +489,12 @@ function lifecycleStageEvidence(stage, result, error = null) {
     stage,
     validatedSuccessful: isValidatedSuccessfulLifecycleResult(result),
     result: result == null ? null : result,
-    error: error == null ? null : String(error && error.message ? error.message : error),
+    errorClass: error == null ? null : (error.name || 'Error'),
   });
 }
 
 function evidenceEnvelope(parts = {}) {
-  return Object.freeze({
+  return projectLegacyRunnerEvidenceEnvelope({
     authorization: parts.authorization || null,
     start: parts.start || null,
     stop: parts.stop || null,
@@ -560,6 +572,9 @@ async function loadSuiteExecutor(suitePath) {
   if (suitePath === OPS_PILOT_APPROVED_TEST_ACTIONS[1]) {
     return import('../test/cp2DbDispatcherIntegration.test.js');
   }
+  if (suitePath === OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH) {
+    return import('../test/b6OwnerAuthorizedDisposableMutation.suite.test.js');
+  }
   return null;
 }
 
@@ -627,11 +642,88 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
     };
   }
 
-  const suiteCheck = assertApprovedSuiteAllowlist(request.suitePath);
+  const b6PurposeHint = request.b6Purpose
+    || request.purpose
+    || request.capabilityPurpose
+    || request.verifiedCapability?.claims?.purpose
+    || null;
+  const suiteCheck = resolveOwnerRunnerSuiteAdmission(request.suitePath, {
+    purpose: b6PurposeHint,
+    verifiedClaims: request.verifiedCapability?.claims,
+  });
   if (!suiteCheck.ok) {
     return {
       ...deny(OWNER_RUNNER_DECISIONS.DENY_UNAPPROVED_SUITE, suiteCheck.reasons || []),
       evidence: evidenceEnvelope({ failure: suiteCheck }),
+    };
+  }
+  if (suiteCheck.b6PurposeScopedRoute === true) {
+    const capabilityToken = typeof request.ownerCapabilityArtifact === 'string'
+      ? request.ownerCapabilityArtifact
+      : '';
+    const preStartAuth = verifyLiveOwnerCapabilityForRunner(
+      capabilityToken,
+      {
+        purpose: b6PurposeHint || S2_OWNER_CAPABILITY_PURPOSE_B6,
+        suitePath: suiteCheck.suitePath,
+        b6OperationPlan: request.b6OperationPlan || request.plan || null,
+      },
+      deps.trustedVerifierDeps || deps.verifierDeps || null,
+    );
+    if (!preStartAuth.ok || preStartAuth.dbControllerStartPermitted !== true) {
+      return {
+        ok: false,
+        allowed: false,
+        decision: preStartAuth.decision || OWNER_RUNNER_DECISIONS.DENY_LIVE_DB_GATE_CLOSED,
+        reasons: preStartAuth.reasons || [],
+        evidence: evidenceEnvelope({
+          failure: {
+            decision: preStartAuth.decision || 'DENY',
+            liveEligibility: false,
+          },
+          suite: {
+            suitePath: suiteCheck.suitePath,
+            purpose: 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1',
+          },
+        }),
+        postgresActions: 0,
+        dbActions: 0,
+        prepareInvocationCount: 0,
+        startInvocationCount: 0,
+        clientInvocationCount: 0,
+        liveEligibility: false,
+      };
+    }
+    const { getAttachedGenuineB6Provenance } = await import('./s2Tier3OwnerCapabilityVerifier.js');
+    const b6Route = await runB6HarnessOwnedRoute({
+      suitePath: suiteCheck.suitePath,
+      purpose: b6PurposeHint || S2_OWNER_CAPABILITY_PURPOSE_B6,
+      provenance: getAttachedGenuineB6Provenance(preStartAuth.capabilityVerified),
+      plan: request.plan || request.b6OperationPlan || null,
+      verifiedCapability: preStartAuth.capabilityVerified,
+      attemptId: request.attemptId || null,
+    });
+    return {
+      ok: b6Route.ok === true,
+      allowed: b6Route.ok === true,
+      decision: b6Route.decision,
+      reasons: b6Route.reasons || [],
+      evidence: evidenceEnvelope({
+        failure: b6Route.ok === true ? null : {
+          decision: b6Route.decision || 'DENY',
+          liveEligibility: b6Route.liveEligible === true,
+        },
+        suite: {
+          suitePath: suiteCheck.suitePath,
+          purpose: 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1',
+        },
+      }),
+      postgresActions: Number.isSafeInteger(b6Route.postgresActions) ? b6Route.postgresActions : 0,
+      dbActions: Number.isSafeInteger(b6Route.dbActions) ? b6Route.dbActions : 0,
+      prepareInvocationCount: b6Route.prepareInvocationCount || 0,
+      startInvocationCount: b6Route.startInvocationCount || 0,
+      clientInvocationCount: b6Route.clientInvocationCount || 0,
+      liveEligibility: b6Route.liveEligible === true,
     };
   }
 
@@ -654,6 +746,7 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
       ? '0000000000000000000000000000000000000000'
       : (request.repositorySha || OPS_PILOT_PINNED_MAIN_SHA),
     approvedActions: [suiteCheck.suitePath],
+    b6PurposeScopedRoute: suiteCheck.b6PurposeScopedRoute === true,
     executablePath: request.executablePath || execPath,
     harnessModulePath: request.harnessModulePath || resolve(
       dirname(RUNNER_MODULE_PATH),
@@ -1388,13 +1481,13 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
       } catch (error) {
         suiteResult = deny(OWNER_RUNNER_DECISIONS.DENY_INVALID_REQUEST, [
           'SUITE_ORCHESTRATION_THREW',
-          error.message || String(error),
+          'RUNNER_STAGE_FAILED',
         ]);
       }
     } catch (error) {
       suiteResult = deny(OWNER_RUNNER_DECISIONS.DENY_INVALID_REQUEST, [
         'SUITE_LOAD_OR_ORCHESTRATION_THREW',
-        error.message || String(error),
+        'RUNNER_STAGE_FAILED',
       ]);
     } finally {
       // Disconnect before Postmaster stop / disposable cleanup, including suite/load failures.
@@ -1621,7 +1714,7 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
   } catch (error) {
     suiteResult = deny(OWNER_RUNNER_DECISIONS.DENY_INVALID_REQUEST, [
       'SUITE_ORCHESTRATION_THREW',
-      error.message || String(error),
+      'RUNNER_STAGE_FAILED',
     ]);
   }
 
@@ -1774,16 +1867,16 @@ const __autoCli = isDirectCliEntrypoint();
 if (__autoCli) {
   runOwnerControlledTier3LocalRunnerCli(process.argv).then((result) => {
     // Structured evidence only — never spawn PostgreSQL from default CLI.
-    process.stdout.write(`${JSON.stringify({
+    process.stdout.write(`${JSON.stringify(sanitizeCliTransportBoundary({
       ok: result.ok,
       decision: result.decision,
       reasons: result.reasons,
       postgresActions: result.postgresActions,
       ownerInvocationIndependentlyVerifiable: result.ownerInvocationIndependentlyVerifiable,
-    })}\n`);
+    }))}\n`);
     process.exitCode = result.ok ? 0 : 1;
   }).catch((error) => {
-    process.stderr.write(`${String(error && error.stack ? error.stack : error)}\n`);
+    process.stderr.write(`${JSON.stringify({ ok: false, decision: 'DENY_RUNNER_FAILURE', errorClass: error && error.name ? error.name : 'Error' })}\n`);
     process.exitCode = 2;
   });
 }
