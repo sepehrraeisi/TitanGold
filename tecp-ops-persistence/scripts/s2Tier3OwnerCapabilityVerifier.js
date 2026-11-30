@@ -1048,6 +1048,7 @@ export function runS2Tier3OwnerCapabilityVerifierCli(argv = process.argv, deps =
 
 
 const B6_RULE02_ELIGIBILITY_NO = '**TECP_OPS_PILOT_001_S2_B6_LIVE_ELIGIBILITY = NO**';
+const B6_CANONICAL_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_R2_EXACT_THIRTEEN_FILE_GOVERNANCE_20261129';
 const B6_RULE02_ELIGIBILITY_YES = '**TECP_OPS_PILOT_001_S2_B6_LIVE_ELIGIBILITY = YES**';
 
 function b6Rule02Path() {
@@ -1131,17 +1132,25 @@ export function evaluateB6PreconsumptionChain(input = {}) {
     checks.push('CALLER_ELIGIBILITY_IGNORED');
   }
   const reasons = [];
+  if (isPlainObject(input.governance) || isPlainObject(input.callerGovernance) || expectation.governanceRevision != null || expectation.rule02Blob != null || expectation.rule02Digest != null) {
+    checks.push('CALLER_GOVERNANCE_IGNORED');
+  }
   const validated = validateB6OperationPlan(expectation.b6OperationPlan, { nowMs: input.nowMs });
   checks.push('STRICT_PLAN_VALIDATE');
+  let admittedPlan = null;
   if (!validated.ok) {
     reasons.push(...(validated.reasons || ['PLAN_INVALID']));
   } else {
-    const computed = computeOperationPlanSha256(validated.plan);
+    admittedPlan = validated.plan;
+    const computed = computeOperationPlanSha256(admittedPlan);
     checks.push('CANONICAL_PLAN_DIGEST');
     if (computed !== claims.operationPlanSha256) reasons.push('PLAN_DIGEST_MISMATCH');
-    const plan = validated.plan;
+    const plan = admittedPlan;
     if (plan.rule02Digest !== governance.digest || plan.rule02Blob !== governance.blob) {
       reasons.push('PLAN_GOVERNANCE_DIGEST');
+    }
+    if (plan.governanceRevision !== B6_CANONICAL_GOVERNANCE_REVISION) {
+      reasons.push('GOVERNANCE_REVISION');
     }
     if (
       plan.repositoryId !== claims.repositoryId
@@ -1168,10 +1177,39 @@ export function evaluateB6PreconsumptionChain(input = {}) {
   if (!fresh.ok || fresh.digest !== governance.digest || fresh.blob !== governance.blob) {
     reasons.push('FRESHNESS_GOVERNANCE_CHANGED');
   }
-  const freshNowMs = input.clock && typeof input.clock.nowMs === 'function'
-    ? input.clock.nowMs()
-    : input.nowMs;
-  if (!(freshNowMs < claims.exp)) reasons.push('FRESHNESS_EXPIRED');
+  if (admittedPlan) {
+    const recomputed = computeOperationPlanSha256(admittedPlan);
+    checks.push('FRESH_PLAN_DIGEST');
+    if (recomputed !== claims.operationPlanSha256) reasons.push('FRESH_PLAN_DIGEST');
+    if (admittedPlan.governanceRevision !== B6_CANONICAL_GOVERNANCE_REVISION) {
+      reasons.push('FRESH_GOVERNANCE_REVISION');
+    }
+    if (admittedPlan.rule02Digest !== fresh.digest || admittedPlan.rule02Blob !== fresh.blob) {
+      reasons.push('FRESHNESS_GOVERNANCE_CHANGED');
+    }
+  }
+  let clockNow = null;
+  if (input.clock && typeof input.clock.nowMs === 'function') {
+    const readClock = input.clock.nowMs();
+    clockNow = Number.isSafeInteger(readClock) ? readClock : null;
+  }
+  const admissionNow = Number.isSafeInteger(input.nowMs) ? input.nowMs : null;
+  let freshNowMs = clockNow;
+  if (admissionNow != null) {
+    freshNowMs = freshNowMs == null ? admissionNow : Math.max(freshNowMs, admissionNow);
+  }
+  if (Number.isSafeInteger(input.callerNowMs) || Number.isSafeInteger(expectation.nowMs)) {
+    checks.push('CALLER_TIME_IGNORED');
+  }
+  checks.push('FRESH_CLAIMS_EXP');
+  checks.push('FRESH_PLAN_EXP');
+  if (
+    !Number.isSafeInteger(freshNowMs)
+    || !(freshNowMs < claims.exp)
+    || (admittedPlan != null && !(freshNowMs < admittedPlan.exp))
+  ) {
+    reasons.push('FRESHNESS_EXPIRED');
+  }
   if (fresh.effectiveLiveEligibility !== true || OPS_PILOT_B6_LIVE_ELIGIBILITY !== true) {
     reasons.push('B6_LIVE_ELIGIBILITY=NO');
     reasons.push('RULE02_B6_NO');

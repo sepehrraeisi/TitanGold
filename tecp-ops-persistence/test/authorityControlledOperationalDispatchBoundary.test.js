@@ -302,3 +302,59 @@ describe('S2 B6 R6 reconciliation identity retention', () => {
     assert.equal(JSON.stringify(observed).includes('INERT_SQL'), false);
   });
 });
+
+describe('S2 B6 R7 operation reconciliation discriminators', () => {
+  it('R7D object state is not treated as a committed string', () => {
+    assert.equal(classifyB6CommitOutcome({
+      helperReturned: true,
+      workCompleted: true,
+      readOnlyObservation: { state: 'UNAVAILABLE' },
+    }), B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN);
+    assert.equal(classifyB6CommitOutcome({
+      helperReturned: true,
+      workCompleted: true,
+      readOnlyObservation: { state: 'ABSENT' },
+    }), B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED);
+    assert.notEqual(classifyB6CommitOutcome({
+      helperReturned: false,
+      workCompleted: true,
+      commitResponseFailed: true,
+      readOnlyObservation: { state: 'UNAVAILABLE' },
+    }), B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED);
+    assert.equal(classifyB6CommitOutcome({
+      helperReturned: false,
+      workCompleted: true,
+      commitResponseFailed: true,
+      readOnlyObservation: { state: 'UNAVAILABLE' },
+    }), B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN);
+  });
+
+  it('R7D release poststate still present is not a bind-shaped commit', () => {
+    const outcome = classifyB6IdentityReconciliation({
+      action: 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT',
+      helperReturned: true,
+      workCompleted: true,
+      commitResponseFailed: false,
+      baselineAllAbsent: true,
+      prestate: {
+        lease: { state: 'PRESENT', fencingEpoch: 4, version: 2, identity: 'lease-1' },
+      },
+      observed: {
+        presentation: { state: 'PRESENT', identity: 'presentation-1' },
+        task: { state: 'PRESENT', identity: 'task-1' },
+        claim: { state: 'PRESENT', identity: 'claim-1' },
+        lease: { state: 'PRESENT', fencingEpoch: 4, version: 2, identity: 'lease-1' },
+        audit: { state: 'PRESENT', identity: 'audit-1' },
+        evidence: { state: 'PRESENT', identity: 'evidence-1' },
+      },
+      identities: {
+        fencingEpoch: 4,
+        observedLeaseVersion: 2,
+        leaseKey: 'lease-1',
+      },
+    });
+    assert.equal(outcome, B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED);
+    assert.notEqual(outcome, B6_COMMIT_OUTCOMES.COMMITTED);
+    assert.notEqual(outcome, B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED);
+  });
+});

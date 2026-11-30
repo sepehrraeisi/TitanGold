@@ -4015,6 +4015,7 @@ async function executeB6OwnedLifecycle(input, mode) {
             adminClient: adminResult.client,
             stages,
             provenance: input.provenance || null,
+            plan: input.plan || null,
           });
         }
       }
@@ -4203,8 +4204,12 @@ async function inertB6BootstrapAdapter(spec) {
       schemaBootstrapObserved: true,
     };
   }
-  spec.stages.push('BIND');
-  spec.stages.push('RELEASE');
+  const observedEvents = Array.isArray(structural.observedStageEvents) ? structural.observedStageEvents : [];
+  for (const event of observedEvents) {
+    if (event && event.executed === true && (event.stage === 'BIND' || event.stage === 'RELEASE')) {
+      spec.stages.push(event.stage);
+    }
+  }
   spec.stages.push('TEARDOWN');
   spec.stages.push('STRUCTURAL_AGGREGATE');
   return {
@@ -4220,53 +4225,151 @@ async function inertB6BootstrapAdapter(spec) {
     acceptanceClass: 'STRUCTURAL_CONTRACT_VALIDATION',
     authenticLiveAcceptance: false,
     stageTrace: B6_INERT_STAGE_TRACE,
+    stageTraceClass: 'EXPECTED_CONTRACT_SEQUENCE_NON_EXECUTION',
+    positiveBindReleaseClaimed: false,
     structural,
   };
 }
 
-async function continueLiveAfterSchemas(spec) {
-  spec.stages.push('SESSION_REQUIRES_GENUINE_PROVENANCE');
+function closedGraphResult(spec, fields) {
+  return {
+    ok: false,
+    decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+    liveEligible: false,
+    inertContract: false,
+    schemaBootstrapObserved: spec.schemaBootstrapObserved === true,
+    authorizesRealSql: false,
+    realSqlBootstrapInvoked: spec.realSqlBootstrapInvoked === true,
+    inertRealSqlAuthorityMints: 0,
+    authenticLiveAcceptance: false,
+    acceptanceClass: 'STRUCTURAL_CONTRACT_VALIDATION',
+    positiveBindReleaseClaimed: false,
+    ...fields,
+  };
+}
+
+export async function evaluateB6ConnectedLiveGraph(spec) {
+  const stages = Array.isArray(spec?.stages) ? spec.stages : [];
   const verifierMod = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
-  if (verifierMod.isGenuineConsumedB6Provenance(spec.provenance) !== true) {
-    return {
-      ok: false,
-      decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+  const sessionMod = await import('./b6AuthorizedLabSession.js');
+  const suite = await import('../test/b6OwnerAuthorizedDisposableMutation.suite.test.js');
+  const evidenceMod = await import('./sanitizedOperationalEvidence.js');
+  stages.push('PROVENANCE_CHECK');
+  if (verifierMod.isGenuineConsumedB6Provenance(spec?.provenance) !== true) {
+    return closedGraphResult(spec || {}, {
       reasons: Object.freeze([
         'GENUINE_CONSUMED_PROVENANCE_REQUIRED',
         'SUITE_NOT_ENTERED',
         'INERT_CONTRACT_IS_NOT_LIVE_PROOF',
       ]),
-      liveEligible: false,
-      inertContract: false,
-      schemaBootstrapObserved: true,
-      authorizesRealSql: false,
-      realSqlBootstrapInvoked: true,
-      inertRealSqlAuthorityMints: 0,
-      authenticLiveAcceptance: false,
-      acceptanceClass: 'STRUCTURAL_CONTRACT_VALIDATION',
-    };
+      observedStageEvents: Object.freeze([]),
+      stagesObserved: Object.freeze([...stages]),
+    });
   }
-  spec.stages.push('SESSION');
-  spec.stages.push('SUITE_EXECUTOR');
-  spec.stages.push('BIND');
-  spec.stages.push('RELEASE');
-  spec.stages.push('TEARDOWN');
-  spec.stages.push('STRUCTURAL_AGGREGATE');
-  return {
+  stages.push('SESSION');
+  if (OPS_PILOT_B6_LIVE_ELIGIBILITY === true) {
+    const sessionResult = sessionMod.createB6AuthorizedLabSession({
+      genuineConsumedProvenance: spec.provenance,
+      plan: spec.plan,
+    });
+    if (!sessionResult || sessionResult.ok !== true || !sessionResult.session) {
+      return closedGraphResult(spec, {
+        reasons: Object.freeze([
+          ...(sessionResult?.reasons || ['SESSION_NOT_CREATED']),
+          'BIND_NOT_EXECUTED',
+          'RELEASE_NOT_EXECUTED',
+        ]),
+        observedStageEvents: Object.freeze([]),
+        stagesObserved: Object.freeze([...stages]),
+      });
+    }
+    stages.push('SUITE_EXECUTOR');
+    const sqlPhase = await suite.executeB6PositiveSqlProof({
+      b6LiveEligibility: true,
+      purpose: suite.B6_SUITE_PURPOSE,
+      suitePath: suite.B6_SUITE_PATH,
+      provenance: spec.provenance,
+      session: sessionResult.session,
+      operationPlanSha256: sessionResult.observation?.operationPlanSha256,
+    });
+    const lifecycleInput = {
+      source: 'LIFECYCLE_OWNER',
+      clientEndValidated: false,
+      stopValidated: false,
+      cleanupValidated: false,
+      attemptId: spec.plan && spec.plan.attemptId,
+      sessionRef: sessionResult.observation?.jtiSha256,
+      operationPlanSha256: sessionResult.observation?.operationPlanSha256,
+    };
+    const lifecycle = lifecycleInput.clientEndValidated === true
+      ? await suite.executeB6LifecycleAcceptance(lifecycleInput)
+      : { ok: false, acceptanceKind: suite.B6_LIFECYCLE_ACCEPTANCE };
+    const aggregate = suite.finalizeB6AuthenticAggregate(sqlPhase, lifecycle);
+    const sanitized = evidenceMod.sanitizeRunnerSuccessResult({
+      ok: aggregate?.authenticLiveAcceptance === true,
+      decision: aggregate?.decision || 'DENY',
+      acceptanceClass: aggregate?.acceptanceClass,
+      authenticLiveAcceptance: aggregate?.authenticLiveAcceptance === true,
+      testOnly: false,
+    });
+    stages.push('SANITIZED_EVIDENCE');
+    return closedGraphResult(spec, {
+      ok: sanitized?.authenticLiveAcceptance === true,
+      reasons: Object.freeze(aggregate?.reasons || ['LIVE_GRAPH_DENIED']),
+      authenticLiveAcceptance: sanitized?.authenticLiveAcceptance === true,
+      acceptanceClass: sanitized?.authenticLiveAcceptance === true
+        ? 'AUTHENTIC_LIVE_ACCEPTANCE'
+        : 'STRUCTURAL_CONTRACT_VALIDATION',
+      aggregate,
+      sanitized,
+      stagesObserved: Object.freeze([...stages]),
+      liveEligible: true,
+    });
+  }
+  const validated = await buildInertStructuralPlan(spec.headSha || '');
+  if (!validated || validated.ok !== true || !validated.plan) {
+    return closedGraphResult(spec, {
+      reasons: Object.freeze([...(validated?.reasons || ['INERT_PLAN_DENIED']), 'BIND_NOT_EXECUTED', 'RELEASE_NOT_EXECUTED']),
+      observedStageEvents: Object.freeze([]),
+      stagesObserved: Object.freeze([...stages]),
+    });
+  }
+  stages.push('SUITE_EXECUTOR');
+  const structural = await suite.executeSignedPlanStructuralRoute({
+    plan: validated.plan,
+    seamKey: `closed-eligibility-${randomBytes(8).toString('hex')}`,
+  });
+  const events = Array.isArray(structural?.observedStageEvents) ? structural.observedStageEvents : [];
+  for (const event of events) {
+    if (event && event.executed === true && (event.stage === 'BIND' || event.stage === 'RELEASE' || event.stage === 'RECONCILIATION')) {
+      stages.push(event.stage);
+    }
+  }
+  const sanitized = evidenceMod.sanitizeRunnerSuccessResult({
     ok: false,
-    decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
-    reasons: Object.freeze([
-      'LIVE_ELIGIBILITY_DOES_NOT_AUTHENTICATE_OFFLINE',
-      'STRUCTURAL_CLASS_ONLY',
-    ]),
-    liveEligible: true,
-    schemaBootstrapObserved: true,
-    authorizesRealSql: false,
-    realSqlBootstrapInvoked: true,
-    inertRealSqlAuthorityMints: 0,
-    authenticLiveAcceptance: false,
+    decision: 'DENY',
     acceptanceClass: 'STRUCTURAL_CONTRACT_VALIDATION',
-  };
+    authenticLiveAcceptance: false,
+    testOnly: true,
+  });
+  stages.push('SANITIZED_EVIDENCE');
+  return closedGraphResult(spec, {
+    reasons: Object.freeze([
+      'LIVE_ELIGIBILITY_CLOSED',
+      'CONNECTED_GRAPH_OBSERVED',
+      'AUTHENTIC_LIVE_NOT_CLAIMED',
+    ]),
+    observedStageEvents: Object.freeze(events),
+    structural,
+    sanitized,
+    stagesObserved: Object.freeze([...stages]),
+  });
+}
+
+async function continueLiveAfterSchemas(spec) {
+  spec.schemaBootstrapObserved = true;
+  spec.realSqlBootstrapInvoked = true;
+  return evaluateB6ConnectedLiveGraph(spec);
 }
 
 async function continueB6OwnedBootstrap(spec) {

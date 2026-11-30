@@ -240,9 +240,19 @@ export function getAuthorityControlledPersistedBindings(session) {
 export function classifyB6CommitOutcome(observation) {
   const helperReturned = observation?.helperReturned === true;
   const workCompleted = observation?.workCompleted === true;
-  const read = observation?.readOnlyObservation;
-  if (helperReturned && workCompleted && read !== 'ABSENT') {
+  const read = identityState(observation?.readOnlyObservation);
+  const commitResponseFailed = observation?.commitResponseFailed === true || helperReturned !== true;
+  if (helperReturned && workCompleted && read === 'PRESENT') {
     return B6_COMMIT_OUTCOMES.COMMITTED;
+  }
+  if (helperReturned && workCompleted && read === 'ABSENT') {
+    return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  }
+  if (helperReturned && workCompleted) {
+    return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
+  }
+  if (commitResponseFailed && workCompleted && read !== 'ABSENT') {
+    return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
   }
   if (helperReturned && read === 'ABSENT') {
     return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
@@ -467,7 +477,88 @@ function identityConflict(observation, leaseRow) {
   return false;
 }
 
+function operationLeaseFacts(observation, leaseRow) {
+  const ids = observation && typeof observation.identities === 'object' ? observation.identities : null;
+  const lease = leaseRow && typeof leaseRow === 'object' ? leaseRow : null;
+  const fencing = Number.isSafeInteger(ids?.fencingEpoch)
+    ? ids.fencingEpoch
+    : (Number.isSafeInteger(lease?.fencingEpoch) ? lease.fencingEpoch : null);
+  const version = Number.isSafeInteger(ids?.observedLeaseVersion)
+    ? ids.observedLeaseVersion
+    : (Number.isSafeInteger(ids?.version)
+      ? ids.version
+      : (Number.isSafeInteger(lease?.version) ? lease.version : null));
+  const leaseKey = typeof ids?.leaseKey === 'string' ? ids.leaseKey : null;
+  const leaseIdentity = typeof lease?.identity === 'string' ? lease.identity : null;
+  return { fencing, version, leaseKey, leaseIdentity };
+}
+
+function operationStates(rows) {
+  const keys = ['presentation', 'task', 'claim', 'lease', 'audit', 'evidence'];
+  if (!rows || typeof rows !== 'object') return null;
+  return keys.map((key) => identityState(rows[key]));
+}
+
+function classifyOperationSpecificReconciliation(observation) {
+  const post = operationStates(observation?.observed);
+  if (!post) return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
+  const workCompleted = observation.workCompleted === true;
+  const helperReturned = observation.helperReturned === true;
+  if (post.some((state) => state === 'UNAVAILABLE')) {
+    return workCompleted
+      ? B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN
+      : B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED;
+  }
+  const taskOnly = identityState(observation.observed.task) === 'PRESENT'
+    && ['presentation', 'claim', 'lease', 'audit', 'evidence'].every(
+      (key) => identityState(observation.observed[key]) === 'ABSENT',
+    );
+  if (taskOnly) return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  const allAbsent = post.every((state) => state === 'ABSENT');
+  const allPresent = post.every((state) => state === 'PRESENT');
+  const commitFailed = observation.commitResponseFailed === true || helperReturned !== true;
+  if (commitFailed) {
+    if (!workCompleted && allAbsent) return B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED;
+    if (workCompleted && allAbsent) return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
+    return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  }
+  const facts = operationLeaseFacts(observation, observation.observed.lease);
+  const identityOk = facts.fencing != null
+    && facts.version != null
+    && facts.fencing !== facts.version
+    && facts.fencing >= 1
+    && facts.version >= 1
+    && (facts.leaseKey == null || facts.leaseIdentity == null || facts.leaseKey === facts.leaseIdentity);
+  if (observation.action === 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT') {
+    const pre = observation.prestate ? operationStates(observation.prestate) : null;
+    const preAbsent = observation.baselineAllAbsent === true
+      || (pre != null && pre.every((state) => state === 'ABSENT'));
+    if (preAbsent && allPresent && identityOk && workCompleted && helperReturned) {
+      return B6_COMMIT_OUTCOMES.COMMITTED;
+    }
+    return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  }
+  if (observation.action === 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT') {
+    const preLease = observation.prestate && observation.prestate.lease;
+    const preVersion = Number.isSafeInteger(preLease?.version) ? preLease.version : null;
+    const leaseState = identityState(observation.observed.lease);
+    const released = leaseState === 'ABSENT'
+      || (leaseState === 'PRESENT' && preVersion != null && facts.version != null && facts.version !== preVersion);
+    const auditOk = identityState(observation.observed.audit) === 'PRESENT'
+      && identityState(observation.observed.evidence) === 'PRESENT';
+    const prePresent = preLease != null && identityState(preLease) === 'PRESENT';
+    if (released && auditOk && identityOk && prePresent && workCompleted && helperReturned) {
+      return B6_COMMIT_OUTCOMES.COMMITTED;
+    }
+    return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  }
+  return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+}
+
 export function classifyB6IdentityReconciliation(observation) {
+  if (observation && typeof observation.action === 'string') {
+    return classifyOperationSpecificReconciliation(observation);
+  }
   const rows = observation?.observed;
   if (!rows || typeof rows !== 'object') {
     return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
@@ -590,6 +681,7 @@ async function executeCanonicalMutationSequence(spec) {
   let returnedIds = null;
   let capturedIdentity = null;
   let baselineAllAbsent = false;
+  let baselineObservation = null;
   try {
     const value = await withOwnedWriteLeaseTransaction(client, async () => {
       const innerStop = assertB6SessionSecurityCheckpoint(session);
@@ -610,7 +702,8 @@ async function executeCanonicalMutationSequence(spec) {
         evidenceIdempotencyKey: evidenceInput.idempotencyKey,
       });
       const baseline = await observeB6CommitIdentities(client, capturedIdentity);
-      baselineAllAbsent = Object.values(baseline).every((state) => state === 'ABSENT');
+      baselineObservation = baseline;
+      baselineAllAbsent = Object.values(baseline).every((row) => identityState(row) === 'ABSENT');
       if (action === 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT') {
         const bind = await bindTaskClaimLeaseInTransaction(
           client,
@@ -676,10 +769,16 @@ async function executeCanonicalMutationSequence(spec) {
       return returnedIds || Object.freeze({ released: true });
     });
     helperReturned = true;
-    const outcome = classifyB6CommitOutcome({
+    const poststate = await observeB6CommitIdentities(client, capturedIdentity);
+    const outcome = classifyB6IdentityReconciliation({
+      action,
       helperReturned: true,
       workCompleted: true,
-      readOnlyObservation: 'UNAVAILABLE',
+      commitResponseFailed: false,
+      baselineAllAbsent,
+      prestate: baselineObservation,
+      observed: poststate,
+      identities: returnedIds || capturedIdentity || null,
     });
     if (outcome !== B6_COMMIT_OUTCOMES.COMMITTED) {
       invalidateB6AuthorizedLabSession(session, outcome);
@@ -758,14 +857,19 @@ async function executeCanonicalMutationSequence(spec) {
       evidenceIdempotencyKey: 'unobserved',
     });
     const outcome = classifyB6IdentityReconciliation({
+      action,
       helperReturned,
       workCompleted,
+      commitResponseFailed: helperReturned !== true,
       observed,
+      prestate: baselineObservation,
       baselineAllAbsent: baselineAllAbsent === true,
+      identities: capturedIdentity,
     });
     if (
       outcome === B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN
       || outcome === B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED
+      || outcome === B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED
     ) {
       invalidateB6AuthorizedLabSession(session, outcome);
     }

@@ -3099,3 +3099,189 @@ describe('S2 B6 R6 discriminating defects', () => {
     assert.ok(ends.length >= 1);
   });
 });
+
+describe('S2 B6 R7 connected graph and fresh plan expiry', () => {
+  it('R7A missing provenance does not claim bind or release stages', async () => {
+    const h = await import('../src/disposableOpsPilotDbHarness.js');
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync(new URL('../src/disposableOpsPilotDbHarness.js', import.meta.url), 'utf8');
+    const start = src.indexOf('export async function evaluateB6ConnectedLiveGraph');
+    const end = src.indexOf('async function continueLiveAfterSchemas');
+    const body = src.slice(start, end);
+    assert.ok(start > 0 && end > start);
+    assert.equal(body.includes('STRUCTURAL_CLASS_ONLY'), false);
+    assert.equal(body.includes("push('BIND')"), false);
+    assert.equal(body.includes("push('RELEASE')"), false);
+    assert.equal(body.includes('createB6AuthorizedLabSession'), true);
+    assert.equal(body.includes('executeB6PositiveSqlProof'), true);
+    assert.equal(body.includes('executeSignedPlanStructuralRoute'), true);
+    assert.equal(body.includes('sanitizeRunnerSuccessResult'), true);
+    const stages = [];
+    const missing = await h.evaluateB6ConnectedLiveGraph({
+      stages,
+      provenance: { authenticConsumedB6Grant: true },
+      headSha: '57422305a7db3b035131bf3541704bad92840e57',
+    });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.authenticLiveAcceptance, false);
+    assert.equal(missing.authorizesRealSql, false);
+    assert.equal(missing.inertRealSqlAuthorityMints, 0);
+    assert.equal(missing.positiveBindReleaseClaimed, false);
+    assert.equal(missing.stagesObserved.includes('BIND'), false);
+    assert.equal(missing.stagesObserved.includes('RELEASE'), false);
+    assert.ok(missing.reasons.includes('GENUINE_CONSUMED_PROVENANCE_REQUIRED'));
+    assert.equal(h.OPS_PILOT_B6_LIVE_ELIGIBILITY, false);
+    assert.equal(h.OPS_PILOT_APPROVED_TEST_ACTIONS.length, 2);
+  });
+
+  it('R7E fresh clock rechecks plan.exp and ignores caller governance', async () => {
+    const verifier = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
+    const planMod = await import('../src/b6OperationPlan.js');
+    const governance = verifier.readActualB6Rule02Governance();
+    assert.equal(governance.ok, true);
+    const nowMs = Date.now();
+    const validated = planMod.validateB6OperationPlan({
+      schemaVersion: 'B6_OPERATION_PLAN_V1',
+      repositoryId: 'sepehrraeisi/TitanGold',
+      canonicalMainSha: '57422305a7db3b035131bf3541704bad92840e57',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_R2_EXACT_THIRTEEN_FILE_GOVERNANCE_20261129',
+      rule02Blob: governance.blob,
+      rule02Digest: governance.digest,
+      suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
+      venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
+      attemptId: 'r7-fresh-plan-exp',
+      syntheticLabPrincipalId: 'p-r7',
+      taskScope: ['t-r7'],
+      resourceScope: ['r-r7'],
+      permittedOperations: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
+      maxOperationCount: 2,
+      allowedOrdering: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
+      leaseIdempotencyBindingRules: {
+        failedAttemptsConsumeBudget: true,
+        fencingEpochDistinctFromObservedVersion: true,
+        releaseExpectedVersionSource: 'OBSERVED_LEASE_VERSION',
+        bindAndReleaseUseDistinctTransactions: true,
+        idempotencyBindsTaskActorResourceLease: true,
+      },
+      exp: nowMs + 1000,
+      expectedNegativeBoundaries: [{
+        scenarioId: 'DENY_WRONG_PRINCIPAL',
+        consumesAttempt: true,
+        authorization: 'INCLUDED_IN_GRANT_BUDGET',
+      }],
+      workerMcpProductionAuthority: 'DENY',
+    }, { nowMs });
+    assert.equal(validated.ok, true);
+    const claims = {
+      purpose: 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1',
+      iss: verifier.S2_OWNER_CAPABILITY_ISSUER_B6,
+      suitePath: validated.plan.suitePath,
+      repositoryId: validated.plan.repositoryId,
+      pinnedMainSha: validated.plan.canonicalMainSha,
+      venue: validated.plan.venue,
+      capabilityId: 'cap-r7-fresh-exp',
+      jti: 'jti-r7-fresh-exp',
+      exp: nowMs + 60000,
+      operationPlanSha256: planMod.computeOperationPlanSha256(validated.plan),
+    };
+    let revocationCalls = 0;
+    const pre = verifier.evaluateB6PreconsumptionChain({
+      claims,
+      expectation: {
+        b6OperationPlan: validated.plan,
+        b6LiveEligibility: true,
+        governanceRevision: 'CALLER_OVERRIDE',
+        rule02Blob: 'f'.repeat(40),
+        rule02Digest: 'e'.repeat(64),
+      },
+      nowMs,
+      callerNowMs: nowMs - 1000,
+      governance: {
+        blob: 'a'.repeat(40),
+        digest: 'b'.repeat(64),
+        governanceRevision: 'CALLER',
+      },
+      clock: {
+        nowMs() { return nowMs + 5000; },
+      },
+      revocation: {
+        isRevoked() {
+          revocationCalls += 1;
+          return { ok: true, revoked: false };
+        },
+      },
+    });
+    assert.equal(pre.ok, false);
+    assert.equal(pre.consumed, false);
+    assert.equal(pre.authorizesLifecycle, false);
+    assert.equal(pre.authorizesSql, false);
+    assert.ok(pre.reasons.includes('FRESHNESS_EXPIRED'));
+    assert.equal(pre.reasons.includes('PLAN_GOVERNANCE_DIGEST'), false);
+    assert.ok(pre.checks.includes('CALLER_GOVERNANCE_IGNORED'));
+    assert.ok(pre.checks.includes('CALLER_TIME_IGNORED'));
+    assert.ok(pre.checks.includes('FRESH_PLAN_EXP'));
+    assert.ok(pre.checks.includes('FRESH_CLAIMS_EXP'));
+    assert.equal(revocationCalls, 1);
+    assert.ok(pre.reasons.includes('B6_LIVE_ELIGIBILITY=NO'));
+  });
+});
+
+describe('S2 B6 R7 structural denial discriminator', () => {
+  it('R7F denied bind and release are not successful positive operations', async () => {
+    const { executeSignedPlanStructuralRoute, B6_SUITE_PATH } = await import('./b6OwnerAuthorizedDisposableMutation.suite.test.js');
+    const { validateB6OperationPlan } = await import('../src/b6OperationPlan.js');
+    const { readActualB6Rule02Governance } = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
+    const governance = readActualB6Rule02Governance();
+    const validated = validateB6OperationPlan({
+      schemaVersion: 'B6_OPERATION_PLAN_V1',
+      repositoryId: 'sepehrraeisi/TitanGold',
+      canonicalMainSha: '57422305a7db3b035131bf3541704bad92840e57',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_R2_EXACT_THIRTEEN_FILE_GOVERNANCE_20261129',
+      rule02Blob: governance.blob,
+      rule02Digest: governance.digest,
+      suitePath: B6_SUITE_PATH,
+      venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
+      attemptId: 'r7-structural-denied',
+      syntheticLabPrincipalId: 'p-r7',
+      taskScope: ['t-r7'],
+      resourceScope: ['r-r7'],
+      permittedOperations: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
+      maxOperationCount: 2,
+      allowedOrdering: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
+      leaseIdempotencyBindingRules: {
+        failedAttemptsConsumeBudget: true,
+        fencingEpochDistinctFromObservedVersion: true,
+        releaseExpectedVersionSource: 'OBSERVED_LEASE_VERSION',
+        bindAndReleaseUseDistinctTransactions: true,
+        idempotencyBindsTaskActorResourceLease: true,
+      },
+      exp: Date.now() + 600000,
+      expectedNegativeBoundaries: [{
+        scenarioId: 'DENY_WRONG_PRINCIPAL',
+        consumesAttempt: true,
+        authorization: 'INCLUDED_IN_GRANT_BUDGET',
+      }],
+      workerMcpProductionAuthority: 'DENY',
+    });
+    assert.equal(validated.ok, true);
+    const structural = await executeSignedPlanStructuralRoute({
+      plan: validated.plan,
+      seamKey: 'r7-structural-denied-boundary',
+    });
+    assert.equal(structural.authenticLiveAcceptance, false);
+    assert.equal(structural.acceptanceClass, 'STRUCTURAL_CONTRACT_VALIDATION');
+    assert.equal(structural.stageEvidenceClass, 'EXPECTED_CONTRACT_SEQUENCE_NON_EXECUTION');
+    assert.equal(structural.positiveBindReleaseClaimed, false);
+    assert.equal(structural.bindSucceeded, false);
+    assert.equal(structural.releaseSucceeded, false);
+    const bindEvent = structural.observedStageEvents.find((event) => event.stage === 'BIND');
+    const releaseEvent = structural.observedStageEvents.find((event) => event.stage === 'RELEASE');
+    assert.equal(bindEvent.executed, true);
+    assert.equal(bindEvent.success, false);
+    assert.equal(bindEvent.positiveOperation, false);
+    assert.notEqual(bindEvent.decision, 'ALLOW');
+    assert.equal(releaseEvent.executed, true);
+    assert.equal(releaseEvent.success, false);
+    assert.equal(releaseEvent.positiveOperation, false);
+  });
+});
