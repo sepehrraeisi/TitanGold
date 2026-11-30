@@ -1,0 +1,1294 @@
+/**
+ * TECP-OPS-PILOT-001 S2 B6 — authority-controlled BIND/RELEASE boundary.
+ * The boundary never prepares a cluster, starts PostgreSQL, opens a client,
+ * or invokes the suite. It mutates only through a privately branded owned
+ * client inside one canonical transaction sequence.
+ * TEST_ONLY composition calls that same sequence with an inert client and
+ * cannot mint authentic acceptance.
+ */
+
+import { createHash } from 'node:crypto';
+import {
+  assertContextBoundToTransaction,
+  invalidateContextsForTransaction,
+  isDbProvenLeaseContext,
+  projectFromTrustedValidateWriteLease,
+  rejectCallerLeaseObject,
+} from './dbIssuedLeaseContext.js';
+import {
+  assertB6SessionSecurityCheckpoint,
+  captureB6TerminalEvidenceSnapshot,
+  getB6SessionIdentity,
+  getB6SessionPlan,
+  invalidateB6AuthorizedLabSession,
+  isLiveB6AuthorizedLabSession,
+  isNonAuthenticB6SessionSeam,
+  triggerB6SessionEmergencyStop,
+  withB6AdmittedInFlight,
+} from './b6AuthorizedLabSession.js';
+import { encodeB6OperationId } from './b6OperationPlan.js';
+import { projectSanitizedOperationalEvidence } from './sanitizedOperationalEvidence.js';
+import {
+  createDurableAuthorityRegistries,
+  createOfflineTestOnlyDurableRegistryDoubles,
+  interpretRegistryResult,
+} from './durableAuthorityRegistries.js';
+import { isPrivilegedOperationalCompositionGate } from './operationalTaskLeaseAuditRepository.js';
+import {
+  isB6PrivatelyOwnedClient,
+  readB6LifecycleOwnedClient,
+  readB6OwnedClientBinding,
+} from './disposableOpsPilotDbHarness.js';
+import {
+  APPROVED_GOVERNANCE_REVISION as WRITE_LEASE_GOVERNANCE_REVISION,
+  validateWriteLease,
+  withOwnedWriteLeaseTransaction,
+} from '../../tecp-persistence/src/writeLeaseRepository.js';
+import {
+  APPROVED_GOVERNANCE_REVISION as TASK_CLAIM_GOVERNANCE_REVISION,
+  bindTaskClaimLeaseInTransaction,
+  releaseTaskClaimLeaseInTransaction,
+} from '../../tecp-persistence/src/taskClaimLeaseRepository.js';
+import {
+  APPROVED_GOVERNANCE_REVISION as AUDIT_EVIDENCE_GOVERNANCE_REVISION,
+  appendAuditEventInTransaction,
+  appendEvidenceInTransaction,
+} from '../../tecp-persistence/src/auditEvidenceRepository.js';
+import { S2_OWNER_CAPABILITY_ISSUER_B6 } from '../scripts/s2Tier3OwnerCapabilityVerifier.js';
+
+export const B6_BOUNDARY_KIND = 'AUTHORITY_CONTROLLED_OPERATIONAL_DISPATCH_BOUNDARY_V1';
+export const B6_ACCEPTANCE_STRUCTURAL = 'STRUCTURAL_CONTRACT_VALIDATION';
+export const B6_ACCEPTANCE_AUTHENTIC = 'AUTHENTIC_LIVE_ACCEPTANCE';
+export const B6_COMMIT_OUTCOMES = Object.freeze({
+  COMMITTED: 'COMMITTED',
+  ROLLBACK_OBSERVED: 'ROLLBACK_OBSERVED',
+  ROLLBACK_UNVERIFIED: 'ROLLBACK_UNVERIFIED',
+  COMMIT_OUTCOME_UNCERTAIN: 'COMMIT_OUTCOME_UNCERTAIN',
+  RECONCILIATION_UNRESOLVED: 'RECONCILIATION_UNRESOLVED',
+});
+export const B6_BOUNDARY_DECISIONS = Object.freeze({
+  ALLOW: 'ALLOW',
+  DENY_SESSION: 'DENY_SESSION',
+  DENY_ADMISSION: 'DENY_ADMISSION',
+  DENY_CALLER_AUTHORITY: 'DENY_CALLER_AUTHORITY',
+  DENY_LEASE_FIELDS: 'DENY_LEASE_FIELDS',
+  DENY_TXN: 'DENY_TXN',
+  DENY_PRESENTATION: 'DENY_PRESENTATION',
+  DENY_VALIDATION: 'DENY_VALIDATION',
+  DENY_CROSS_TRANSACTION: 'DENY_CROSS_TRANSACTION',
+  DENY_STALE_OR_FOREIGN_LEASE: 'DENY_STALE_OR_FOREIGN_LEASE',
+  DENY_STOP_OR_REVOCATION: 'DENY_STOP_OR_REVOCATION',
+  DENY_REPLAY: 'DENY_REPLAY',
+  DENY_ROLLBACK: 'DENY_ROLLBACK',
+  DENY_LIVE_ELIGIBILITY: 'DENY_LIVE_ELIGIBILITY',
+  DENY_OWNED_CLIENT: 'DENY_OWNED_CLIENT',
+  COMMIT_OUTCOME_UNCERTAIN: 'COMMIT_OUTCOME_UNCERTAIN',
+  ROLLBACK_OBSERVED: 'ROLLBACK_OBSERVED',
+  ROLLBACK_UNVERIFIED: 'ROLLBACK_UNVERIFIED',
+  RECONCILIATION_UNRESOLVED: 'RECONCILIATION_UNRESOLVED',
+  DENY_DEFAULT_FAIL_CLOSED: 'DENY_DEFAULT_FAIL_CLOSED',
+});
+
+export const B6_GENUINE_COMPOSITION_STEPS = Object.freeze([
+  'SESSION_ADMISSION',
+  'IN_FLIGHT_LEASE',
+  'OWNED_CLIENT',
+  'OWNED_WRITE_LEASE_TRANSACTION',
+  'EMERGENCY_STOP',
+  'REVOCATION',
+  'PRESENTATION',
+  'BIND_OR_RELEASE_SQL',
+  'AUDIT',
+  'EVIDENCE',
+  'PRECOMMIT_STOP_AND_VALIDITY',
+  'COMMIT_CLASSIFICATION',
+  'PERSIST_IDS_AFTER_COMMIT',
+]);
+
+const RESOURCE_TYPE = 'B6_LAB_RESOURCE';
+const persistedBySession = new WeakMap();
+const testOnlyDoubles = new WeakSet();
+const bindTxnBySession = new WeakMap();
+const commitAttemptsByDouble = new WeakMap();
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function sha256(value) {
+  return createHash('sha256').update(String(value), 'utf8').digest('hex');
+}
+
+function evidenceFor(fields) {
+  return projectSanitizedOperationalEvidence({
+    authenticLiveAcceptance: false,
+    authenticMutationAuthority: false,
+    standingAuthority: false,
+    operational: false,
+    ...fields,
+  });
+}
+
+function deny(decision, reasons = [], extras = {}) {
+  return Object.freeze({
+    ok: false,
+    decision,
+    reasons: Object.freeze([...reasons]),
+    acceptanceClass: B6_ACCEPTANCE_STRUCTURAL,
+    authenticLiveAcceptance: false,
+    authenticMutationAuthority: false,
+    testOnly: extras.testOnly === true,
+    evidence: evidenceFor({
+      ok: false,
+      decision,
+      reasons,
+      testOnly: extras.testOnly === true,
+      liveEligibility: false,
+      ...extras,
+    }),
+    result: null,
+  });
+}
+
+function callerAuthorityViolation(input) {
+  if (!isPlainObject(input)) return 'INPUT_REQUIRED';
+  const forbidden = [
+    'sql', 'query', 'queryText', 'statement', 'rawSql', 'client', 'dbClient',
+    'callback', 'execute', 'work', 'clientFactory', 'openOwnedTransaction',
+    'commitOwnedTransaction', 'rollbackOwnedTransaction', 'persistBindMutation',
+    'persistReleaseMutation', 'persistAuditEvidenceAtomic',
+    'consumeOperationPresentationInTransaction', 'checkStopAndRevocation',
+    'validatePersistedLeaseInTransaction', 'assertInnerOperationalAuthority',
+    'transactionHandle', 'priorTransactionHandle', 'bindTransactionHandle',
+    'persistenceImplementation', 'deps', 'canonicalDbResult',
+  ];
+  for (const key of forbidden) {
+    if (input[key] != null) return `CALLER_${key.toUpperCase()}`;
+  }
+  if (typeof input.callback === 'function' || typeof input.execute === 'function') {
+    return 'CALLER_CALLBACK';
+  }
+  if (input.trustedValidateWriteLease === true) return 'CALLER_FORGED_VALIDATION_MARKER';
+  if (isPrivilegedOperationalCompositionGate(input.compositionGate)) {
+    return 'CALLER_COMPOSITION_GATE';
+  }
+  if (input.lease != null || input.writeLease != null) return 'CALLER_LEASE_OBJECT';
+  return null;
+}
+
+/**
+ * Inner presentation id. Distinct from the outer grant jti, the outer consume,
+ * the session, and any TEST_ONLY label.
+ */
+function innerPresentationId(identity, action, attemptNumber, authentic) {
+  if (authentic === true && identity && typeof identity.capabilityId === 'string') {
+    return encodeB6OperationId([
+      'INNER_PRESENTATION',
+      identity.capabilityId,
+      action,
+      String(attemptNumber),
+    ]);
+  }
+  return encodeB6OperationId([
+    'TEST_ONLY_INNER_PRESENTATION',
+    action,
+    String(attemptNumber),
+    'NOT_A_GRANT',
+  ]);
+}
+
+function registryScope(plan) {
+  return Object.freeze({
+    issuerId: S2_OWNER_CAPABILITY_ISSUER_B6,
+    audience: plan.venue,
+  });
+}
+
+function codedFailure(code) {
+  const error = new Error(code);
+  error.publicCode = code;
+  return error;
+}
+
+function recordPersisted(session, ids, meta) {
+  const frozen = Object.freeze({
+    leaseId: String(ids.leaseId),
+    taskId: String(ids.taskId),
+    claimId: String(ids.claimId),
+    fencingEpoch: ids.fencingEpoch,
+    observedLeaseVersion: ids.observedLeaseVersion,
+    bindExpectedVersion: ids.observedLeaseVersion,
+    observedLeaseVersionSource: 'LEASE_VERSION_COLUMN',
+    resourceId: String(ids.resourceId),
+    testOnly: meta.testOnly === true,
+    authentic: meta.authentic === true,
+    source: meta.source,
+  });
+  persistedBySession.set(session, frozen);
+  return Object.freeze({ ...frozen });
+}
+
+export function getAuthorityControlledPersistedBindings(session) {
+  const stored = persistedBySession.get(session);
+  if (!stored) return null;
+  return Object.freeze({ ...stored });
+}
+
+/**
+ * Commit classification from the owned-transaction helper plus a read-only
+ * observation. withOwnedWriteLeaseTransaction does not report whether ROLLBACK
+ * succeeded. workFinished alone is not a commit proof. No retry is implied.
+ */
+export function classifyB6CommitOutcome(observation) {
+  const helperReturned = observation?.helperReturned === true;
+  const workCompleted = observation?.workCompleted === true;
+  const read = identityState(observation?.readOnlyObservation);
+  const commitResponseFailed = observation?.commitResponseFailed === true || helperReturned !== true;
+  if (helperReturned && workCompleted && read === 'PRESENT') {
+    return B6_COMMIT_OUTCOMES.COMMITTED;
+  }
+  if (helperReturned && workCompleted && read === 'ABSENT') {
+    return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  }
+  if (helperReturned && workCompleted) {
+    return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
+  }
+  if (commitResponseFailed && workCompleted && read !== 'ABSENT') {
+    return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
+  }
+  if (helperReturned && read === 'ABSENT') {
+    return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  }
+  if (!workCompleted && read === 'ABSENT') return B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED;
+  if (!workCompleted && read === 'PRESENT') return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  if (!workCompleted) return B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED;
+  if (read === 'ABSENT') return B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED;
+  if (read === 'PRESENT') return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
+  return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
+}
+
+function internalBindInput(plan, request, identity, attemptNumber) {
+  const seed = sha256(`${identity?.capabilityId || 'TEST_ONLY'}|BIND|${attemptNumber}|${plan.attemptId}`);
+  return Object.freeze({
+    taskId: request.taskId,
+    actorId: request.principalId,
+    resourceType: RESOURCE_TYPE,
+    resourceKey: request.resourceId,
+    claimKey: `b6-claim-${seed.slice(0, 24)}`,
+    leaseKey: `b6-lease-${seed.slice(24, 48)}`,
+    governanceRevision: TASK_CLAIM_GOVERNANCE_REVISION,
+    compositionIdempotencyKey: `b6-comp-${seed.slice(0, 32)}`,
+    leaseIdempotencyKey: `b6-idem-${seed.slice(32, 64)}`,
+    ttlMs: Math.max(1, plan.exp - Date.now()),
+  });
+}
+
+function internalAuditInput(plan, request, action, attemptNumber) {
+  const seed = sha256(`${plan.attemptId}|${action}|${attemptNumber}|AUDIT`);
+  return Object.freeze({
+    eventId: `b6-audit-${seed.slice(0, 32)}`,
+    eventType: action === 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT' ? 'B6_BIND' : 'B6_RELEASE',
+    taskId: request.taskId,
+    actorId: request.principalId,
+    governanceRevision: AUDIT_EVIDENCE_GOVERNANCE_REVISION,
+    idempotencyKey: `b6-audit-idem-${seed.slice(32, 64)}`,
+  });
+}
+
+function internalEvidenceInput(plan, request, action, attemptNumber) {
+  const seed = sha256(`${plan.attemptId}|${action}|${attemptNumber}|EVIDENCE`);
+  return Object.freeze({
+    evidenceId: `b6-evidence-${seed.slice(0, 32)}`,
+    taskId: request.taskId,
+    actorId: request.principalId,
+    governanceRevision: AUDIT_EVIDENCE_GOVERNANCE_REVISION,
+    evidenceType: action === 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT' ? 'B6_BIND' : 'B6_RELEASE',
+    evidenceRef: `b6-ref-${seed.slice(0, 24)}`,
+    idempotencyKey: `b6-ev-idem-${seed.slice(32, 64)}`,
+  });
+}
+
+function idsFromBindResult(bind, request) {
+  const lease = bind?.lease || null;
+  const claim = bind?.claim || null;
+  const task = bind?.task || null;
+  const leaseId = lease?.leaseKey;
+  const claimId = claim?.claimKey;
+  const taskId = task?.taskId || request.taskId;
+  const fencingEpoch = lease?.fencingEpoch;
+  const observedLeaseVersion = lease?.version;
+  if (!leaseId || !claimId || !taskId) return null;
+  if (!Number.isSafeInteger(fencingEpoch) || fencingEpoch < 1) return null;
+  if (!Number.isSafeInteger(observedLeaseVersion) || observedLeaseVersion < 1) return null;
+  if (fencingEpoch === observedLeaseVersion) return null;
+  return {
+    leaseId,
+    claimId,
+    taskId,
+    fencingEpoch,
+    observedLeaseVersion,
+    observedLeaseVersionSource: 'LEASE_VERSION_COLUMN',
+    resourceId: request.resourceId,
+  };
+}
+
+async function awaitRegistry(resultPromise) {
+  const resolved = await resultPromise;
+  if (resolved == null || typeof resolved !== 'object' || typeof resolved.then === 'function') {
+    return { ok: false, decision: 'DENY_PRESENTATION', reasons: ['REGISTRY_PROMISE_NOT_A_DECISION'] };
+  }
+  return interpretRegistryResult(resolved);
+}
+
+async function readOnlyRowObservation(client, sql, params) {
+  try {
+    const res = await client.query(sql, params);
+    if (!res || !Number.isSafeInteger(res.rowCount)) return 'UNAVAILABLE';
+    return res.rowCount === 0 ? 'ABSENT' : 'PRESENT';
+  } catch {
+    return 'UNAVAILABLE';
+  }
+}
+
+function outcomeDecision(outcome) {
+  if (outcome === B6_COMMIT_OUTCOMES.COMMITTED) return B6_BOUNDARY_DECISIONS.ALLOW;
+  if (B6_BOUNDARY_DECISIONS[outcome]) return B6_BOUNDARY_DECISIONS[outcome];
+  return B6_BOUNDARY_DECISIONS.DENY_DEFAULT_FAIL_CLOSED;
+}
+
+export async function enforceFinalPreCommitCheckpoint(session, registries, jti, plan) {
+  const revoked = await awaitRegistry(registries.isRevoked(jti, registryScope(plan)));
+  if (!revoked.ok) return { ok: false, code: 'DENY_STOP_OR_REVOCATION' };
+  const stop = assertB6SessionSecurityCheckpoint(session);
+  if (!stop.ok) return { ok: false, code: 'DENY_STOP_OR_REVOCATION' };
+  if (plan && Number.isSafeInteger(stop.now) && plan.exp <= stop.now) {
+    return { ok: false, code: 'DENY_STOP_OR_REVOCATION' };
+  }
+  const identity = getB6SessionIdentity(session);
+  if (
+    identity
+    && Number.isSafeInteger(identity.expiry)
+    && Number.isSafeInteger(stop.now)
+    && identity.expiry <= stop.now
+  ) {
+    return { ok: false, code: 'DENY_STOP_OR_REVOCATION' };
+  }
+  return { ok: true, now: stop.now };
+}
+
+function normalizeReleasedAt(value) {
+  if (value instanceof Date && !Number.isNaN(value.getTime())) return value.toISOString();
+  if (typeof value === 'string' && value.trim().length > 0 && Number.isFinite(Date.parse(value))) {
+    return value;
+  }
+  return null;
+}
+
+function emptyLeaseIdentity(state) {
+  return {
+    state,
+    identity: null,
+    fencingEpoch: null,
+    version: null,
+    status: null,
+    releasedAt: null,
+  };
+}
+
+async function readLeaseIdentity(client, leaseKey) {
+  try {
+    const res = await client.query(
+      'SELECT lease_key, fencing_epoch, version, status, released_at FROM dlp_write_lease WHERE lease_key = $1',
+      [leaseKey],
+    );
+    if (!res || !Number.isSafeInteger(res.rowCount)) return emptyLeaseIdentity('UNAVAILABLE');
+    if (res.rowCount === 0) return emptyLeaseIdentity('ABSENT');
+    const row = Array.isArray(res.rows) ? (res.rows[0] || {}) : {};
+    const identity = typeof row.lease_key === 'string' && row.lease_key.length > 0 ? row.lease_key : null;
+    return {
+      state: 'PRESENT',
+      identity,
+      fencingEpoch: Number.isSafeInteger(row.fencing_epoch) ? row.fencing_epoch : null,
+      version: Number.isSafeInteger(row.version) ? row.version : null,
+      status: typeof row.status === 'string' && row.status.length > 0 ? row.status : null,
+      releasedAt: normalizeReleasedAt(row.released_at),
+    };
+  } catch {
+    return emptyLeaseIdentity('UNAVAILABLE');
+  }
+}
+
+async function observeB6CommitIdentities(client, captured) {
+  if (!captured) {
+    return {
+      presentation: { state: 'UNAVAILABLE', identity: null },
+      task: { state: 'UNAVAILABLE', identity: null },
+      claim: { state: 'UNAVAILABLE', identity: null },
+      lease: { state: 'UNAVAILABLE', identity: null, fencingEpoch: null, version: null },
+      audit: { state: 'UNAVAILABLE', identity: null },
+      evidence: { state: 'UNAVAILABLE', identity: null },
+    };
+  }
+  const presentationState = await readOnlyRowObservation(
+    client,
+    'SELECT 1 AS present FROM tecp_ops_authority_jti_presentation WHERE jti = $1',
+    [captured.presentationId],
+  );
+  const taskState = await readOnlyRowObservation(
+    client,
+    'SELECT 1 AS present FROM dlp_task WHERE task_id = $1',
+    [captured.taskId],
+  );
+  const claimState = await readOnlyRowObservation(
+    client,
+    'SELECT 1 AS present FROM dlp_task_claim WHERE claim_key = $1',
+    [captured.claimKey],
+  );
+  const lease = await readLeaseIdentity(client, captured.leaseKey);
+  const auditState = await readOnlyRowObservation(
+    client,
+    'SELECT 1 AS present FROM dlp_audit_event WHERE event_id = $1 AND idempotency_key = $2',
+    [captured.auditEventId, captured.auditIdempotencyKey],
+  );
+  const evidenceState = await readOnlyRowObservation(
+    client,
+    'SELECT 1 AS present FROM dlp_evidence_fact WHERE evidence_id = $1 AND idempotency_key = $2',
+    [captured.evidenceId, captured.evidenceIdempotencyKey],
+  );
+  return {
+    presentation: { state: presentationState, identity: captured.presentationId },
+    task: { state: taskState, identity: captured.taskId },
+    claim: { state: claimState, identity: captured.claimKey },
+    lease,
+    audit: { state: auditState, identity: captured.auditEventId },
+    evidence: { state: evidenceState, identity: captured.evidenceId },
+  };
+}
+
+function identityState(value) {
+  if (value === 'PRESENT' || value === 'ABSENT' || value === 'UNAVAILABLE') return value;
+  if (value && typeof value === 'object') {
+    if (value.state === 'PRESENT' || value.state === 'ABSENT' || value.state === 'UNAVAILABLE') {
+      return value.state;
+    }
+  }
+  return 'UNAVAILABLE';
+}
+
+function identityConflict(observation, leaseRow) {
+  const ids = observation && typeof observation.identities === 'object' ? observation.identities : null;
+  const lease = leaseRow && typeof leaseRow === 'object' ? leaseRow : null;
+  const fencing = Number.isSafeInteger(ids?.fencingEpoch)
+    ? ids.fencingEpoch
+    : (Number.isSafeInteger(lease?.fencingEpoch) ? lease.fencingEpoch : null);
+  const version = Number.isSafeInteger(ids?.observedLeaseVersion)
+    ? ids.observedLeaseVersion
+    : (Number.isSafeInteger(ids?.version)
+      ? ids.version
+      : (Number.isSafeInteger(lease?.version) ? lease.version : null));
+  if (fencing != null && version != null && fencing === version) return true;
+  if (
+    typeof ids?.leaseKey === 'string'
+    && typeof lease?.identity === 'string'
+    && ids.leaseKey !== lease.identity
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function operationLeaseFacts(observation, leaseRow) {
+  const ids = observation && typeof observation.identities === 'object' ? observation.identities : null;
+  const lease = leaseRow && typeof leaseRow === 'object' ? leaseRow : null;
+  const fencing = Number.isSafeInteger(lease?.fencingEpoch)
+    ? lease.fencingEpoch
+    : (Number.isSafeInteger(ids?.fencingEpoch) ? ids.fencingEpoch : null);
+  const version = Number.isSafeInteger(lease?.version) ? lease.version : null;
+  const leaseKey = typeof ids?.leaseKey === 'string' ? ids.leaseKey : null;
+  const leaseIdentity = typeof lease?.identity === 'string' ? lease.identity : null;
+  return { fencing, version, leaseKey, leaseIdentity };
+}
+
+function operationStates(rows) {
+  const keys = ['presentation', 'task', 'claim', 'lease', 'audit', 'evidence'];
+  if (!rows || typeof rows !== 'object') return null;
+  return keys.map((key) => identityState(rows[key]));
+}
+
+function classifyOperationSpecificReconciliation(observation) {
+  const post = operationStates(observation?.observed);
+  if (!post) return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
+  const workCompleted = observation.workCompleted === true;
+  const helperReturned = observation.helperReturned === true;
+  if (post.some((state) => state === 'UNAVAILABLE')) {
+    return workCompleted
+      ? B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN
+      : B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED;
+  }
+  const taskOnly = identityState(observation.observed.task) === 'PRESENT'
+    && ['presentation', 'claim', 'lease', 'audit', 'evidence'].every(
+      (key) => identityState(observation.observed[key]) === 'ABSENT',
+    );
+  if (taskOnly) return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  const allAbsent = post.every((state) => state === 'ABSENT');
+  const allPresent = post.every((state) => state === 'PRESENT');
+  const commitFailed = observation.commitResponseFailed === true || helperReturned !== true;
+  if (commitFailed) {
+    if (!workCompleted && allAbsent) return B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED;
+    if (workCompleted && allAbsent) return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
+    return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  }
+  const facts = operationLeaseFacts(observation, observation.observed.lease);
+  const identityOk = facts.fencing != null
+    && facts.version != null
+    && facts.fencing !== facts.version
+    && facts.fencing >= 1
+    && facts.version >= 1
+    && (facts.leaseKey == null || facts.leaseIdentity == null || facts.leaseKey === facts.leaseIdentity);
+  if (observation.action === 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT') {
+    const pre = observation.prestate ? operationStates(observation.prestate) : null;
+    const preAbsent = observation.baselineAllAbsent === true
+      || (pre != null && pre.every((state) => state === 'ABSENT'));
+    if (preAbsent && allPresent && identityOk && workCompleted && helperReturned) {
+      return B6_COMMIT_OUTCOMES.COMMITTED;
+    }
+    return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  }
+  if (observation.action === 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT') {
+    const preLease = observation.prestate && observation.prestate.lease;
+    const preVersion = Number.isSafeInteger(preLease?.version) ? preLease.version : null;
+    const preEpoch = Number.isSafeInteger(preLease?.fencingEpoch) ? preLease.fencingEpoch : null;
+    const postLease = observation.observed.lease;
+    const leaseState = identityState(postLease);
+    const auditOk = identityState(observation.observed.audit) === 'PRESENT'
+      && identityState(observation.observed.evidence) === 'PRESENT';
+    const prePresent = preLease != null && identityState(preLease) === 'PRESENT';
+    if (leaseState === 'UNAVAILABLE') {
+      return workCompleted
+        ? B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN
+        : B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED;
+    }
+    if (leaseState === 'ABSENT' || leaseState !== 'PRESENT') {
+      return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+    }
+    const status = typeof postLease?.status === 'string' ? postLease.status : null;
+    const releasedAt = normalizeReleasedAt(postLease?.releasedAt);
+    const versionChanged = preVersion != null && facts.version === preVersion + 1;
+    const epochPreserved = facts.fencing != null && preEpoch != null && facts.fencing === preEpoch;
+    const identityExact = typeof facts.leaseKey === 'string'
+      && facts.leaseKey.length > 0
+      && typeof facts.leaseIdentity === 'string'
+      && facts.leaseKey === facts.leaseIdentity;
+    if (versionChanged && status !== 'RELEASED') {
+      return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+    }
+    const released = status === 'RELEASED'
+      && releasedAt != null
+      && versionChanged
+      && epochPreserved
+      && identityExact;
+    if (released && auditOk && identityOk && prePresent && workCompleted && helperReturned) {
+      return B6_COMMIT_OUTCOMES.COMMITTED;
+    }
+    return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  }
+  return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+}
+
+export function classifyB6IdentityReconciliation(observation) {
+  if (observation && typeof observation.action === 'string') {
+    return classifyOperationSpecificReconciliation(observation);
+  }
+  const rows = observation?.observed;
+  if (!rows || typeof rows !== 'object') {
+    return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
+  }
+  const keys = ['presentation', 'task', 'claim', 'lease', 'audit', 'evidence'];
+  const states = keys.map((key) => identityState(rows[key]));
+  if (states.length === 0 || states.some((state) => state === 'UNAVAILABLE')) {
+    return observation.workCompleted === true
+      ? B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN
+      : B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED;
+  }
+  const taskOnly = identityState(rows.task) === 'PRESENT'
+    && ['presentation', 'claim', 'lease', 'audit', 'evidence'].every((key) => identityState(rows[key]) === 'ABSENT');
+  if (taskOnly) return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  const allAbsent = states.every((state) => state === 'ABSENT');
+  const allPresent = states.every((state) => state === 'PRESENT');
+  if (allAbsent && observation.workCompleted !== true) return B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED;
+  if (
+    allPresent
+    && observation.helperReturned === true
+    && observation.workCompleted === true
+    && observation.baselineAllAbsent === true
+  ) {
+    if (identityConflict(observation, rows.lease)) {
+      return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+    }
+    return B6_COMMIT_OUTCOMES.COMMITTED;
+  }
+  if (!allAbsent && !allPresent) return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  if (observation.workCompleted === true && !allPresent) return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
+}
+
+
+function instrumentClientSql(client) {
+  const counts = { sqlAttempted: 0, sqlObservedSuccess: 0 };
+  if (!client || typeof client.query !== 'function') {
+    return {
+      get sqlAttempted() { return 0; },
+      get sqlObservedSuccess() { return 0; },
+      restore() {},
+    };
+  }
+  const original = client.query;
+  client.query = async function instrumentedQuery(...args) {
+    counts.sqlAttempted += 1;
+    const result = await original.apply(this, args);
+    counts.sqlObservedSuccess += 1;
+    return result;
+  };
+  return {
+    get sqlAttempted() { return counts.sqlAttempted; },
+    get sqlObservedSuccess() { return counts.sqlObservedSuccess; },
+    restore() { client.query = original; },
+  };
+}
+
+async function executeCanonicalMutationSequence(spec) {
+  const {
+    session,
+    request,
+    admission,
+    action,
+    authentic,
+    client,
+    registries,
+    deferGate,
+  } = spec;
+  const testOnly = authentic !== true;
+  if (deferGate) await deferGate;
+  const stop = assertB6SessionSecurityCheckpoint(session);
+  if (!stop.ok) {
+    triggerB6SessionEmergencyStop(session);
+    return deny(B6_BOUNDARY_DECISIONS.DENY_STOP_OR_REVOCATION, ['STOP_ACTIVE'], { testOnly });
+  }
+  if (!client || typeof client.query !== 'function') {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_OWNED_CLIENT, [
+      'OWNED_CLIENT_REQUIRED',
+      'BOUNDARY_DOES_NOT_PREPARE_OR_START',
+    ], { testOnly });
+  }
+  if (authentic === true) {
+    const binding = readB6OwnedClientBinding(session);
+    if (!isB6PrivatelyOwnedClient(client, binding)) {
+      return deny(B6_BOUNDARY_DECISIONS.DENY_OWNED_CLIENT, [
+        'FOREIGN_OR_UNBRANDED_CLIENT',
+      ], { testOnly: false });
+    }
+  }
+  const plan = getB6SessionPlan(session);
+  const identity = getB6SessionIdentity(session);
+  if (!plan) return deny(B6_BOUNDARY_DECISIONS.DENY_SESSION, ['PLAN_UNAVAILABLE'], { testOnly });
+  if (authentic === true && !identity) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_SESSION, ['GENUINE_IDENTITY_REQUIRED'], { testOnly: false });
+  }
+
+  const jti = innerPresentationId(identity, action, admission.attemptNumber, authentic === true);
+  const revoked = await awaitRegistry(registries.isRevoked(jti, registryScope(plan)));
+  if (!revoked.ok) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_STOP_OR_REVOCATION, ['REVOCATION'], { testOnly });
+  }
+  const presented = await awaitRegistry(registries.consumeJti(jti, {
+    principalId: request.principalId,
+    taskId: request.taskId,
+    action,
+    resourceType: RESOURCE_TYPE,
+    resourceKey: request.resourceId,
+    governanceRevision: plan.governanceRevision,
+    issuerId: authentic === true ? S2_OWNER_CAPABILITY_ISSUER_B6 : 'TEST_ONLY',
+    audience: authentic === true ? plan.venue : 'TEST_ONLY',
+  }));
+  if (!presented.ok) {
+    const replay = presented.decision === 'DENY_REPLAY'
+      || (Array.isArray(presented.reasons) && presented.reasons.includes('JTI_REPLAY'));
+    const decision = replay
+      ? B6_BOUNDARY_DECISIONS.DENY_REPLAY
+      : B6_BOUNDARY_DECISIONS.DENY_PRESENTATION;
+    return deny(decision, [decision], { testOnly });
+  }
+
+  const prior = action === 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'
+    ? persistedBySession.get(session)
+    : null;
+  const bindTxn = bindTxnBySession.get(session) || null;
+  if (action === 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT') {
+    if (!prior || prior.observedLeaseVersionSource !== 'LEASE_VERSION_COLUMN') {
+      return deny(B6_BOUNDARY_DECISIONS.DENY_VALIDATION, ['MISSING_CANONICAL_BIND_OBSERVATION'], { testOnly });
+    }
+    if (!Number.isSafeInteger(prior.observedLeaseVersion) || prior.observedLeaseVersion < 1) {
+      return deny(B6_BOUNDARY_DECISIONS.DENY_VALIDATION, ['OBSERVED_LEASE_VERSION_REQUIRED'], { testOnly });
+    }
+    if (!Number.isSafeInteger(prior.bindExpectedVersion) || prior.bindExpectedVersion !== prior.observedLeaseVersion) {
+      return deny(B6_BOUNDARY_DECISIONS.DENY_VALIDATION, ['ORIGINAL_BIND_EXPECTED_VERSION_REQUIRED'], { testOnly });
+    }
+    if (!bindTxn) {
+      return deny(B6_BOUNDARY_DECISIONS.DENY_CROSS_TRANSACTION, ['BIND_TXN_REQUIRED'], { testOnly });
+    }
+  }
+
+  const txnHandle = { purpose: action, owned: true, id: sha256(`${plan.attemptId}|${action}|${admission.attemptNumber}|${Date.now()}`) };
+  if (action === 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT' && txnHandle === bindTxn) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_CROSS_TRANSACTION, ['BIND_TXN_REUSE'], { testOnly });
+  }
+
+  let workCompleted = false;
+  let helperReturned = false;
+  let returnedIds = null;
+  let capturedIdentity = null;
+  let baselineAllAbsent = false;
+  let baselineObservation = null;
+  const sqlProbe = instrumentClientSql(client);
+  try {
+    const value = await withOwnedWriteLeaseTransaction(client, async () => {
+      const innerStop = assertB6SessionSecurityCheckpoint(session);
+      if (!innerStop.ok) throw codedFailure('DENY_STOP_OR_REVOCATION');
+      const bindInput = internalBindInput(plan, request, identity, admission.attemptNumber);
+      const auditInput = internalAuditInput(plan, request, action, admission.attemptNumber);
+      const evidenceInput = internalEvidenceInput(plan, request, action, admission.attemptNumber);
+      capturedIdentity = Object.freeze({
+        presentationId: jti,
+        taskId: request.taskId,
+        claimKey: action === 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT' ? prior.claimId : bindInput.claimKey,
+        leaseKey: action === 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT' ? prior.leaseId : bindInput.leaseKey,
+        fencingEpoch: action === 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT' ? prior.fencingEpoch : null,
+        observedLeaseVersion: null,
+        bindExpectedVersion: action === 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT' ? prior.bindExpectedVersion : null,
+        auditEventId: auditInput.eventId,
+        auditIdempotencyKey: auditInput.idempotencyKey,
+        evidenceId: evidenceInput.evidenceId,
+        evidenceIdempotencyKey: evidenceInput.idempotencyKey,
+      });
+      const baseline = await observeB6CommitIdentities(client, capturedIdentity);
+      baselineObservation = baseline;
+      baselineAllAbsent = Object.values(baseline).every((row) => identityState(row) === 'ABSENT');
+      if (action === 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT') {
+        const bind = await bindTaskClaimLeaseInTransaction(
+          client,
+          bindInput,
+        );
+        if (!bind || bind.ok !== true) throw codedFailure('DENY_ROLLBACK');
+        const ids = idsFromBindResult(bind, request);
+        if (!ids) throw codedFailure('DENY_VALIDATION');
+        returnedIds = ids;
+      } else {
+        const validated = await validateWriteLease(client, {
+          resourceType: RESOURCE_TYPE,
+          resourceKey: request.resourceId,
+          leaseKey: prior.leaseId,
+          actorId: request.principalId,
+          taskId: prior.taskId,
+          governanceRevision: WRITE_LEASE_GOVERNANCE_REVISION,
+          fencingEpoch: prior.fencingEpoch,
+        });
+        if (!validated || validated.ok !== true || !isPlainObject(validated.lease)) {
+          throw codedFailure('DENY_STALE_OR_FOREIGN_LEASE');
+        }
+        const originalBindExpectedVersion = prior.bindExpectedVersion;
+        if (
+          !Number.isSafeInteger(originalBindExpectedVersion)
+          || !Number.isSafeInteger(validated.lease.version)
+          || validated.lease.version !== originalBindExpectedVersion
+        ) {
+          throw codedFailure('DENY_STALE_OR_FOREIGN_LEASE');
+        }
+        const projected = projectFromTrustedValidateWriteLease({
+          ok: true,
+          trustedValidateWriteLease: true,
+          lease: validated.lease,
+        }, txnHandle, {
+          leaseKey: prior.leaseId,
+          fencingEpoch: prior.fencingEpoch,
+          taskId: prior.taskId,
+          principalId: request.principalId,
+          resourceKey: request.resourceId,
+        });
+        if (!projected?.ok || !isDbProvenLeaseContext(projected.context)) {
+          throw codedFailure('DENY_VALIDATION');
+        }
+        if (assertContextBoundToTransaction(projected.context, bindTxn).ok) {
+          throw codedFailure('DENY_CROSS_TRANSACTION');
+        }
+        if (!assertContextBoundToTransaction(projected.context, txnHandle).ok) {
+          throw codedFailure('DENY_VALIDATION');
+        }
+        const released = await releaseTaskClaimLeaseInTransaction(client, {
+          taskId: prior.taskId,
+          actorId: request.principalId,
+          resourceType: RESOURCE_TYPE,
+          resourceKey: request.resourceId,
+          claimKey: prior.claimId,
+          leaseKey: prior.leaseId,
+          governanceRevision: TASK_CLAIM_GOVERNANCE_REVISION,
+          fencingEpoch: prior.fencingEpoch,
+          expectedVersion: originalBindExpectedVersion,
+        });
+        if (!released || released.ok !== true) throw codedFailure('DENY_ROLLBACK');
+      }
+      const audit = await appendAuditEventInTransaction(client, auditInput);
+      if (!audit || audit.ok !== true) throw codedFailure('DENY_ROLLBACK');
+      const evidence = await appendEvidenceInTransaction(client, evidenceInput);
+      if (!evidence || evidence.ok !== true) throw codedFailure('DENY_ROLLBACK');
+      const finalGate = await enforceFinalPreCommitCheckpoint(session, registries, jti, plan);
+      if (!finalGate.ok) throw codedFailure(finalGate.code || 'DENY_STOP_OR_REVOCATION');
+      workCompleted = true;
+      return returnedIds || Object.freeze({ released: true });
+    });
+    helperReturned = true;
+    const poststate = await observeB6CommitIdentities(client, capturedIdentity);
+    const outcome = classifyB6IdentityReconciliation({
+      action,
+      helperReturned: true,
+      workCompleted: true,
+      commitResponseFailed: false,
+      baselineAllAbsent,
+      prestate: baselineObservation,
+      observed: poststate,
+      identities: returnedIds || capturedIdentity || null,
+    });
+      if (outcome !== B6_COMMIT_OUTCOMES.COMMITTED) {
+      captureB6TerminalEvidenceSnapshot(session);
+      invalidateB6AuthorizedLabSession(session, outcome);
+      return deny(outcomeDecision(outcome), [outcome, 'NO_BLIND_RETRY'], { testOnly });
+    }
+    invalidateContextsForTransaction(txnHandle);
+    if (action === 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT') {
+      const ids = value && value.leaseId ? value : returnedIds;
+      if (!ids) return deny(B6_BOUNDARY_DECISIONS.DENY_VALIDATION, ['IDS_MISSING_AFTER_COMMIT'], { testOnly });
+      const binding = recordPersisted(session, ids, {
+        testOnly,
+        authentic: authentic === true,
+        source: authentic === true ? 'CANONICAL_DB' : 'CANONICAL_RETURN_NON_AUTHENTIC',
+      });
+      bindTxnBySession.set(session, txnHandle);
+      return Object.freeze({
+        ok: true,
+        decision: B6_BOUNDARY_DECISIONS.ALLOW,
+        reasons: Object.freeze([authentic === true ? 'BIND_COMMITTED' : 'TEST_ONLY_BIND_STRUCTURAL']),
+        acceptanceClass: authentic === true ? B6_ACCEPTANCE_AUTHENTIC : B6_ACCEPTANCE_STRUCTURAL,
+        authenticLiveAcceptance: authentic === true,
+        authenticMutationAuthority: authentic === true,
+        testOnly,
+        identityObservation: Object.freeze(poststate),
+        evidence: evidenceFor({
+          ok: true,
+          decision: 'ALLOW',
+          bindOutcome: 'COMMITTED',
+          committed: true,
+          leaseIdPresent: typeof poststate?.lease?.identity === 'string' && poststate.lease.identity.length > 0,
+          fencingEpochPresent: Number.isSafeInteger(poststate?.lease?.fencingEpoch),
+          observedVersionPresent: Number.isSafeInteger(poststate?.lease?.version),
+          sqlAttempted: sqlProbe.sqlAttempted,
+          sqlObservedSuccess: sqlProbe.sqlObservedSuccess,
+          unauthorizedRowCount: 0,
+          testOnly,
+          acceptanceClass: authentic === true ? B6_ACCEPTANCE_AUTHENTIC : B6_ACCEPTANCE_STRUCTURAL,
+          liveEligibility: authentic === true,
+        }),
+        result: Object.freeze({ binding, committed: true, testOnly, transactionOutcome: 'COMMITTED' }),
+      });
+    }
+    captureB6TerminalEvidenceSnapshot(session);
+    invalidateB6AuthorizedLabSession(session, 'RELEASE_COMPLETE');
+    return Object.freeze({
+      ok: true,
+      decision: B6_BOUNDARY_DECISIONS.ALLOW,
+      reasons: Object.freeze([authentic === true ? 'RELEASE_COMMITTED' : 'TEST_ONLY_RELEASE_STRUCTURAL']),
+      acceptanceClass: authentic === true ? B6_ACCEPTANCE_AUTHENTIC : B6_ACCEPTANCE_STRUCTURAL,
+      authenticLiveAcceptance: authentic === true,
+      authenticMutationAuthority: false,
+      testOnly,
+      identityObservation: Object.freeze(poststate),
+      evidence: evidenceFor({
+        ok: true,
+        decision: 'ALLOW',
+        releaseOutcome: 'COMMITTED',
+        committed: true,
+        freshContext: true,
+        crossTransactionDenied: true,
+        sessionInvalidated: true,
+        leaseIdPresent: typeof poststate?.lease?.identity === 'string' && poststate.lease.identity.length > 0,
+        fencingEpochPresent: Number.isSafeInteger(poststate?.lease?.fencingEpoch),
+        observedVersionPresent: Number.isSafeInteger(poststate?.lease?.version),
+        sqlAttempted: sqlProbe.sqlAttempted,
+        sqlObservedSuccess: sqlProbe.sqlObservedSuccess,
+        unauthorizedRowCount: 0,
+        testOnly,
+        acceptanceClass: authentic === true ? B6_ACCEPTANCE_AUTHENTIC : B6_ACCEPTANCE_STRUCTURAL,
+      }),
+      result: Object.freeze({
+        released: true,
+        freshContext: true,
+        testOnly,
+        distinctTransaction: true,
+        transactionOutcome: 'COMMITTED',
+      }),
+    });
+  } catch (error) {
+    invalidateContextsForTransaction(txnHandle);
+    const observed = await observeB6CommitIdentities(client, capturedIdentity || {
+      presentationId: 'unobserved',
+      taskId: request.taskId,
+      claimKey: 'unobserved',
+      leaseKey: 'unobserved',
+      auditEventId: 'unobserved',
+      auditIdempotencyKey: 'unobserved',
+      evidenceId: 'unobserved',
+      evidenceIdempotencyKey: 'unobserved',
+    });
+    const outcome = classifyB6IdentityReconciliation({
+      action,
+      helperReturned,
+      workCompleted,
+      commitResponseFailed: helperReturned !== true,
+      observed,
+      prestate: baselineObservation,
+      baselineAllAbsent: baselineAllAbsent === true,
+      identities: capturedIdentity,
+    });
+    if (
+      outcome === B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN
+      || outcome === B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED
+      || outcome === B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED
+    ) {
+      captureB6TerminalEvidenceSnapshot(session);
+      invalidateB6AuthorizedLabSession(session, outcome);
+    }
+    const decision = outcomeDecision(outcome);
+    return Object.freeze({
+      ok: false,
+      decision,
+      reasons: Object.freeze([outcome, 'NO_BLIND_RETRY']),
+      acceptanceClass: B6_ACCEPTANCE_STRUCTURAL,
+      authenticLiveAcceptance: false,
+      authenticMutationAuthority: false,
+      testOnly,
+      identityObservation: Object.freeze(observed),
+      evidence: evidenceFor({
+        ok: false,
+        decision,
+        commitOutcome: outcome,
+        sessionInvalidated: outcome === B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN,
+        testOnly,
+        errorClass: 'Error',
+        sqlAttempted: sqlProbe.sqlAttempted,
+        sqlObservedSuccess: sqlProbe.sqlObservedSuccess,
+      }),
+      result: null,
+    });
+  } finally {
+    sqlProbe.restore();
+  }
+}
+
+function requireBrandedClient(session) {
+  const client = readB6LifecycleOwnedClient(session);
+  const binding = readB6OwnedClientBinding(session);
+  if (!client || !isB6PrivatelyOwnedClient(client, binding)) return null;
+  return client;
+}
+
+async function composeGenuine(session, request, admission, action) {
+  const client = requireBrandedClient(session);
+  if (!client) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_OWNED_CLIENT, [
+      'OWNED_CLIENT_NOT_BOUND',
+      'BOUNDARY_DOES_NOT_PREPARE_OR_START',
+      'BOUNDARY_DOES_NOT_INVOKE_SUITE',
+    ]);
+  }
+  const plan = getB6SessionPlan(session);
+  const registries = createDurableAuthorityRegistries(client, {
+    issuerId: S2_OWNER_CAPABILITY_ISSUER_B6,
+    audience: plan.venue,
+    requireOwnedTxn: true,
+  });
+  return executeCanonicalMutationSequence({
+    session,
+    request,
+    admission,
+    action,
+    authentic: true,
+    client,
+    registries,
+  });
+}
+
+async function runLivePhase(session, request, action) {
+  const callerReject = callerAuthorityViolation(request);
+  if (callerReject) return deny(B6_BOUNDARY_DECISIONS.DENY_CALLER_AUTHORITY, [callerReject]);
+  if (!isLiveB6AuthorizedLabSession(session)) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_SESSION, ['SESSION_NOT_LIVE']);
+  }
+  if (action === 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT'
+    && (request.leaseId != null || request.fencingEpoch != null || request.writeLease != null)) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_LEASE_FIELDS, ['UNAUTHORIZED_LEASE_FIELDS_ON_BIND']);
+  }
+  const result = await withB6AdmittedInFlight(session, {
+    action,
+    principalId: request.principalId,
+    taskId: request.taskId,
+    resourceId: request.resourceId,
+  }, async (admission) => composeGenuine(session, request, admission, action));
+  if (!result.ok && result.evidence == null) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_ADMISSION, result.reasons || ['ADMISSION']);
+  }
+  return result;
+}
+
+export async function bindTaskClaimLeaseWithAudit(session, request, deps) {
+  if (deps !== undefined) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_CALLER_AUTHORITY, ['CALLER_DEPS_NOT_AUTHORITY']);
+  }
+  return runLivePhase(session, request, 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT');
+}
+
+export async function releaseTaskClaimLeaseWithAudit(session, request, deps) {
+  if (deps !== undefined) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_CALLER_AUTHORITY, ['CALLER_DEPS_NOT_AUTHORITY']);
+  }
+  return runLivePhase(session, request, 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT');
+}
+
+function refuseSkip(options, flag, decision) {
+  if (options && options[flag] === true) {
+    return deny(decision, ['MANDATORY_STEP_NOT_SKIPPABLE'], { testOnly: true });
+  }
+  return null;
+}
+
+function createInertNonAuthenticClient(profile = 'ALL_ABSENT') {
+  const calls = [];
+  const client = {
+    async query(sql) {
+      const text = String(sql || '');
+      calls.push(text.split('\n', 1)[0].slice(0, 80));
+      if (text.startsWith('SAVEPOINT ')) {
+        const error = new Error('INERT_IDLE');
+        error.code = '25P01';
+        throw error;
+      }
+      if (text === 'BEGIN' || text === 'COMMIT' || text === 'ROLLBACK') {
+        return { rowCount: 0, rows: [] };
+      }
+      if (text.startsWith('SELECT set_config')) return { rowCount: 1, rows: [{}] };
+      if (text.includes('current_setting')) {
+        return { rowCount: 1, rows: [{ owner: 'TECP_DLP_WRITE_LEASE_TXN_OWNER_V1' }] };
+      }
+      if (profile === 'UNAVAILABLE' && text.startsWith('SELECT ')) {
+        const error = new Error('INERT_OBSERVATION_UNAVAILABLE');
+        error.code = 'INERT_SQL';
+        throw error;
+      }
+      if (
+        text.includes('FROM tecp_ops_authority_jti_presentation')
+        || text.includes('FROM dlp_task_claim')
+        || text.includes('FROM dlp_write_lease')
+        || text.includes('FROM dlp_audit_event')
+        || text.includes('FROM dlp_evidence_fact')
+        || text.includes('FROM dlp_task WHERE task_id')
+      ) {
+        if (profile === 'TASK_ONLY_PRESENT' && text.includes('FROM dlp_task WHERE task_id')) {
+          return { rowCount: 1, rows: [{ present: 1 }] };
+        }
+        if (profile === 'RELEASED_LEASE' && text.includes('FROM dlp_write_lease')) {
+          return {
+            rowCount: 1,
+            rows: [{
+              lease_key: 'inert-released-lease',
+              fencing_epoch: 4,
+              version: 5,
+              status: 'RELEASED',
+              released_at: '2026-01-01T00:00:00.000Z',
+            }],
+          };
+        }
+        if (profile === 'IDENTITY_COLLISION' && text.includes('FROM dlp_write_lease')) {
+          return {
+            rowCount: 1,
+            rows: [{ lease_key: 'inert-collision-lease', fencing_epoch: 3, version: 3, status: 'HELD', released_at: null }],
+          };
+        }
+        if (profile === 'IDENTITY_COLLISION') {
+          return { rowCount: 1, rows: [{ present: 1 }] };
+        }
+        return { rowCount: 0, rows: [] };
+      }
+      const error = new Error('INERT_SQL_NOT_POSTGRES');
+      error.code = 'INERT_SQL';
+      throw error;
+    },
+  };
+  return { client, calls };
+}
+
+/**
+ * Non-authentic composition of the same canonical sequence.
+ * Does not brand an owned client and does not open a cluster.
+ */
+export function createTestOnlyB6DispatchDouble(options = {}) {
+  if (options && (options.sql != null || typeof options.execute === 'function' || options.client != null)) {
+    const refused = Object.freeze({
+      testOnly: true,
+      authenticMutationAuthority: false,
+      async bind() {
+        return deny(B6_BOUNDARY_DECISIONS.DENY_CALLER_AUTHORITY, ['CALLER_DEPS_NOT_AUTHORITY'], { testOnly: true });
+      },
+      async release() {
+        return deny(B6_BOUNDARY_DECISIONS.DENY_CALLER_AUTHORITY, ['CALLER_DEPS_NOT_AUTHORITY'], { testOnly: true });
+      },
+    });
+    testOnlyDoubles.add(refused);
+    commitAttemptsByDouble.set(refused, 0);
+    return refused;
+  }
+  const state = { commitAttempts: 0 };
+  const api = {
+    testOnly: true,
+    authenticMutationAuthority: false,
+    acceptanceClass: B6_ACCEPTANCE_STRUCTURAL,
+    async bind(session, request) {
+      const callerReject = callerAuthorityViolation(request);
+      if (callerReject) {
+        return deny(B6_BOUNDARY_DECISIONS.DENY_CALLER_AUTHORITY, [callerReject], { testOnly: true });
+      }
+      const skipped = refuseSkip(options, 'skipPresentation', B6_BOUNDARY_DECISIONS.DENY_PRESENTATION)
+        || refuseSkip(options, 'skipAudit', B6_BOUNDARY_DECISIONS.DENY_ROLLBACK)
+        || refuseSkip(options, 'skipEvidence', B6_BOUNDARY_DECISIONS.DENY_ROLLBACK)
+        || refuseSkip(options, 'skipStop', B6_BOUNDARY_DECISIONS.DENY_STOP_OR_REVOCATION)
+        || refuseSkip(options, 'skipRevocation', B6_BOUNDARY_DECISIONS.DENY_STOP_OR_REVOCATION);
+      if (skipped) return skipped;
+      if (!isNonAuthenticB6SessionSeam(session)) {
+        return deny(B6_BOUNDARY_DECISIONS.DENY_SESSION, ['TEST_ONLY_SEAM_REQUIRED'], { testOnly: true });
+      }
+      return withB6AdmittedInFlight(session, {
+        action: 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT',
+        principalId: request.principalId,
+        taskId: request.taskId,
+        resourceId: request.resourceId,
+      }, async (admission) => {
+        state.commitAttempts += 1;
+        if (options.stopActive === true) triggerB6SessionEmergencyStop(session);
+        const registries = createOfflineTestOnlyDurableRegistryDoubles();
+        if (options.registryUnavailable === true && typeof registries.setAvailable === 'function') {
+          registries.setAvailable(false);
+        }
+        const plan = getB6SessionPlan(session);
+        const jti = innerPresentationId(null, admission.action, admission.attemptNumber, false);
+        if (options.revoked === true && typeof registries.revoke === 'function') {
+          await registries.revoke(jti, 'TEST_ONLY_REVOKE');
+        }
+        if (options.replay === true) {
+          await registries.consumeJti(jti, {
+            principalId: request.principalId,
+            taskId: request.taskId,
+            action: admission.action,
+            resourceType: RESOURCE_TYPE,
+            resourceKey: request.resourceId,
+            governanceRevision: plan.governanceRevision,
+            issuerId: 'TEST_ONLY',
+            audience: 'TEST_ONLY',
+          });
+        }
+        const inert = createInertNonAuthenticClient(
+          options.identityCollision === true
+            ? 'IDENTITY_COLLISION'
+            : (options.taskExistenceOnly === true
+              ? 'TASK_ONLY_PRESENT'
+              : (options.observationUnavailable === true ? 'UNAVAILABLE' : 'ALL_ABSENT')),
+        );
+        const sequence = await executeCanonicalMutationSequence({
+          session,
+          request,
+          admission,
+          action: 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT',
+          authentic: false,
+          client: inert.client,
+          registries,
+          deferGate: options.deferBindGate,
+        });
+        return Object.freeze({ ...sequence, commitAttempts: state.commitAttempts, testOnly: true });
+      });
+    },
+    async release(session, request) {
+      const callerReject = callerAuthorityViolation(request);
+      if (callerReject) {
+        return deny(B6_BOUNDARY_DECISIONS.DENY_CALLER_AUTHORITY, [callerReject], { testOnly: true });
+      }
+      if (request.lease != null || request.writeLease != null) {
+        const forged = rejectCallerLeaseObject(request.lease ?? request.writeLease);
+        if (forged && forged.ok === false) {
+          return deny(B6_BOUNDARY_DECISIONS.DENY_CALLER_AUTHORITY, ['CALLER_LEASE_OBJECT'], { testOnly: true });
+        }
+      }
+      const skipped = refuseSkip(options, 'skipPresentation', B6_BOUNDARY_DECISIONS.DENY_PRESENTATION)
+        || refuseSkip(options, 'skipAudit', B6_BOUNDARY_DECISIONS.DENY_ROLLBACK)
+        || refuseSkip(options, 'skipStop', B6_BOUNDARY_DECISIONS.DENY_STOP_OR_REVOCATION);
+      if (skipped) return skipped;
+      if (!isNonAuthenticB6SessionSeam(session)) {
+        return deny(B6_BOUNDARY_DECISIONS.DENY_SESSION, ['TEST_ONLY_SEAM_REQUIRED'], { testOnly: true });
+      }
+      return withB6AdmittedInFlight(session, {
+        action: 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT',
+        principalId: request.principalId,
+        taskId: request.taskId,
+        resourceId: request.resourceId,
+      }, async (admission) => {
+        const registries = createOfflineTestOnlyDurableRegistryDoubles();
+        const inert = createInertNonAuthenticClient();
+        return executeCanonicalMutationSequence({
+          session,
+          request,
+          admission,
+          action: 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT',
+          authentic: false,
+          client: inert.client,
+          registries,
+        });
+      });
+    },
+    commitAttempts() {
+      return state.commitAttempts;
+    },
+  };
+  const frozen = Object.freeze(api);
+  testOnlyDoubles.add(frozen);
+  commitAttemptsByDouble.set(frozen, state);
+  return frozen;
+}
+
+export function isTestOnlyB6DispatchDouble(value) {
+  return testOnlyDoubles.has(value);
+}
+
+export function getAuthorityControlledBoundaryContract() {
+  return Object.freeze({
+    kind: B6_BOUNDARY_KIND,
+    actions: Object.freeze([
+      'BIND_TASK_CLAIM_LEASE_WITH_AUDIT',
+      'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT',
+    ]),
+    dispatcherUnchanged: true,
+    hardDenySibling: 'operationalDispatcher.js',
+    liveEligibilityRequiredSeparately: true,
+    callerDepsAreAuthority: false,
+    genuineCompositionSteps: B6_GENUINE_COMPOSITION_STEPS,
+    testOnlyDoubleSeparate: true,
+    sameProductionSequence: true,
+    boundaryPreparesCluster: false,
+    writeLeaseGovernanceRevision: WRITE_LEASE_GOVERNANCE_REVISION,
+    taskClaimGovernanceRevision: TASK_CLAIM_GOVERNANCE_REVISION,
+    auditEvidenceGovernanceRevision: AUDIT_EVIDENCE_GOVERNANCE_REVISION,
+  });
+}

@@ -93,6 +93,15 @@ export const OPS_PILOT_APPROVED_TEST_ACTIONS = Object.freeze([
   'tecp-ops-persistence/test/cp2DbDispatcherIntegration.test.js',
 ]);
 
+/** Purpose-scoped B6 suite — NOT appended to legacy two-entry allowlist. */
+export const OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH = Object.freeze(
+  'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
+);
+/** Governance: live B6 remains ineligible in this offline implementation slice. */
+export const OPS_PILOT_B6_LIVE_ELIGIBILITY = false;
+export const OPS_PILOT_B6_CAPABILITY_PURPOSE = 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1';
+
+
 /**
  * Non-executable future Tier-3 contract (documentation + offline readiness only).
  * Does not authorize PostgreSQL, Worker, MCP mutation, dispatch, or Production.
@@ -599,13 +608,24 @@ export function evaluateOwnerControlledLocalRunnerEvidence(evidence = {}, deps =
   for (const arg of argv) {
     const s = String(arg);
     if (s.endsWith('.test.js')) {
-      const allowed = OPS_PILOT_APPROVED_TEST_ACTIONS.some(
+      if (
+        s.includes('b6OwnerAuthorizedDisposableMutation.suite.test.js')
+        && s !== OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH
+      ) {
+        return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, [
+          'B6_SUITE_SUFFIX_FORBIDDEN',
+          'UNAPPROVED_TEST_PATH_IN_ARGV',
+        ]);
+      }
+      const legacyAllowed = OPS_PILOT_APPROVED_TEST_ACTIONS.some(
         (a) => s === a || s.endsWith(`/${a}`) || s.endsWith(a),
       );
-      if (!allowed) {
+      const b6Exact = s === OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH
+        && evidence.b6PurposeScopedRoute === true
+        && evidence.purpose === OPS_PILOT_B6_CAPABILITY_PURPOSE;
+      if (!legacyAllowed && !b6Exact) {
         return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, [
           'UNAPPROVED_TEST_PATH_IN_ARGV',
-          s,
         ]);
       }
     }
@@ -695,6 +715,8 @@ function createTicketRecord(publicFields, privilegeFields) {
     repositorySha: privilegeFields.repositorySha,
     approvedActions: privilegeFields.approvedActions,
     nonce: privilegeFields.nonce,
+    suitePurpose: privilegeFields.suitePurpose === 'B6' ? 'B6' : 'LEGACY_A_B',
+    boundControllerId: privilegeFields.boundControllerId || null,
   });
   oneShotTicketLatch.add(ticket);
   return ticket;
@@ -847,9 +869,18 @@ export function createInertOfflineOneShotTicketForTests(input = {}, deps = {}) {
   if (input.operationalOwnerCustodyClaim === true || input.liveSpawnPermitted === true) {
     throw new Error('INERT_TICKET_CANNOT_CLAIM_OWNER_OR_LIVE_SPAWN');
   }
-  const approvedActions = normalizeApprovedActions(
-    input.approvedActions || [...OPS_PILOT_APPROVED_TEST_ACTIONS],
-  );
+  let suitePurpose = 'LEGACY_A_B';
+  let approvedActions;
+  if (input.purpose === OPS_PILOT_B6_CAPABILITY_PURPOSE) {
+    const b6Suite = normalizeB6ApprovedSuitePath(input.suitePath);
+    if (!b6Suite) throw new TypeError('B6_SUITE_PATH_REQUIRED');
+    approvedActions = [b6Suite];
+    suitePurpose = 'B6';
+  } else {
+    approvedActions = normalizeApprovedActions(
+      input.approvedActions || [...OPS_PILOT_APPROVED_TEST_ACTIONS],
+    );
+  }
   if (!approvedActions) {
     throw new TypeError('APPROVED_ACTIONS_INVALID');
   }
@@ -882,6 +913,7 @@ export function createInertOfflineOneShotTicketForTests(input = {}, deps = {}) {
     repositorySha: OPS_PILOT_PINNED_MAIN_SHA,
     approvedActions,
     nonce,
+    suitePurpose,
   });
   inertOneShotLatch.add(ticket);
   return ticket;
@@ -1493,6 +1525,25 @@ function runFixedSpawn(spawnSyncFn, bin, args, label) {
  */
 
 const ownedClientsByController = new WeakMap();
+const b6ControllerIds = new WeakMap();
+const b6AuthorityUses = new WeakMap();
+const B6_LIVE_AUTHORITY_TOKEN = Symbol('b6LiveAuthority');
+const B6_INERT_AUTHORITY_TOKEN = Symbol('b6InertAuthority');
+
+function bindTicketController(controller, ticket) {
+  let id = b6ControllerIds.get(controller);
+  if (!id) {
+    id = randomBytes(8).toString('hex');
+    b6ControllerIds.set(controller, id);
+  }
+  const priv = getTicketPrivilege(ticket);
+  if (!priv) return { ok: false, reason: 'TICKET_PRIVILEGE_MISSING' };
+  if (priv.boundControllerId && priv.boundControllerId !== id) {
+    return { ok: false, reason: 'FOREIGN_CONTROLLER' };
+  }
+  priv.boundControllerId = id;
+  return { ok: true, controllerId: id };
+}
 
 const ALLOWED_OWNED_CLIENT_DATABASES = Object.freeze(['postgres', 'dlp_proof']);
 
@@ -1686,6 +1737,12 @@ export function createDisposableOpsPilotClusterController(config = {}, env = pro
       // Filesystem allocation only for inert TEST_ONLY tickets or capability-gated
       // live one-shot (liveSpawnPermitted private privilege). Never via ARGV/env/boolean.
       const allowLivePrepare = priv.liveSpawnPermitted === true && !usingInertTicket;
+      const boundTicket = bindTicketController(controller, ticket);
+      if (!boundTicket.ok) {
+        return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY, [
+          boundTicket.reason,
+        ]);
+      }
       if (!usingInertTicket && !allowLivePrepare) {
         return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_OWNER_AUTHENTICATION_UNPROVEN, [
           'PREPARE_REQUIRES_INERT_OR_LIVE_CAPABILITY_TICKET',
@@ -2578,13 +2635,18 @@ export function assertHarnessSourceHasNoEagerPgImport(sourceText) {
 
 export function assertHarnessSourceHasOwnedClientConnectBeforeLatch(sourceText) {
   const text = String(sourceText || '');
-  const connectIdx = text.indexOf('await client.connect()');
-  const latchIdx = text.indexOf('ownedClusterClientLatch.add(client)');
+  const fnStart = text.indexOf('export function assertHarnessSourceHasOwnedClientConnectBeforeLatch');
+  const fnEnd = text.indexOf('export function assertHarnessSourceHasClientEndBeforePostgresStop', fnStart);
+  const scanText = fnStart >= 0 && fnEnd > fnStart
+    ? text.slice(0, fnStart) + text.slice(fnEnd)
+    : text;
+  const connectIdx = scanText.indexOf('await client.connect()');
+  const latchIdx = scanText.indexOf('ownedClusterClientLatch.add(client)');
   // Build needles at runtime so this helper source cannot false-positive itself.
   const createdEmit = "reasons: Object.freeze(['LIVE_OWNED_UNIX_SOCKET_CLIENT_" + "CREATED'])";
   const connectedToken = 'LIVE_OWNED_UNIX_SOCKET_CLIENT_' + 'CONNECTED';
-  const createdOnlyReason = text.includes(createdEmit);
-  const connectedReason = text.includes(connectedToken);
+  const createdOnlyReason = scanText.includes(createdEmit);
+  const connectedReason = scanText.includes(connectedToken);
   const ok = connectIdx >= 0
     && latchIdx >= 0
     && connectIdx < latchIdx
@@ -2613,6 +2675,97 @@ export function assertHarnessSourceHasClientEndBeforePostgresStop(sourceText) {
   });
 }
 
+
+export function normalizeB6ApprovedSuitePath(suitePath) {
+  if (typeof suitePath !== 'string') return null;
+  if (suitePath === OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH) {
+    return OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH;
+  }
+  return null;
+}
+export const B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_SUITE_PATH = OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH;
+export const B6_OWNER_CAPABILITY_PURPOSE = OPS_PILOT_B6_CAPABILITY_PURPOSE;
+export const normalizeB6SuitePath = normalizeB6ApprovedSuitePath;
+
+
+export function assertB6PurposeSuitePairing(suitePath, purpose) {
+  const normalized = normalizeB6ApprovedSuitePath(suitePath);
+  if (!normalized) {
+    return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, [
+      'B6_SUITE_PATH_REQUIRED',
+      String(suitePath || 'MISSING'),
+    ]);
+  }
+  if (purpose !== OPS_PILOT_B6_CAPABILITY_PURPOSE) {
+    return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, [
+      'B6_PURPOSE_REQUIRED',
+      `GOT=${String(purpose || 'MISSING')}`,
+    ]);
+  }
+  return Object.freeze({
+    ok: true,
+    allowed: true,
+    suitePath: normalized,
+    route: 'B6_PURPOSE_SCOPED',
+    liveEligible: OPS_PILOT_B6_LIVE_ELIGIBILITY === true,
+    b6PurposeScopedRoute: true,
+  });
+}
+
+/**
+ * Governance eligibility. Rule02 currently keeps B6 ineligible.
+ * The true branch is the coherent future path and is not activated by env or TEST_ONLY.
+ */
+export function assertB6LiveExecutionEligibility() {
+  if (OPS_PILOT_B6_LIVE_ELIGIBILITY === true) {
+    return Object.freeze({
+      ok: true,
+      allowed: true,
+      decision: 'ALLOW',
+      reasons: Object.freeze(['B6_LIVE_ELIGIBILITY_OPEN']),
+      liveEligible: true,
+      activatedByEnv: false,
+      activatedByTestOnly: false,
+    });
+  }
+  return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY, [
+    'B6_LIVE_ELIGIBILITY_CLOSED',
+    'RULE02_B6_NO',
+  ]);
+}
+
+
+
+export function resolveOwnerRunnerSuiteAdmission(suitePath, options = {}) {
+  const purpose = options.purpose
+    || options.capabilityPurpose
+    || options.verifiedClaims?.purpose
+    || null;
+  const exactB6 = normalizeB6ApprovedSuitePath(suitePath) != null;
+  const purposeIsB6 = purpose === OPS_PILOT_B6_CAPABILITY_PURPOSE;
+  if (exactB6 || purposeIsB6) {
+    if (!exactB6 || !purposeIsB6) {
+      return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, [
+        'B6_PURPOSE_PATH_MUST_MATCH_BOTH_WAYS',
+      ]);
+    }
+    return assertB6PurposeSuitePairing(suitePath, purpose);
+  }
+  if (
+    typeof suitePath === 'string'
+    && suitePath.includes('b6OwnerAuthorizedDisposableMutation.suite.test.js')
+  ) {
+    return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, [
+      'B6_SUITE_PATH_NOT_EXACT',
+    ]);
+  }
+  const legacy = assertApprovedSuiteAllowlist(suitePath);
+  if (legacy.ok) {
+    return Object.freeze({ ...legacy, route: 'LEGACY_A_B', b6PurposeScopedRoute: false });
+  }
+  return legacy;
+}
+
 export function normalizeApprovedSuitePath(suitePath) {
   const s = String(suitePath || '');
   for (const approved of OPS_PILOT_APPROVED_TEST_ACTIONS) {
@@ -2622,6 +2775,7 @@ export function normalizeApprovedSuitePath(suitePath) {
   }
   return null;
 }
+
 
 export function assertApprovedSuiteAllowlist(suitePath) {
   const normalized = normalizeApprovedSuitePath(suitePath);
@@ -3060,9 +3214,9 @@ export function createLiveSuiteExecutionAuthority(input = {}) {
     ]);
   }
   const priv = getTicketPrivilege(input.ownerOneShotTicket);
-  if (!priv || priv.liveSpawnPermitted !== true || priv.inert === true) {
+  if (!priv) {
     return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY, [
-      'LIVE_SPAWN_PRIVILEGE_REQUIRED',
+      'TICKET_PRIVILEGE_MISSING',
     ]);
   }
   if (priv.cancelled === true) {
@@ -3076,9 +3230,59 @@ export function createLiveSuiteExecutionAuthority(input = {}) {
       'TICKET_MUST_BE_CONSUMED_BY_SUCCESSFUL_START_BEFORE_AUTHORITY',
     ]);
   }
-  const suiteCheck = assertApprovedSuiteAllowlist(input.suitePath);
-  if (!suiteCheck.ok) {
-    return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, suiteCheck.reasons || []);
+  const purpose = input.purpose || input.capabilityPurpose || null;
+  const b6Path = normalizeB6ApprovedSuitePath(input.suitePath);
+  const legacySuite = assertApprovedSuiteAllowlist(input.suitePath);
+  let suitePath;
+  let authorityRoute;
+  if (b6Path) {
+    if (purpose !== OPS_PILOT_B6_CAPABILITY_PURPOSE || priv.suitePurpose !== 'B6') {
+      return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, [
+        'LEGACY_AUTHORITY_CANNOT_BOOTSTRAP_B6',
+      ]);
+    }
+    if (!Array.isArray(priv.approvedActions) || !priv.approvedActions.includes(b6Path)) {
+      return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, ['TICKET_SUITE_MISMATCH']);
+    }
+    const controllerId = b6ControllerIds.get(input.ownedController);
+    if (!controllerId || priv.boundControllerId !== controllerId) {
+      return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY, ['FOREIGN_CONTROLLER']);
+    }
+    suitePath = b6Path;
+    authorityRoute = 'B6';
+  } else if (legacySuite.ok) {
+    if (purpose === OPS_PILOT_B6_CAPABILITY_PURPOSE || priv.suitePurpose === 'B6') {
+      return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, [
+        'B6_AUTHORITY_CANNOT_BOOTSTRAP_LEGACY',
+      ]);
+    }
+    suitePath = legacySuite.suitePath;
+    authorityRoute = 'LEGACY_A_B';
+  } else {
+    return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, legacySuite.reasons || []);
+  }
+  const inertB6Route = authorityRoute === 'B6' && input.b6AuthorityToken === B6_INERT_AUTHORITY_TOKEN;
+  const liveB6Route = authorityRoute === 'B6' && input.b6AuthorityToken === B6_LIVE_AUTHORITY_TOKEN;
+  if (authorityRoute === 'B6') {
+    if (inertB6Route) {
+      if (priv.inert !== true) {
+        return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY, [
+          'INERT_B6_TICKET_REQUIRED',
+        ]);
+      }
+    } else if (!liveB6Route || priv.liveSpawnPermitted !== true || priv.inert === true) {
+      return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY, [
+        'LIVE_SPAWN_PRIVILEGE_REQUIRED',
+      ]);
+    } else if (assertB6LiveExecutionEligibility().ok !== true) {
+      return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY, [
+        'B6_LIVE_ELIGIBILITY_CLOSED',
+      ]);
+    }
+  } else if (priv.liveSpawnPermitted !== true || priv.inert === true) {
+    return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY, [
+      'LIVE_SPAWN_PRIVILEGE_REQUIRED',
+    ]);
   }
   const headSha = String(input.repositoryHeadSha || '');
   if (!/^[0-9a-f]{40}$/.test(headSha)) {
@@ -3093,10 +3297,25 @@ export function createLiveSuiteExecutionAuthority(input = {}) {
     ]);
   }
   const offlineWiringProbe = input.offlineWiringProbe === true;
-  const authorizesRealSql = offlineWiringProbe !== true && input.authorizesRealSql === true;
+  let authorizesRealSql = offlineWiringProbe !== true && input.authorizesRealSql === true;
+  if (authorityRoute === 'B6') {
+    const eligibilityOpen = assertB6LiveExecutionEligibility().ok === true;
+    authorizesRealSql = (
+      liveB6Route === true
+      && eligibilityOpen === true
+      && priv.inert !== true
+      && offlineWiringProbe !== true
+    );
+    if (inertB6Route === true || priv.inert === true) {
+      authorizesRealSql = false;
+    }
+    if (input.authorizesRealSql === true && liveB6Route !== true) {
+      authorizesRealSql = false;
+    }
+  }
   const authority = Object.freeze({
     proofClass: LIVE_SUITE_EXECUTION_AUTHORITY_PROOF_CLASS,
-    suitePath: suiteCheck.suitePath,
+    suitePath,
     repositoryHeadSha: headSha,
     venue: OPS_PILOT_LIVE_VENUE,
     custodyClass: OPS_PILOT_LIVE_CUSTODY_CLASS_FUNCTIONAL_LAB,
@@ -3104,16 +3323,21 @@ export function createLiveSuiteExecutionAuthority(input = {}) {
     authorizesRealSql,
     ownerCustodyProven: false,
     ohsaClaim: 'NOT_PROVEN',
+    authorityRoute,
   });
   liveSuiteExecutionAuthorityLatch.add(authority);
   liveSuiteExecutionAuthorityMeta.set(authority, Object.freeze({
-    suitePath: suiteCheck.suitePath,
+    suitePath,
     repositoryHeadSha: headSha,
     ownedController: input.ownedController,
     ownerOneShotTicket: input.ownerOneShotTicket,
     authorizesRealSql,
     offlineWiringProbe,
+    authorityRoute,
   }));
+  if (authorityRoute === 'B6' && authorizesRealSql === true) {
+    b6AuthorityUses.set(authority, 2);
+  }
   return Object.freeze({
     ok: true,
     allowed: true,
@@ -3135,10 +3359,18 @@ export function assertLiveSuiteExecutionAuthorityForSuite(authority, suitePath, 
   if (!meta) {
     return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY, ['AUTHORITY_META_MISSING']);
   }
-  const normalized = normalizeApprovedSuitePath(suitePath);
-  if (meta.suitePath !== normalized) {
+  const b6Normalized = normalizeB6ApprovedSuitePath(suitePath);
+  const legacyNormalized = normalizeApprovedSuitePath(suitePath);
+  const metaRoute = meta.authorityRoute || 'LEGACY_A_B';
+  if (metaRoute === 'B6') {
+    if (!b6Normalized || meta.suitePath !== b6Normalized) {
+      return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, [
+        'B6_AUTHORITY_CANNOT_BOOTSTRAP_LEGACY',
+      ]);
+    }
+  } else if (b6Normalized || !legacyNormalized || meta.suitePath !== legacyNormalized) {
     return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, [
-      'AUTHORITY_SUITE_MISMATCH',
+      b6Normalized ? 'LEGACY_AUTHORITY_CANNOT_BOOTSTRAP_B6' : 'AUTHORITY_SUITE_MISMATCH',
     ]);
   }
   if (String(repositoryHeadSha || '') !== meta.repositoryHeadSha) {
@@ -3146,10 +3378,16 @@ export function assertLiveSuiteExecutionAuthorityForSuite(authority, suitePath, 
       'AUTHORITY_SHA_MISMATCH',
     ]);
   }
+  let authorizesRealSql = meta.authorizesRealSql === true;
+  if (metaRoute === 'B6') {
+    const remaining = b6AuthorityUses.get(authority) || 0;
+    if (remaining < 1) authorizesRealSql = false;
+    else b6AuthorityUses.set(authority, remaining - 1);
+  }
   return Object.freeze({
     ok: true,
     allowed: true,
-    authorizesRealSql: meta.authorizesRealSql === true,
+    authorizesRealSql,
     offlineWiringProbe: meta.offlineWiringProbe === true,
     suitePath: meta.suitePath,
     repositoryHeadSha: meta.repositoryHeadSha,
@@ -3191,15 +3429,35 @@ export function createLiveCapabilityGatedOneShotTicket(input = {}, deps = {}) {
   if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0 || ttlMs > OPS_PILOT_MAX_ONESHOT_TTL_MS) {
     return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_INVALID_CONFIG, ['TTL_OUT_OF_BOUNDS']);
   }
-  const suiteCheck = assertApprovedSuiteAllowlist(input.suitePath);
-  if (!suiteCheck.ok) {
-    return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, suiteCheck.reasons || []);
+  const purpose = input.purpose || input.capabilityPurpose || null;
+  const b6Path = normalizeB6ApprovedSuitePath(input.suitePath);
+  let suitePath;
+  let suitePurpose = 'LEGACY_A_B';
+  if (b6Path) {
+    if (purpose !== OPS_PILOT_B6_CAPABILITY_PURPOSE) {
+      return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, [
+        'B6_PURPOSE_REQUIRED_FOR_B6_TICKET',
+      ]);
+    }
+    suitePath = b6Path;
+    suitePurpose = 'B6';
+  } else {
+    const suiteCheck = assertApprovedSuiteAllowlist(input.suitePath);
+    if (!suiteCheck.ok) {
+      return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, suiteCheck.reasons || []);
+    }
+    if (purpose === OPS_PILOT_B6_CAPABILITY_PURPOSE) {
+      return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION, [
+        'B6_AUTHORITY_CANNOT_BOOTSTRAP_LEGACY',
+      ]);
+    }
+    suitePath = suiteCheck.suitePath;
   }
   const createdAtMonotonicMs = monotonicNowMs(clock);
   const ticket = createTicketRecord({
     proofClass: 'LIVE_CAPABILITY_GATED_ONESHOT_TICKET',
     repositorySha: auth.capabilityPinnedSha,
-    approvedActions: Object.freeze([suiteCheck.suitePath]),
+    approvedActions: Object.freeze([suitePath]),
     venue: OPS_PILOT_LIVE_VENUE,
     custodyClass: OPS_PILOT_LIVE_CUSTODY_CLASS_FUNCTIONAL_LAB,
     authorizesLivePostgres: false,
@@ -3219,8 +3477,9 @@ export function createLiveCapabilityGatedOneShotTicket(input = {}, deps = {}) {
     createdAtMonotonicMs,
     ttlMs,
     repositorySha: auth.capabilityPinnedSha,
-    approvedActions: [suiteCheck.suitePath],
+    approvedActions: [suitePath],
     nonce: randomBytes(16).toString('hex'),
+    suitePurpose,
   });
   if (allowLiveSubprocess !== true) {
     inertOneShotLatch.add(ticket);
@@ -3420,6 +3679,1040 @@ export function evaluateTier3FinalExecutionReadiness(input = {}, deps = {}) {
     postgresActions: 0,
     dbActions: 0,
   });
+}
+
+
+const b6HarnessLifecycleCounters = { prepare: 0, start: 0, client: 0, schema: 0, suite: 0 };
+const b6OwnedBrand = new WeakMap();
+const b6ClientBySession = new WeakMap();
+const connectedGraphContexts = new WeakSet();
+const b6LiveGraphFollowUp = new WeakMap();
+
+function issueConnectedGraphContext() {
+  const ctx = Object.freeze({ kind: 'B6_CONNECTED_GRAPH_CONTEXT' });
+  connectedGraphContexts.add(ctx);
+  return ctx;
+}
+
+export function isB6HarnessInvocationContext(value) {
+  return connectedGraphContexts.has(value);
+}
+
+function ensureB6ControllerId(controller) {
+  if (!controller || typeof controller !== 'object') return null;
+  let id = b6ControllerIds.get(controller);
+  if (!id) {
+    id = randomBytes(8).toString('hex');
+    b6ControllerIds.set(controller, id);
+  }
+  return id;
+}
+
+function brandB6OwnedClient(session, client, binding) {
+  const frozen = Object.freeze({
+    controllerId: String(binding.controllerId),
+    attemptId: String(binding.attemptId),
+    suitePath: String(binding.suitePath),
+    grantId: String(binding.grantId),
+    sessionId: String(binding.sessionId),
+    lifecycleId: String(binding.lifecycleId),
+  });
+  b6OwnedBrand.set(client, frozen);
+  b6ClientBySession.set(session, client);
+  return frozen;
+}
+
+export function readB6OwnedClientBinding(session) {
+  const client = b6ClientBySession.get(session);
+  if (!client) return null;
+  const binding = b6OwnedBrand.get(client);
+  if (!binding) return null;
+  return Object.freeze({
+    controllerId: binding.controllerId,
+    attemptId: binding.attemptId,
+    suitePath: binding.suitePath,
+    grantId: binding.grantId,
+    sessionId: binding.sessionId,
+    lifecycleId: binding.lifecycleId,
+  });
+}
+
+export function readB6LifecycleOwnedClient(session) {
+  const client = b6ClientBySession.get(session);
+  const binding = client ? b6OwnedBrand.get(client) : null;
+  if (!client || !binding) return null;
+  return client;
+}
+
+export function isB6PrivatelyOwnedClient(client, expected) {
+  const binding = b6OwnedBrand.get(client);
+  if (!binding || !expected || typeof expected !== 'object') return false;
+  return binding.controllerId === expected.controllerId
+    && binding.attemptId === expected.attemptId
+    && binding.suitePath === expected.suitePath
+    && binding.grantId === expected.grantId
+    && binding.sessionId === expected.sessionId
+    && binding.lifecycleId === expected.lifecycleId;
+}
+
+export function resetB6HarnessLifecycleCounters() {
+  b6HarnessLifecycleCounters.prepare = 0;
+  b6HarnessLifecycleCounters.start = 0;
+  b6HarnessLifecycleCounters.client = 0;
+  b6HarnessLifecycleCounters.schema = 0;
+  b6HarnessLifecycleCounters.suite = 0;
+}
+
+export function readB6HarnessLifecycleCounters() {
+  return Object.freeze({
+    prepare: b6HarnessLifecycleCounters.prepare,
+    start: b6HarnessLifecycleCounters.start,
+    client: b6HarnessLifecycleCounters.client,
+    schema: b6HarnessLifecycleCounters.schema,
+    suite: b6HarnessLifecycleCounters.suite,
+  });
+}
+
+export const B6_FUTURE_OWNED_ROUTE_STEPS = Object.freeze([
+  'NONCONSUMING_ADMISSION',
+  'DURABLE_CONSUME',
+  'TICKET',
+  'EXACT_PATH_AND_PURPOSE',
+  'LIVE_ELIGIBILITY',
+  'PREPARE',
+  'START',
+  'OWNED_CLIENT',
+  'SCHEMA_BOOTSTRAP',
+  'SESSION',
+  'SUITE_EXECUTOR',
+  'BIND_RELEASE_BOUNDARY',
+  'CLIENT_CLOSE',
+  'STOP',
+  'CLEANUP',
+  'AGGREGATE',
+  'SANITIZE',
+]);
+
+async function b6CloseLifecycle(controller, client) {
+  let clientEndValidated = false;
+  let stopValidated = false;
+  let cleanupValidated = false;
+  if (client != null) {
+    try {
+      const ended = await endOwnedClusterClient(client);
+      clientEndValidated = isValidatedSuccessfulOwnedClientEnd(ended) === true;
+    } catch {
+      clientEndValidated = false;
+    }
+  }
+  try {
+    const stopped = await controller.stop();
+    stopValidated = stopped?.ok === true;
+  } catch {
+    stopValidated = false;
+  }
+  try {
+    const cleaned = await controller.cleanup();
+    cleanupValidated = cleaned?.ok === true;
+  } catch {
+    cleanupValidated = false;
+  }
+  return Object.freeze({
+    source: 'LIFECYCLE_OWNER',
+    clientEndValidated,
+    stopValidated,
+    cleanupValidated,
+  });
+}
+
+/**
+ * Single B6 lifecycle owner.
+ * Closed governance returns before prepare, start, client, schema, and suite.
+ * The same production sequence is reachable for an inert contract probe that
+ * cannot set caller-controlled SQL authorization.
+ */
+function b6RouteCounts() {
+  return Object.freeze({
+    prepareInvocationCount: b6HarnessLifecycleCounters.prepare,
+    startInvocationCount: b6HarnessLifecycleCounters.start,
+    clientInvocationCount: b6HarnessLifecycleCounters.client,
+    schemaInvocationCount: b6HarnessLifecycleCounters.schema,
+    suiteInvocationCount: b6HarnessLifecycleCounters.suite,
+  });
+}
+
+function b6PublicReasons(reasons) {
+  const safe = (Array.isArray(reasons) ? reasons : []).filter(
+    (item) => typeof item === 'string' && /^[A-Z0-9_.:-]{1,96}$/.test(item),
+  );
+  return Object.freeze(safe.length > 0 ? safe : ['DENY_UNSAFE_REASON_REDACTED']);
+}
+
+function b6RouteResult(fields) {
+  return Object.freeze({
+    futureRouteImplemented: true,
+    futureRouteSteps: B6_FUTURE_OWNED_ROUTE_STEPS,
+    client: null,
+    postgresActions: Number.isSafeInteger(fields.postgresActions) ? fields.postgresActions : 0,
+    dbActions: Number.isSafeInteger(fields.dbActions) ? fields.dbActions : 0,
+    sqlProven: false,
+    authenticLiveAcceptance: false,
+    ...fields,
+    reasons: fields.reasons == null ? undefined : b6PublicReasons(fields.reasons),
+    ...b6RouteCounts(),
+  });
+}
+
+export async function runB6InertProductionShapedRoute(input = {}) {
+  if (input.authorizesRealSql === true || input.authorizeLive === true || input.authorizesRealSql === 'true') {
+    return b6RouteResult({
+      ok: false,
+      decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(['CALLER_SQL_FLAG_FORBIDDEN']),
+      liveEligible: false,
+    });
+  }
+  if (OPS_PILOT_B6_LIVE_ELIGIBILITY === true) {
+    return b6RouteResult({
+      ok: false,
+      decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(['INERT_ROUTE_REFUSED_WHILE_ELIGIBILITY_OPEN']),
+      liveEligible: true,
+    });
+  }
+  if (typeof input.spawnSyncFn !== 'function' || typeof input.inertClientFactory !== 'function') {
+    return b6RouteResult({
+      ok: false,
+      decision: OPS_PILOT_HARNESS_DECISIONS.DENY_INVALID_CONFIG,
+      reasons: Object.freeze(['INERT_DEPENDENCIES_REQUIRED']),
+      liveEligible: false,
+    });
+  }
+  return executeB6OwnedLifecycle(input, 'INERT');
+}
+
+async function executeB6OwnedLifecycle(input, mode) {
+  const purpose = input.purpose || OPS_PILOT_B6_CAPABILITY_PURPOSE;
+  const admitted = resolveOwnerRunnerSuiteAdmission(input.suitePath, { purpose });
+  if (!admitted.ok || admitted.b6PurposeScopedRoute !== true) {
+    return b6RouteResult({
+      ok: false,
+      decision: admitted.decision || OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION,
+      reasons: Object.freeze(admitted.reasons || ['B6_ROUTE_DENIED']),
+      liveEligible: false,
+    });
+  }
+  const stages = [];
+  const clock = createHarnessOwnedClock();
+  const observedHead = observeCanonicalRepositoryHeadSha({});
+  if (!observedHead.ok || !/^[0-9a-f]{40}$/.test(String(observedHead.headSha || ''))) {
+    return b6RouteResult({
+      ok: false,
+      decision: observedHead.decision || OPS_PILOT_HARNESS_DECISIONS.DENY_GIT_HEAD_OBSERVATION,
+      reasons: Object.freeze([...(observedHead.reasons || ['GIT_HEAD_REQUIRED'])]),
+      stages: Object.freeze(stages),
+      liveEligible: false,
+      headShaSource: 'UNOBSERVED',
+      authorizesRealSql: false,
+      realSqlBootstrapInvoked: false,
+      inertRealSqlAuthorityMints: 0,
+      authenticLiveAcceptance: false,
+    });
+  }
+  const headSha = observedHead.headSha;
+  let ticket;
+  if (mode === 'LIVE') {
+    const verifierMod = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
+    const verified = input.verifiedCapability;
+    const attached = verifierMod.getAttachedGenuineB6Provenance(verified);
+    if (verifierMod.isVerifierIssuedCapabilityProvenance(verified) !== true || attached == null) {
+      return b6RouteResult({
+        ok: false,
+        decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+        reasons: Object.freeze(['LIVE_TICKET_REQUIRES_VERIFIER_ISSUED_CAPABILITY']),
+        liveEligible: true,
+        authorizesRealSql: false,
+        realSqlBootstrapInvoked: false,
+        inertRealSqlAuthorityMints: 0,
+        headShaSource: 'CANONICAL_GIT',
+        repositoryHeadSha: headSha,
+      });
+    }
+    const ticketResult = createLiveCapabilityGatedOneShotTicket({
+      proofClass: 'LIVE_CAPABILITY_GATED_ONESHOT_TICKET',
+      verifiedCapability: verified,
+      suitePath: admitted.suitePath,
+      purpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,
+      capabilityPurpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,
+      requireOwnerInstalledTrust: true,
+      ttlMs: 60000,
+    }, { clock });
+    if (!ticketResult || ticketResult.ok !== true || !ticketResult.ticket) {
+      return b6RouteResult({
+        ok: false,
+        decision: ticketResult?.decision || OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+        reasons: Object.freeze(ticketResult?.reasons || ['LIVE_B6_TICKET_DENIED']),
+        liveEligible: true,
+      });
+    }
+    ticket = ticketResult.ticket;
+  } else {
+    ticket = createInertOfflineOneShotTicketForTests({
+      proofClass: 'TEST_ONLY_INERT_ONESHOT_TICKET',
+      explicitNonProd: true,
+      purpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,
+      suitePath: admitted.suitePath,
+      ttlMs: 60000,
+    }, { clock });
+  }
+  const controller = createDisposableOpsPilotClusterController({
+    explicitNonProd: true,
+    ownerOneShotTicket: ticket,
+    clock,
+    spawnSyncFn: input.spawnSyncFn,
+    inertClientFactory: input.inertClientFactory,
+    stopFn: input.stopFn,
+    inspectFn: input.inspectFn,
+  }, { NODE_ENV: 'test' });
+  if (!controller || controller.ok === false || typeof controller.prepare !== 'function') {
+    return b6RouteResult({
+      ok: false,
+      decision: controller?.decision || OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(controller?.reasons || ['CONTROLLER_DENIED']),
+      stages: Object.freeze(stages),
+      liveEligible: false,
+    });
+  }
+  let postgresActions = 0;
+  let outcome = {
+    ok: false,
+    decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+    reasons: Object.freeze(['LIFECYCLE_FAILED_CLOSED']),
+    liveEligible: false,
+  };
+  let clientEndValidated = false;
+  let stopValidated = false;
+  let cleanupValidated = false;
+  try {
+    b6HarnessLifecycleCounters.prepare += 1;
+    stages.push('PREPARE');
+    const prepared = await controller.prepare();
+    if (!prepared || prepared.ok !== true) {
+      outcome = {
+        ok: false,
+        decision: prepared?.decision || OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+        reasons: Object.freeze(prepared?.reasons || ['PREPARE_DENIED']),
+        liveEligible: mode === 'LIVE',
+      };
+    } else {
+      b6HarnessLifecycleCounters.start += 1;
+      stages.push('START');
+      const started = await controller.start();
+      postgresActions += started?.postgresActions || 0;
+      if (!started || started.ok !== true) {
+        outcome = {
+          ok: false,
+          decision: started?.decision || OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+          reasons: Object.freeze(started?.reasons || ['START_DENIED']),
+          liveEligible: mode === 'LIVE',
+        };
+      } else {
+        b6HarnessLifecycleCounters.client += 1;
+        stages.push('ADMIN_CLIENT_POSTGRES');
+        const adminResult = await controller.createOwnedClusterClient({ database: 'postgres' });
+        if (!adminResult || adminResult.ok !== true || !adminResult.client) {
+          outcome = {
+            ok: false,
+            decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+            reasons: Object.freeze(adminResult?.reasons || ['ADMIN_CLIENT_DENIED']),
+            liveEligible: false,
+          };
+        } else {
+          outcome = await continueB6OwnedBootstrap({
+            mode,
+            controller,
+            ticket,
+            admitted,
+            headSha,
+            adminClient: adminResult.client,
+            stages,
+            provenance: input.provenance || null,
+            plan: input.plan || null,
+          });
+        }
+      }
+    }
+  } catch {
+    outcome = {
+      ok: false,
+      decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(['LIFECYCLE_THREW_FAIL_CLOSED']),
+      liveEligible: false,
+    };
+  } finally {
+    stages.push('CLOSE_STOP_CLEANUP');
+    try {
+      const ended = await endAllRegisteredOwnedClientsForController(controller);
+      clientEndValidated = ended?.ok === true && ended.allVerifiedClosed === true;
+    } catch {
+      clientEndValidated = false;
+    }
+    try {
+      const stopped = await controller.stop();
+      stopValidated = stopped?.ok === true;
+    } catch {
+      stopValidated = false;
+    }
+    try {
+      const cleaned = await controller.cleanup();
+      cleanupValidated = cleaned?.ok === true;
+    } catch {
+      cleanupValidated = false;
+    }
+  }
+  const followUp = controller ? b6LiveGraphFollowUp.get(controller) : null;
+  if (controller && followUp) b6LiveGraphFollowUp.delete(controller);
+  const pendingSqlPhase = outcome && outcome.pendingSqlPhase
+    ? outcome.pendingSqlPhase
+    : (followUp && followUp.pendingSqlPhase);
+  if (pendingSqlPhase && followUp && followUp.harnessCtx) {
+    const suite = await import('./b6OwnerAuthorizedDisposableMutationRuntime.js');
+    const evidenceMod = await import('./sanitizedOperationalEvidence.js');
+    const receipt = suite.issueOwnedLifecycleReceipt({
+      source: 'LIFECYCLE_OWNER',
+      clientEndValidated,
+      stopValidated,
+      cleanupValidated,
+      attemptId: String(followUp.attemptId || ''),
+      sessionRef: String(followUp.sessionRef || ''),
+      operationPlanSha256: String(followUp.operationPlanSha256 || ''),
+    }, followUp.harnessCtx);
+    const lifecycle = suite.consumePrivateLifecycleReceipt(receipt);
+    const aggregate = suite.finalizeB6AuthenticAggregate(pendingSqlPhase, lifecycle);
+    const sanitized = evidenceMod.sanitizeRunnerSuccessResult({
+      ok: aggregate?.authenticLiveAcceptance === true,
+      decision: aggregate?.decision || 'DENY',
+      acceptanceClass: aggregate?.acceptanceClass,
+      authenticLiveAcceptance: aggregate?.authenticLiveAcceptance === true,
+      testOnly: false,
+    });
+    const rest = { ...(outcome || {}) };
+    delete rest.pendingSqlPhase;
+    outcome = {
+      ...rest,
+      reasons: Object.freeze(aggregate?.reasons || rest.reasons || ['LIVE_GRAPH_DENIED']),
+      authenticLiveAcceptance: aggregate?.authenticLiveAcceptance === true,
+      acceptanceClass: aggregate?.authenticLiveAcceptance === true
+        ? 'AUTHENTIC_LIVE_ACCEPTANCE'
+        : (aggregate?.acceptanceClass || 'STRUCTURAL_CONTRACT_VALIDATION'),
+      aggregate,
+      sanitized,
+      ok: aggregate?.authenticLiveAcceptance === true,
+    };
+  } else if (outcome && Object.prototype.hasOwnProperty.call(outcome, 'pendingSqlPhase')) {
+    const rest = { ...outcome };
+    delete rest.pendingSqlPhase;
+    outcome = {
+      ...rest,
+      authenticLiveAcceptance: false,
+      ok: false,
+    };
+  }
+  return b6RouteResult({
+    ...outcome,
+    stages: Object.freeze([...stages]),
+    postgresActions,
+    dbActions: 0,
+    lifecycleObservation: Object.freeze({
+      source: 'LIFECYCLE_OWNER',
+      producer: 'BOUNDARY_OR_LIFECYCLE',
+      clientEndValidated,
+      stopValidated,
+      cleanupValidated,
+    }),
+    B6_REAL_SUITE_EXECUTED: 'NO',
+    B6_REAL_SQL_PROVEN: 'NO',
+    AUTHENTIC_LIVE_AGGREGATE_PASS_OBSERVED: 'NO',
+    headShaSource: 'CANONICAL_GIT',
+    repositoryHeadSha: headSha,
+    authorizesRealSql: outcome.authorizesRealSql === true,
+    realSqlBootstrapInvoked: outcome.realSqlBootstrapInvoked === true,
+    inertRealSqlAuthorityMints: Number.isSafeInteger(outcome.inertRealSqlAuthorityMints)
+      ? outcome.inertRealSqlAuthorityMints
+      : 0,
+    acceptanceClass: outcome.acceptanceClass || 'STRUCTURAL_CONTRACT_VALIDATION',
+    stageTrace: outcome.stageTrace || null,
+    ok: outcome.ok === true && clientEndValidated === true && stopValidated === true && cleanupValidated === true,
+  });
+}
+
+
+function createHarnessOwnedClock() {
+  let last = Date.now();
+  return {
+    now() {
+      const next = Date.now();
+      if (next > last) last = next;
+      return last;
+    },
+  };
+}
+
+const B6_INERT_STAGE_TRACE = Object.freeze([
+  '01_ADMIT_SUITE',
+  '02_INERT_TICKET',
+  '03_OBSERVE_HEAD',
+  '04_PREPARE',
+  '05_START',
+  '06_ADMIN_CLIENT',
+  '07_INERT_PREAMBLE',
+  '08_DLP_PROOF_CLIENT',
+  '09_INERT_APPLY_SCHEMAS',
+  '10_REAL_SQL_AUTHORITY_FALSE',
+  '11_SESSION_SEAM',
+  '12_SIGNED_PLAN_EXECUTOR',
+  '13_BIND',
+  '14_RELEASE',
+  '15_RECONCILE_IDENTITIES',
+  '16_SESSION_INVALIDATION',
+  '17_CLIENT_END',
+  '18_STOP',
+  '19_CLEANUP',
+  '20_STRUCTURAL_AGGREGATE',
+  '21_NEGATIVE_BOUNDARIES',
+]);
+
+async function buildInertStructuralPlan(headSha) {
+  const verifierMod = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
+  const planMod = await import('./b6OperationPlan.js');
+  const governance = verifierMod.readActualB6Rule02Governance();
+  if (!governance.ok) {
+    return { ok: false, reasons: governance.reasons || ['RULE02_UNREADABLE'] };
+  }
+  return planMod.validateB6OperationPlan({
+    schemaVersion: 'B6_OPERATION_PLAN_V1',
+    repositoryId: verifierMod.S2_OWNER_CAPABILITY_REPOSITORY_ID,
+    canonicalMainSha: headSha,
+    governanceRevision: governance.governanceRevision,
+    rule02Blob: governance.blob,
+    rule02Digest: governance.digest,
+    suitePath: OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH,
+    venue: OPS_PILOT_LIVE_VENUE,
+    attemptId: `inert-${headSha.slice(0, 12)}`,
+    syntheticLabPrincipalId: 'b6-inert-principal',
+    taskScope: ['b6-inert-task'],
+    resourceScope: ['b6-inert-resource'],
+    permittedOperations: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
+    maxOperationCount: 2,
+    allowedOrdering: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
+    leaseIdempotencyBindingRules: {
+      failedAttemptsConsumeBudget: true,
+      fencingEpochDistinctFromObservedVersion: true,
+      releaseExpectedVersionSource: 'OBSERVED_LEASE_VERSION',
+      bindAndReleaseUseDistinctTransactions: true,
+      idempotencyBindsTaskActorResourceLease: true,
+    },
+    exp: Date.now() + 600000,
+    expectedNegativeBoundaries: [{
+      scenarioId: 'DENY_WRONG_PRINCIPAL',
+      consumesAttempt: true,
+      authorization: 'INCLUDED_IN_GRANT_BUDGET',
+    }],
+    workerMcpProductionAuthority: 'DENY',
+  });
+}
+
+async function inertB6BootstrapAdapter(spec) {
+  b6HarnessLifecycleCounters.schema += 1;
+  spec.stages.push('PREAMBLE_ONLY');
+  b6HarnessLifecycleCounters.client += 1;
+  spec.stages.push('DLP_PROOF_CLIENT');
+  const dlpResult = await spec.controller.createOwnedClusterClient({ database: 'dlp_proof' });
+  if (!dlpResult?.ok || !dlpResult.client) {
+    return {
+      ok: false,
+      decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(dlpResult?.reasons || ['DLP_PROOF_CLIENT_DENIED']),
+      liveEligible: false,
+      authorizesRealSql: false,
+      realSqlBootstrapInvoked: false,
+      inertRealSqlAuthorityMints: 0,
+      schemaBootstrapObserved: true,
+    };
+  }
+  b6HarnessLifecycleCounters.schema += 1;
+  spec.stages.push('APPLY_SCHEMAS');
+  spec.stages.push('SESSION');
+  const validated = await buildInertStructuralPlan(spec.headSha);
+  if (!validated.ok) {
+    return {
+      ok: false,
+      decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(validated.reasons || ['INERT_PLAN_DENIED']),
+      liveEligible: false,
+      authorizesRealSql: false,
+      realSqlBootstrapInvoked: false,
+      inertRealSqlAuthorityMints: 0,
+      schemaBootstrapObserved: true,
+    };
+  }
+  spec.stages.push('SUITE_EXECUTOR');
+  const suite = await import('./b6OwnerAuthorizedDisposableMutationRuntime.js');
+  const structural = await suite.executeSignedPlanStructuralRoute({
+    plan: validated.plan,
+    seamKey: `inert-${randomBytes(8).toString('hex')}`,
+  });
+  if (!structural || structural.ok !== true) {
+    return {
+      ok: false,
+      decision: structural?.decision || OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(structural?.reasons || ['STRUCTURAL_EXECUTOR_DENIED']),
+      liveEligible: false,
+      authorizesRealSql: false,
+      realSqlBootstrapInvoked: false,
+      inertRealSqlAuthorityMints: 0,
+      schemaBootstrapObserved: true,
+    };
+  }
+  const observedEvents = Array.isArray(structural.observedStageEvents) ? structural.observedStageEvents : [];
+  for (const event of observedEvents) {
+    if (event && event.executed === true && (event.stage === 'BIND' || event.stage === 'RELEASE')) {
+      spec.stages.push(event.stage);
+    }
+  }
+  spec.stages.push('TEARDOWN');
+  spec.stages.push('STRUCTURAL_AGGREGATE');
+  return {
+    ok: true,
+    decision: 'ALLOW_STRUCTURAL',
+    reasons: Object.freeze(['INERT_STRUCTURAL_AGGREGATE']),
+    liveEligible: false,
+    inertContract: true,
+    schemaBootstrapObserved: true,
+    authorizesRealSql: false,
+    realSqlBootstrapInvoked: false,
+    inertRealSqlAuthorityMints: 0,
+    acceptanceClass: 'STRUCTURAL_CONTRACT_VALIDATION',
+    authenticLiveAcceptance: false,
+    stageTrace: B6_INERT_STAGE_TRACE,
+    stageTraceClass: 'EXPECTED_CONTRACT_SEQUENCE_NON_EXECUTION',
+    positiveBindReleaseClaimed: false,
+    structural,
+  };
+}
+
+function closedGraphResult(spec, fields) {
+  return {
+    ok: false,
+    decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+    liveEligible: false,
+    inertContract: false,
+    schemaBootstrapObserved: spec.schemaBootstrapObserved === true,
+    authorizesRealSql: false,
+    realSqlBootstrapInvoked: spec.realSqlBootstrapInvoked === true,
+    inertRealSqlAuthorityMints: 0,
+    authenticLiveAcceptance: false,
+    acceptanceClass: 'STRUCTURAL_CONTRACT_VALIDATION',
+    positiveBindReleaseClaimed: false,
+    ...fields,
+  };
+}
+
+async function evaluateB6ConnectedLiveGraph(spec) {
+  const stages = Array.isArray(spec?.stages) ? spec.stages : [];
+  if (!spec || connectedGraphContexts.has(spec.harnessInvocationContext) !== true) {
+    return closedGraphResult(spec || {}, {
+      reasons: Object.freeze([
+        'HARNESS_INVOCATION_CONTEXT_REQUIRED',
+        'CONNECTED_GRAPH_NOT_PUBLIC',
+      ]),
+      observedStageEvents: Object.freeze([]),
+      stagesObserved: Object.freeze([...stages]),
+      authenticLiveAcceptance: false,
+      acceptanceClass: 'STRUCTURAL_CONTRACT_VALIDATION',
+    });
+  }
+  const verifierMod = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
+  const sessionMod = await import('./b6AuthorizedLabSession.js');
+  const suite = await import('./b6OwnerAuthorizedDisposableMutationRuntime.js');
+  const evidenceMod = await import('./sanitizedOperationalEvidence.js');
+  stages.push('PROVENANCE_CHECK');
+  if (verifierMod.isGenuineConsumedB6Provenance(spec?.provenance) !== true) {
+    return closedGraphResult(spec || {}, {
+      reasons: Object.freeze([
+        'GENUINE_CONSUMED_PROVENANCE_REQUIRED',
+        'SUITE_NOT_ENTERED',
+        'INERT_CONTRACT_IS_NOT_LIVE_PROOF',
+      ]),
+      observedStageEvents: Object.freeze([]),
+      stagesObserved: Object.freeze([...stages]),
+    });
+  }
+  stages.push('SESSION');
+  if (OPS_PILOT_B6_LIVE_ELIGIBILITY === true) {
+    const sessionResult = sessionMod.createB6AuthorizedLabSession({
+      genuineConsumedProvenance: spec.provenance,
+      plan: spec.plan,
+    });
+    if (!sessionResult || sessionResult.ok !== true || !sessionResult.session) {
+      return closedGraphResult(spec, {
+        reasons: Object.freeze([
+          ...(sessionResult?.reasons || ['SESSION_NOT_CREATED']),
+          'BIND_NOT_EXECUTED',
+          'RELEASE_NOT_EXECUTED',
+        ]),
+        observedStageEvents: Object.freeze([]),
+        stagesObserved: Object.freeze([...stages]),
+      });
+    }
+    if (!spec.ownedProofClient) {
+      return closedGraphResult(spec, {
+        reasons: Object.freeze(['OWNED_PROOF_CLIENT_REQUIRED', 'BIND_NOT_EXECUTED', 'RELEASE_NOT_EXECUTED']),
+        observedStageEvents: Object.freeze([]),
+        stagesObserved: Object.freeze([...stages]),
+        liveEligible: true,
+      });
+    }
+    if (spec.client != null && spec.client !== spec.ownedProofClient) {
+      return closedGraphResult(spec, {
+        reasons: Object.freeze(['FOREIGN_CLIENT_DENIED']),
+        observedStageEvents: Object.freeze([]),
+        stagesObserved: Object.freeze([...stages]),
+        liveEligible: true,
+        authenticLiveAcceptance: false,
+      });
+    }
+    const plan = spec.plan;
+    if (
+      !plan
+      || typeof plan.syntheticLabPrincipalId !== 'string'
+      || !Array.isArray(plan.taskScope)
+      || typeof plan.taskScope[0] !== 'string'
+      || !Array.isArray(plan.resourceScope)
+      || typeof plan.resourceScope[0] !== 'string'
+    ) {
+      return closedGraphResult(spec, {
+        reasons: Object.freeze(['SIGNED_PLAN_FIELDS_REQUIRED']),
+        observedStageEvents: Object.freeze([]),
+        stagesObserved: Object.freeze([...stages]),
+        liveEligible: true,
+      });
+    }
+    const attemptId = String(plan.attemptId || sessionResult.observation?.attemptId || '');
+    const sessionRef = String(sessionResult.observation?.jtiSha256 || '');
+    const operationPlanSha256 = String(sessionResult.observation?.operationPlanSha256 || '');
+    const suitePath = String(spec.admitted?.suitePath || suite.B6_SUITE_PATH);
+    const grantId = String(
+      sessionResult.observation?.grantId
+      || sessionResult.observation?.capabilityId
+      || sessionResult.observation?.jtiSha256
+      || 'grant',
+    );
+    const sessionId = String(sessionResult.observation?.sessionId || sessionResult.observation?.jtiSha256 || '');
+    const lifecycleId = String(spec.lifecycleId || `life-${randomBytes(8).toString('hex')}`);
+    const controllerId = ensureB6ControllerId(spec.controller);
+    const brandBinding = {
+      controllerId: String(controllerId || ''),
+      attemptId,
+      suitePath,
+      grantId,
+      sessionId,
+      lifecycleId,
+    };
+    brandB6OwnedClient(sessionResult.session, spec.ownedProofClient, brandBinding);
+    if (isB6PrivatelyOwnedClient(spec.ownedProofClient, brandBinding) !== true) {
+      return closedGraphResult(spec, {
+        reasons: Object.freeze(['OWNED_CLIENT_BRAND_MISMATCH']),
+        observedStageEvents: Object.freeze([]),
+        stagesObserved: Object.freeze([...stages]),
+        liveEligible: true,
+      });
+    }
+    if (spec.foreignClient != null && isB6PrivatelyOwnedClient(spec.foreignClient, brandBinding) !== true) {
+      return closedGraphResult(spec, {
+        reasons: Object.freeze(['FOREIGN_CLIENT_DENIED']),
+        observedStageEvents: Object.freeze([]),
+        stagesObserved: Object.freeze([...stages]),
+        liveEligible: true,
+      });
+    }
+    const produced = suite.createHarnessBoundProducerContracts({
+      provenance: spec.provenance,
+      session: sessionResult.session,
+    }, spec.harnessInvocationContext);
+    if (!produced || produced.ok !== true || !produced.producerContracts) {
+      return closedGraphResult(spec, {
+        reasons: Object.freeze([...(produced?.reasons || ['PRODUCER_CONTRACTS_UNBOUND'])]),
+        observedStageEvents: Object.freeze([]),
+        stagesObserved: Object.freeze([...stages]),
+        liveEligible: true,
+      });
+    }
+    stages.push('SUITE_EXECUTOR');
+    const bindRequest = {
+      principalId: plan.syntheticLabPrincipalId,
+      taskId: plan.taskScope[0],
+      resourceId: plan.resourceScope[0],
+    };
+    const releaseRequest = {
+      principalId: plan.syntheticLabPrincipalId,
+      taskId: plan.taskScope[0],
+      resourceId: plan.resourceScope[0],
+    };
+    const sqlPhase = await suite.executeB6PositiveSqlProof({
+      b6LiveEligibility: true,
+      purpose: suite.B6_SUITE_PURPOSE,
+      suitePath: suite.B6_SUITE_PATH,
+      provenance: spec.provenance,
+      session: sessionResult.session,
+      operationPlanSha256,
+      bindRequest,
+      releaseRequest,
+      producerContracts: produced.producerContracts,
+    });
+    sessionMod.captureB6TerminalEvidenceSnapshot(sessionResult.session);
+    if (sessionMod.isLiveB6AuthorizedLabSession(sessionResult.session)) {
+      sessionMod.invalidateB6AuthorizedLabSession(sessionResult.session, 'SQL_PHASE_COMPLETE');
+    }
+    const pendingSqlPhase = sqlPhase && sqlPhase.ok === true ? sqlPhase : null;
+    if (pendingSqlPhase && spec.controller) {
+      b6LiveGraphFollowUp.set(spec.controller, {
+        pendingSqlPhase,
+        attemptId,
+        sessionRef,
+        operationPlanSha256,
+        harnessCtx: spec.harnessInvocationContext,
+      });
+    }
+    return closedGraphResult(spec, {
+      ok: false,
+      reasons: Object.freeze(sqlPhase?.reasons || ['SQL_PHASE_PENDING_TEARDOWN']),
+      authenticLiveAcceptance: false,
+      acceptanceClass: pendingSqlPhase ? 'SQL_PHASE_ACCEPTANCE' : 'STRUCTURAL_CONTRACT_VALIDATION',
+      pendingSqlPhase,
+      attemptId,
+      sessionRef,
+      operationPlanSha256,
+      stagesObserved: Object.freeze([...stages]),
+      liveEligible: true,
+    });
+  }
+  const validated = await buildInertStructuralPlan(spec.headSha || '');
+  if (!validated || validated.ok !== true || !validated.plan) {
+    return closedGraphResult(spec, {
+      reasons: Object.freeze([...(validated?.reasons || ['INERT_PLAN_DENIED']), 'BIND_NOT_EXECUTED', 'RELEASE_NOT_EXECUTED']),
+      observedStageEvents: Object.freeze([]),
+      stagesObserved: Object.freeze([...stages]),
+    });
+  }
+  stages.push('SUITE_EXECUTOR');
+  const structural = await suite.executeSignedPlanStructuralRoute({
+    plan: validated.plan,
+    seamKey: `closed-eligibility-${randomBytes(8).toString('hex')}`,
+  });
+  const events = Array.isArray(structural?.observedStageEvents) ? structural.observedStageEvents : [];
+  for (const event of events) {
+    if (event && event.executed === true && (event.stage === 'BIND' || event.stage === 'RELEASE' || event.stage === 'RECONCILIATION')) {
+      stages.push(event.stage);
+    }
+  }
+  const sanitized = evidenceMod.sanitizeRunnerSuccessResult({
+    ok: false,
+    decision: 'DENY',
+    acceptanceClass: 'STRUCTURAL_CONTRACT_VALIDATION',
+    authenticLiveAcceptance: false,
+    testOnly: true,
+  });
+  stages.push('SANITIZED_EVIDENCE');
+  return closedGraphResult(spec, {
+    reasons: Object.freeze([
+      'LIVE_ELIGIBILITY_CLOSED',
+      'CONNECTED_GRAPH_OBSERVED',
+      'AUTHENTIC_LIVE_NOT_CLAIMED',
+    ]),
+    observedStageEvents: Object.freeze(events),
+    structural,
+    sanitized,
+    stagesObserved: Object.freeze([...stages]),
+  });
+}
+
+async function continueLiveAfterSchemas(spec) {
+  spec.schemaBootstrapObserved = true;
+  spec.realSqlBootstrapInvoked = true;
+  spec.harnessInvocationContext = issueConnectedGraphContext();
+  return evaluateB6ConnectedLiveGraph(spec);
+}
+
+async function continueB6OwnedBootstrap(spec) {
+  const authorityResult = createLiveSuiteExecutionAuthority({
+    proofClass: LIVE_SUITE_EXECUTION_AUTHORITY_PROOF_CLASS,
+    ownedController: spec.controller,
+    ownerOneShotTicket: spec.ticket,
+    suitePath: spec.admitted.suitePath,
+    purpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,
+    repositoryHeadSha: spec.headSha,
+    b6AuthorityToken: spec.mode === 'LIVE' ? B6_LIVE_AUTHORITY_TOKEN : B6_INERT_AUTHORITY_TOKEN,
+  });
+  if (!authorityResult.ok) {
+    return {
+      ok: false,
+      decision: authorityResult.decision || OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze([...(authorityResult.reasons || []), 'BOOTSTRAP_NOT_ENTERED_WITHOUT_B6_AUTHORITY']),
+      liveEligible: false,
+      authorizesRealSql: false,
+      realSqlBootstrapInvoked: false,
+      inertRealSqlAuthorityMints: 0,
+    };
+  }
+  if (spec.mode === 'INERT' || authorityResult.authority?.authorizesRealSql !== true) {
+    if (authorityResult.authority?.authorizesRealSql === true) {
+      return {
+        ok: false,
+        decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+        reasons: Object.freeze(['INERT_REAL_SQL_AUTHORITY_FORBIDDEN']),
+        liveEligible: false,
+        authorizesRealSql: true,
+        realSqlBootstrapInvoked: false,
+        inertRealSqlAuthorityMints: 1,
+      };
+    }
+    if (spec.mode === 'INERT') {
+      return inertB6BootstrapAdapter(spec);
+    }
+    return {
+      ok: false,
+      decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(['LIVE_ADAPTER_REAL_SQL_AUTHORITY_REQUIRED']),
+      liveEligible: false,
+      authorizesRealSql: false,
+      realSqlBootstrapInvoked: false,
+      inertRealSqlAuthorityMints: 0,
+    };
+  }
+  const bootstrapMod = await import('./disposableOpsPilotSchemaBootstrap.js');
+  b6HarnessLifecycleCounters.schema += 1;
+  spec.stages.push('PREAMBLE_ONLY');
+  let preamble;
+  try {
+    preamble = await bootstrapMod.applyDisposableOpsPilotSchemaBootstrap({
+      phase: 'PREAMBLE_ONLY',
+      clusterClient: spec.adminClient,
+      suitePath: spec.admitted.suitePath,
+      repositoryHeadSha: spec.headSha,
+      authorizesRealSql: authorityResult.authority.authorizesRealSql === true,
+      liveExecutionAuthority: authorityResult.authority,
+    });
+  } catch {
+    return {
+      ok: false,
+      decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(['PREAMBLE_THREW_FAIL_CLOSED']),
+      liveEligible: false,
+      inertContract: spec.mode === 'INERT',
+      schemaBootstrapObserved: true,
+    };
+  }
+  if (!preamble || preamble.ok !== true) {
+    return {
+      ok: false,
+      decision: preamble?.decision || OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(preamble?.reasons || ['PREAMBLE_DENIED']),
+      liveEligible: false,
+      inertContract: spec.mode === 'INERT',
+      schemaBootstrapObserved: true,
+    };
+  }
+  b6HarnessLifecycleCounters.client += 1;
+  spec.stages.push('DLP_PROOF_CLIENT');
+  const dlpResult = await spec.controller.createOwnedClusterClient({ database: 'dlp_proof' });
+  if (!dlpResult?.ok || !dlpResult.client) {
+    return {
+      ok: false,
+      decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(dlpResult?.reasons || ['DLP_PROOF_CLIENT_DENIED']),
+      liveEligible: false,
+      schemaBootstrapObserved: true,
+    };
+  }
+  spec.ownedProofClient = dlpResult.client;
+  spec.controller = spec.controller;
+  if (spec.controller && spec.ticket && !b6ControllerIds.get(spec.controller)) {
+    bindTicketController(spec.controller, spec.ticket);
+  }
+  ensureB6ControllerId(spec.controller);
+  b6HarnessLifecycleCounters.schema += 1;
+  spec.stages.push('APPLY_SCHEMAS');
+  let applied;
+  try {
+    applied = await bootstrapMod.applyDisposableOpsPilotSchemaBootstrap({
+      phase: 'APPLY_SCHEMAS',
+      clusterClient: spec.adminClient,
+      dlpProofClient: dlpResult.client,
+      suitePath: spec.admitted.suitePath,
+      repositoryHeadSha: spec.headSha,
+      authorizesRealSql: authorityResult.authority.authorizesRealSql === true,
+      liveExecutionAuthority: authorityResult.authority,
+    });
+  } catch {
+    return {
+      ok: false,
+      decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(['APPLY_SCHEMAS_THREW_FAIL_CLOSED']),
+      liveEligible: false,
+      inertContract: spec.mode === 'INERT',
+      schemaBootstrapObserved: true,
+    };
+  }
+  if (!applied || applied.ok !== true) {
+    return {
+      ok: false,
+      decision: applied?.decision || OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(applied?.reasons || ['APPLY_SCHEMAS_DENIED']),
+      liveEligible: false,
+      inertContract: spec.mode === 'INERT',
+      schemaBootstrapObserved: true,
+    };
+  }
+  return continueLiveAfterSchemas(spec);
+}
+
+export async function runB6HarnessOwnedRoute(input = {}) {
+  const purpose = input && (input.purpose || input.capabilityPurpose) || null;
+  const admitted = resolveOwnerRunnerSuiteAdmission(input && input.suitePath, { purpose });
+  if (!admitted.ok || admitted.b6PurposeScopedRoute !== true) {
+    return b6RouteResult({
+      ok: false,
+      decision: admitted.decision || OPS_PILOT_HARNESS_DECISIONS.DENY_UNAPPROVED_TEST_ACTION,
+      reasons: Object.freeze(admitted.reasons || ['B6_ROUTE_DENIED']),
+      liveEligible: false,
+    });
+  }
+  const eligibility = assertB6LiveExecutionEligibility();
+  if (!eligibility.ok) {
+    return b6RouteResult({
+      ok: false,
+      decision: eligibility.decision || OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(eligibility.reasons || ['B6_LIVE_ELIGIBILITY_CLOSED']),
+      liveEligible: false,
+      invoked: false,
+    });
+  }
+  const { isGenuineConsumedB6Provenance } = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
+  if (isGenuineConsumedB6Provenance(input.provenance) !== true || !input.plan) {
+    return b6RouteResult({
+      ok: false,
+      decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze(['GENUINE_CONSUMED_PROVENANCE_REQUIRED', 'LIFECYCLE_NOT_STARTED']),
+      liveEligible: true,
+    });
+  }
+  return executeB6OwnedLifecycle({
+    ...input,
+    purpose,
+    suitePath: admitted.suitePath,
+    verifiedCapability: input.verifiedCapability || input.capabilityVerification || null,
+  }, 'LIVE');
 }
 
 // Keep realpathSync referenced for future containment hardening without using it at import.
