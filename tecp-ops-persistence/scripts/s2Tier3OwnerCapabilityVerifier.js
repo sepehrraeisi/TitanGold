@@ -620,6 +620,7 @@ export function verifyS2Tier3OwnerCapabilityArtifact(token, expectation = {}, de
       claims,
       expectation,
       nowMs,
+      clock,
       revocation,
     });
     if (!pre.ok) {
@@ -648,6 +649,23 @@ export function verifyS2Tier3OwnerCapabilityArtifact(token, expectation = {}, de
       });
     }
     b6Admission = pre.admission;
+  }
+
+  const consumeNowMs = clock.nowMs();
+  if (!Number.isSafeInteger(consumeNowMs)) {
+    return deny(S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_MISSING_TRUSTED_VERIFIER_DEPS, [
+      'FRESH_CLOCK_UNAVAILABLE',
+    ]);
+  }
+  if (consumeNowMs < claims.nbf) {
+    return deny(S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_NBF_VIOLATION, [
+      'FRESH_CLOCK_NOT_YET_VALID',
+    ]);
+  }
+  if (consumeNowMs >= claims.exp) {
+    return deny(S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_EXPIRED, [
+      'FRESH_CLOCK_EXPIRED_BEFORE_CONSUME',
+    ]);
   }
 
   // Durable atomic consume only after the B6 chain above, or for legacy purposes.
@@ -1051,8 +1069,10 @@ export function readActualB6Rule02Governance() {
   } catch {
     return Object.freeze({ ok: false, reasons: Object.freeze(['RULE02_UNREADABLE']) });
   }
-  const digest = createHash('sha256').update(text, 'utf8').digest('hex');
-  const blob = createHash('sha1').update(text, 'utf8').digest('hex');
+  const bytes = Buffer.from(text, 'utf8');
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const header = Buffer.from(`blob ${bytes.length}\0`, 'utf8');
+  const blob = createHash('sha1').update(header).update(bytes).digest('hex');
   const fileYes = text.includes(B6_RULE02_ELIGIBILITY_YES);
   const fileNo = text.includes(B6_RULE02_ELIGIBILITY_NO);
   const constantOpen = OPS_PILOT_B6_LIVE_ELIGIBILITY === true;
@@ -1148,7 +1168,10 @@ export function evaluateB6PreconsumptionChain(input = {}) {
   if (!fresh.ok || fresh.digest !== governance.digest || fresh.blob !== governance.blob) {
     reasons.push('FRESHNESS_GOVERNANCE_CHANGED');
   }
-  if (!(input.nowMs < claims.exp)) reasons.push('FRESHNESS_EXPIRED');
+  const freshNowMs = input.clock && typeof input.clock.nowMs === 'function'
+    ? input.clock.nowMs()
+    : input.nowMs;
+  if (!(freshNowMs < claims.exp)) reasons.push('FRESHNESS_EXPIRED');
   if (fresh.effectiveLiveEligibility !== true || OPS_PILOT_B6_LIVE_ELIGIBILITY !== true) {
     reasons.push('B6_LIVE_ELIGIBILITY=NO');
     reasons.push('RULE02_B6_NO');

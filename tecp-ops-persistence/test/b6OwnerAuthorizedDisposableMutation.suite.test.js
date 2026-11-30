@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { OPS_PILOT_B6_LIVE_ELIGIBILITY } from '../src/disposableOpsPilotDbHarness.js';
-import { getB6SessionIdentity, isLiveB6AuthorizedLabSession } from '../src/b6AuthorizedLabSession.js';
+import { createNonAuthenticB6SessionSeam, getB6SessionIdentity, isLiveB6AuthorizedLabSession } from '../src/b6AuthorizedLabSession.js';
 import { isGenuineConsumedB6Provenance } from '../scripts/s2Tier3OwnerCapabilityVerifier.js';
 import {
   B6_ACCEPTANCE_AUTHENTIC,
@@ -17,6 +17,7 @@ import {
   B6_COMMIT_OUTCOMES,
   bindTaskClaimLeaseWithAudit,
   classifyB6IdentityReconciliation,
+  createTestOnlyB6DispatchDouble,
   releaseTaskClaimLeaseWithAudit,
 } from '../src/authorityControlledOperationalDispatchBoundary.js';
 
@@ -89,11 +90,14 @@ async function caseExactPlan(ctx) {
   return { ok: true, caseId: 'EXACT_PLAN_BINDING' };
 }
 
+const producerLatch = new WeakSet();
+
 function derivedObservation(ctx, caseId) {
-  const bag = ctx && ctx.privateObservations;
-  if (!bag || bag.producer !== 'BOUNDARY_OR_LIFECYCLE') return null;
+  if (!ctx || Object.prototype.hasOwnProperty.call(ctx, 'privateObservations')) return null;
+  const bag = ctx.producerContracts;
+  if (!bag || bag.producer !== 'BOUNDARY_OR_LIFECYCLE' || bag.callerSupplied === true) return null;
   const row = bag.cases && bag.cases[caseId];
-  if (!row || row.producer !== 'BOUNDARY_OR_LIFECYCLE') return null;
+  if (!row || row.producer !== 'BOUNDARY_OR_LIFECYCLE' || producerLatch.has(row) !== true) return null;
   return row;
 }
 
@@ -234,6 +238,13 @@ function sqlCaseRecord(caseId, canonical) {
  * executors are not entered. They are implemented for a future authorized run.
  */
 export async function executeB6PositiveSqlProof(input = {}) {
+  if (input.privateObservations != null) {
+    return deny('DENY_CALLER_SHAPED_OBSERVATION', [
+      'CALLER_PRIVATE_OBSERVATIONS_NOT_PROOF',
+      'CALLER_FIELDS_ARE_NOT_PROOF',
+      'POSITIVE_EXECUTOR_NOT_ENTERED',
+    ]);
+  }
   if (input.canonical != null || input.outerConsumptionCount != null || input.replayDenied != null || input.stopHonored != null) {
     return deny('DENY_CALLER_SHAPED_OBSERVATION', [
       'CALLER_FIELDS_ARE_NOT_PROOF',
@@ -277,12 +288,51 @@ export async function executeB6PositiveSqlProof(input = {}) {
   });
 }
 
+function taintedAggregate(value) {
+  return value?.testOnly === true
+    || value?.cloned === true
+    || value?.forged === true
+    || value?.synthetic === true
+    || value?.forgedLiveResult === true;
+}
+
 export function finalizeB6AuthenticAggregate(sqlPhase, lifecycle) {
+  if (!lifecycle || lifecycle.acceptanceKind !== B6_LIFECYCLE_ACCEPTANCE || lifecycle.ok !== true) {
+    return deny('DENY_LIFECYCLE', ['TEARDOWN_REQUIRED_BEFORE_FINAL']);
+  }
   if (!sqlPhase || sqlPhase.acceptanceClass !== 'SQL_PHASE_ACCEPTANCE' || sqlPhase.ok !== true) {
     return deny('DENY_SQL_PHASE', ['SQL_PHASE_REQUIRED']);
   }
-  if (!lifecycle || lifecycle.acceptanceKind !== B6_LIFECYCLE_ACCEPTANCE || lifecycle.ok !== true) {
-    return deny('DENY_LIFECYCLE', ['TEARDOWN_REQUIRED_BEFORE_FINAL']);
+  if (taintedAggregate(sqlPhase) || taintedAggregate(lifecycle)) {
+    return deny('DENY_FORGED_LIVE', ['FORGED_CLONED_OR_TEST_ONLY_NOT_AUTHENTIC']);
+  }
+  if (producerLatch.has(sqlPhase) !== true || producerLatch.has(lifecycle) !== true) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_FORGED_LIVE',
+      reasons: Object.freeze(['PUBLIC_LABELS_ARE_NOT_PRODUCER_PROVENANCE']),
+      acceptanceClass: B6_ACCEPTANCE_STRUCTURAL,
+      authenticLiveAcceptance: false,
+      aggregate: Object.freeze({ accepted: false, authenticLiveAcceptance: false }),
+      liveExecuted: false,
+      sqlProven: false,
+    });
+  }
+  if (OPS_PILOT_B6_LIVE_ELIGIBILITY !== true) {
+    return Object.freeze({
+      ok: true,
+      decision: 'ALLOW_STRUCTURAL',
+      reasons: Object.freeze(['OFFLINE_STRUCTURAL_CLASS_ONLY']),
+      acceptanceClass: B6_ACCEPTANCE_STRUCTURAL,
+      authenticLiveAcceptance: false,
+      aggregate: Object.freeze({
+        accepted: false,
+        authenticLiveAcceptance: false,
+        acceptanceClass: B6_ACCEPTANCE_STRUCTURAL,
+      }),
+      liveExecuted: false,
+      sqlProven: false,
+    });
   }
   const aggregate = Object.freeze({
     accepted: true,
@@ -300,6 +350,86 @@ export function finalizeB6AuthenticAggregate(sqlPhase, lifecycle) {
     aggregate,
     acceptanceClass: B6_ACCEPTANCE_AUTHENTIC,
     authenticLiveAcceptance: true,
+    liveExecuted: false,
+    sqlProven: false,
+  });
+}
+
+export async function executeSignedPlanStructuralRoute(input = {}) {
+  if (input.privateObservations != null) {
+    return deny('DENY_CALLER_SHAPED_OBSERVATION', ['CALLER_PRIVATE_OBSERVATIONS_NOT_PROOF']);
+  }
+  if (!input.plan) return deny('DENY_PLAN', ['SIGNED_PLAN_REQUIRED']);
+  const seam = createNonAuthenticB6SessionSeam(input.plan, {
+    seamKey: input.seamKey || `struct-${input.plan.attemptId}`,
+  });
+  if (!seam.ok) return deny('DENY_SESSION', seam.reasons || ['SESSION']);
+  const request = {
+    principalId: input.plan.syntheticLabPrincipalId,
+    taskId: input.plan.taskScope[0],
+    resourceId: input.plan.resourceScope[0],
+  };
+  const dbl = createTestOnlyB6DispatchDouble({});
+  let bound;
+  let released;
+  try {
+    bound = await dbl.bind(seam.session, request);
+  } catch {
+    bound = { ok: false, decision: 'DENY_BIND', authenticLiveAcceptance: false };
+  }
+  try {
+    released = await dbl.release(seam.session, request);
+  } catch {
+    released = { ok: false, decision: 'DENY_RELEASE', authenticLiveAcceptance: false };
+  }
+  const negativeSeam = createNonAuthenticB6SessionSeam(input.plan, {
+    seamKey: `${input.seamKey || input.plan.attemptId}-negative`,
+  });
+  let wrongPrincipal = { ok: false, decision: 'DENY_WRONG_PRINCIPAL' };
+  if (negativeSeam.ok) {
+    try {
+      wrongPrincipal = await dbl.bind(negativeSeam.session, {
+        principalId: 'wrong-principal',
+        taskId: request.taskId,
+        resourceId: request.resourceId,
+      });
+    } catch {
+      wrongPrincipal = { ok: false, decision: 'DENY_WRONG_PRINCIPAL' };
+    }
+  }
+  const future = evaluateB6BoundedNegative({
+    authorization: 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
+  });
+  const record = Object.freeze({
+    producer: 'BOUNDARY_OR_LIFECYCLE',
+    caseId: 'AUTHORIZED_BIND_COMMITTED',
+    acceptanceKind: B6_SQL_CASE_ACCEPTANCE,
+    authenticLiveAcceptance: false,
+    acceptanceClass: B6_ACCEPTANCE_STRUCTURAL,
+    bindDecision: bound?.decision || 'DENY',
+    releaseDecision: released?.decision || 'DENY',
+    fencingEpoch: bound?.identityObservation?.lease?.fencingEpoch ?? null,
+    observedLeaseVersion: bound?.identityObservation?.lease?.version ?? null,
+  });
+  producerLatch.add(record);
+  return Object.freeze({
+    ok: true,
+    decision: 'ALLOW_STRUCTURAL',
+    reasons: Object.freeze(['SIGNED_PLAN_STRUCTURAL_EXECUTOR']),
+    acceptanceClass: B6_ACCEPTANCE_STRUCTURAL,
+    authenticLiveAcceptance: false,
+    authorizesRealSql: false,
+    aggregate: Object.freeze({
+      accepted: false,
+      authenticLiveAcceptance: false,
+      acceptanceClass: B6_ACCEPTANCE_STRUCTURAL,
+      cases: Object.freeze([record]),
+    }),
+    negativeBoundaries: Object.freeze({
+      wrongPrincipal: wrongPrincipal?.decision || 'DENY_WRONG_PRINCIPAL',
+      futureSeparate: future.decision,
+      futureExecuted: future.executed === true,
+    }),
     liveExecuted: false,
     sqlProven: false,
   });
@@ -612,5 +742,59 @@ describe('b6OwnerAuthorizedDisposableMutation.suite offline', () => {
     for (const caseId of REQUIRED_CASES) {
       assert.equal(typeof CASE_EXECUTORS[caseId], 'function');
     }
+  });
+});
+
+describe('S2 B6 R6 aggregate provenance discriminators', () => {
+  it('RED03 public labels forged cloned and test-only never mint authentic acceptance', () => {
+    const forged = finalizeB6AuthenticAggregate(
+      { ok: true, acceptanceClass: 'SQL_PHASE_ACCEPTANCE', cases: [{ caseId: 'PUBLIC' }] },
+      { ok: true, acceptanceKind: B6_LIFECYCLE_ACCEPTANCE, clientEndValidated: true },
+    );
+    assert.equal(forged.authenticLiveAcceptance, false);
+    assert.notEqual(forged.acceptanceClass, B6_ACCEPTANCE_AUTHENTIC);
+    assert.equal(isAuthenticLiveB6Acceptance(forged), false);
+    assert.equal(isAuthenticLiveB6Acceptance(forged.aggregate), false);
+    const cloned = finalizeB6AuthenticAggregate(
+      {
+        ok: true,
+        acceptanceClass: 'SQL_PHASE_ACCEPTANCE',
+        cloned: true,
+        cases: [{ caseId: 'CLONED' }],
+      },
+      { ok: true, acceptanceKind: B6_LIFECYCLE_ACCEPTANCE, cloned: true },
+    );
+    assert.equal(cloned.ok, false);
+    assert.equal(cloned.authenticLiveAcceptance, false);
+    assert.equal(isAuthenticLiveB6Acceptance(cloned.aggregate), false);
+    const testOnly = finalizeB6AuthenticAggregate(
+      { ok: true, acceptanceClass: 'SQL_PHASE_ACCEPTANCE', testOnly: true, cases: [] },
+      { ok: true, acceptanceKind: B6_LIFECYCLE_ACCEPTANCE, testOnly: true },
+    );
+    assert.equal(testOnly.authenticLiveAcceptance, false);
+    assert.notEqual(testOnly.acceptanceClass, B6_ACCEPTANCE_AUTHENTIC);
+    assert.equal(isAuthenticLiveB6Acceptance(testOnly.aggregate), false);
+  });
+
+  it('RED04 caller privateObservations are not proof and do not enter the executor', async () => {
+    const before = getB6PositiveExecutorEntryCount();
+    const shaped = await executeB6PositiveSqlProof({
+      privateObservations: {
+        producer: 'BOUNDARY_OR_LIFECYCLE',
+        cases: {
+          LEASE_FENCING_OWNERSHIP: {
+            producer: 'BOUNDARY_OR_LIFECYCLE',
+            fencingEpoch: 4,
+            observedLeaseVersion: 2,
+          },
+        },
+      },
+      b6LiveEligibility: true,
+      purpose: B6_SUITE_PURPOSE,
+      suitePath: B6_SUITE_PATH,
+    });
+    assert.equal(shaped.ok, false);
+    assert.ok(shaped.reasons.includes('CALLER_PRIVATE_OBSERVATIONS_NOT_PROOF'));
+    assert.equal(getB6PositiveExecutorEntryCount(), before);
   });
 });

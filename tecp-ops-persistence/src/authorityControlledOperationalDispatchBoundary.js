@@ -308,6 +308,7 @@ function idsFromBindResult(bind, request) {
   if (!leaseId || !claimId || !taskId) return null;
   if (!Number.isSafeInteger(fencingEpoch) || fencingEpoch < 1) return null;
   if (!Number.isSafeInteger(observedLeaseVersion) || observedLeaseVersion < 1) return null;
+  if (fencingEpoch === observedLeaseVersion) return null;
   return {
     leaseId,
     claimId,
@@ -363,48 +364,107 @@ export async function enforceFinalPreCommitCheckpoint(session, registries, jti, 
   return { ok: true, now: stop.now };
 }
 
+async function readLeaseIdentity(client, leaseKey) {
+  try {
+    const res = await client.query(
+      'SELECT fencing_epoch, version FROM dlp_write_lease WHERE lease_key = $1',
+      [leaseKey],
+    );
+    if (!res || !Number.isSafeInteger(res.rowCount)) {
+      return { state: 'UNAVAILABLE', identity: leaseKey, fencingEpoch: null, version: null };
+    }
+    if (res.rowCount === 0) {
+      return { state: 'ABSENT', identity: leaseKey, fencingEpoch: null, version: null };
+    }
+    const row = Array.isArray(res.rows) ? (res.rows[0] || {}) : {};
+    return {
+      state: 'PRESENT',
+      identity: leaseKey,
+      fencingEpoch: Number.isSafeInteger(row.fencing_epoch) ? row.fencing_epoch : null,
+      version: Number.isSafeInteger(row.version) ? row.version : null,
+    };
+  } catch {
+    return { state: 'UNAVAILABLE', identity: leaseKey, fencingEpoch: null, version: null };
+  }
+}
+
 async function observeB6CommitIdentities(client, captured) {
   if (!captured) {
     return {
-      presentation: 'UNAVAILABLE',
-      task: 'UNAVAILABLE',
-      claim: 'UNAVAILABLE',
-      lease: 'UNAVAILABLE',
-      audit: 'UNAVAILABLE',
-      evidence: 'UNAVAILABLE',
+      presentation: { state: 'UNAVAILABLE', identity: null },
+      task: { state: 'UNAVAILABLE', identity: null },
+      claim: { state: 'UNAVAILABLE', identity: null },
+      lease: { state: 'UNAVAILABLE', identity: null, fencingEpoch: null, version: null },
+      audit: { state: 'UNAVAILABLE', identity: null },
+      evidence: { state: 'UNAVAILABLE', identity: null },
     };
   }
-  const presentation = await readOnlyRowObservation(
+  const presentationState = await readOnlyRowObservation(
     client,
     'SELECT 1 AS present FROM tecp_ops_authority_jti_presentation WHERE jti = $1',
     [captured.presentationId],
   );
-  const task = await readOnlyRowObservation(
+  const taskState = await readOnlyRowObservation(
     client,
     'SELECT 1 AS present FROM dlp_task WHERE task_id = $1',
     [captured.taskId],
   );
-  const claim = await readOnlyRowObservation(
+  const claimState = await readOnlyRowObservation(
     client,
     'SELECT 1 AS present FROM dlp_task_claim WHERE claim_key = $1',
     [captured.claimKey],
   );
-  const lease = await readOnlyRowObservation(
-    client,
-    'SELECT fencing_epoch, version FROM dlp_write_lease WHERE lease_key = $1',
-    [captured.leaseKey],
-  );
-  const audit = await readOnlyRowObservation(
+  const lease = await readLeaseIdentity(client, captured.leaseKey);
+  const auditState = await readOnlyRowObservation(
     client,
     'SELECT 1 AS present FROM dlp_audit_event WHERE event_id = $1 AND idempotency_key = $2',
     [captured.auditEventId, captured.auditIdempotencyKey],
   );
-  const evidence = await readOnlyRowObservation(
+  const evidenceState = await readOnlyRowObservation(
     client,
     'SELECT 1 AS present FROM dlp_evidence_fact WHERE evidence_id = $1 AND idempotency_key = $2',
     [captured.evidenceId, captured.evidenceIdempotencyKey],
   );
-  return { presentation, task, claim, lease, audit, evidence };
+  return {
+    presentation: { state: presentationState, identity: captured.presentationId },
+    task: { state: taskState, identity: captured.taskId },
+    claim: { state: claimState, identity: captured.claimKey },
+    lease,
+    audit: { state: auditState, identity: captured.auditEventId },
+    evidence: { state: evidenceState, identity: captured.evidenceId },
+  };
+}
+
+function identityState(value) {
+  if (value === 'PRESENT' || value === 'ABSENT' || value === 'UNAVAILABLE') return value;
+  if (value && typeof value === 'object') {
+    if (value.state === 'PRESENT' || value.state === 'ABSENT' || value.state === 'UNAVAILABLE') {
+      return value.state;
+    }
+  }
+  return 'UNAVAILABLE';
+}
+
+function identityConflict(observation, leaseRow) {
+  const ids = observation && typeof observation.identities === 'object' ? observation.identities : null;
+  const lease = leaseRow && typeof leaseRow === 'object' ? leaseRow : null;
+  const fencing = Number.isSafeInteger(ids?.fencingEpoch)
+    ? ids.fencingEpoch
+    : (Number.isSafeInteger(lease?.fencingEpoch) ? lease.fencingEpoch : null);
+  const version = Number.isSafeInteger(ids?.observedLeaseVersion)
+    ? ids.observedLeaseVersion
+    : (Number.isSafeInteger(ids?.version)
+      ? ids.version
+      : (Number.isSafeInteger(lease?.version) ? lease.version : null));
+  if (fencing != null && version != null && fencing === version) return true;
+  if (
+    typeof ids?.leaseKey === 'string'
+    && typeof lease?.identity === 'string'
+    && ids.leaseKey !== lease.identity
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function classifyB6IdentityReconciliation(observation) {
@@ -412,14 +472,15 @@ export function classifyB6IdentityReconciliation(observation) {
   if (!rows || typeof rows !== 'object') {
     return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
   }
-  const states = Object.values(rows);
+  const keys = ['presentation', 'task', 'claim', 'lease', 'audit', 'evidence'];
+  const states = keys.map((key) => identityState(rows[key]));
   if (states.length === 0 || states.some((state) => state === 'UNAVAILABLE')) {
     return observation.workCompleted === true
       ? B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN
       : B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED;
   }
-  const taskOnly = rows.task === 'PRESENT'
-    && ['presentation', 'claim', 'lease', 'audit', 'evidence'].every((key) => rows[key] === 'ABSENT');
+  const taskOnly = identityState(rows.task) === 'PRESENT'
+    && ['presentation', 'claim', 'lease', 'audit', 'evidence'].every((key) => identityState(rows[key]) === 'ABSENT');
   if (taskOnly) return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
   const allAbsent = states.every((state) => state === 'ABSENT');
   const allPresent = states.every((state) => state === 'PRESENT');
@@ -430,6 +491,9 @@ export function classifyB6IdentityReconciliation(observation) {
     && observation.workCompleted === true
     && observation.baselineAllAbsent === true
   ) {
+    if (identityConflict(observation, rows.lease)) {
+      return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+    }
     return B6_COMMIT_OUTCOMES.COMMITTED;
   }
   if (!allAbsent && !allPresent) return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
@@ -714,6 +778,7 @@ async function executeCanonicalMutationSequence(spec) {
       authenticLiveAcceptance: false,
       authenticMutationAuthority: false,
       testOnly,
+      identityObservation: Object.freeze(observed),
       evidence: evidenceFor({
         ok: false,
         decision,
@@ -837,6 +902,12 @@ function createInertNonAuthenticClient(profile = 'ALL_ABSENT') {
         if (profile === 'TASK_ONLY_PRESENT' && text.includes('FROM dlp_task WHERE task_id')) {
           return { rowCount: 1, rows: [{ present: 1 }] };
         }
+        if (profile === 'IDENTITY_COLLISION' && text.includes('FROM dlp_write_lease')) {
+          return { rowCount: 1, rows: [{ fencing_epoch: 3, version: 3 }] };
+        }
+        if (profile === 'IDENTITY_COLLISION') {
+          return { rowCount: 1, rows: [{ present: 1 }] };
+        }
         return { rowCount: 0, rows: [] };
       }
       const error = new Error('INERT_SQL_NOT_POSTGRES');
@@ -916,9 +987,11 @@ export function createTestOnlyB6DispatchDouble(options = {}) {
           });
         }
         const inert = createInertNonAuthenticClient(
-          options.taskExistenceOnly === true
-            ? 'TASK_ONLY_PRESENT'
-            : (options.observationUnavailable === true ? 'UNAVAILABLE' : 'ALL_ABSENT'),
+          options.identityCollision === true
+            ? 'IDENTITY_COLLISION'
+            : (options.taskExistenceOnly === true
+              ? 'TASK_ONLY_PRESENT'
+              : (options.observationUnavailable === true ? 'UNAVAILABLE' : 'ALL_ABSENT')),
         );
         const sequence = await executeCanonicalMutationSequence({
           session,

@@ -64,6 +64,8 @@ const FIELD_SCHEMA = Object.freeze({
   transactionObservation: 'code',
   leaseIdPresent: 'bool',
   fencingEpochPresent: 'bool',
+  fencingEpoch: 'int',
+  observedLeaseVersion: 'int',
   bindOutcome: 'code',
   releaseOutcome: 'code',
   sessionInvalidated: 'bool',
@@ -165,6 +167,17 @@ const FIELD_SCHEMA = Object.freeze({
   stopValidated: 'bool',
   cleanupValidated: 'bool',
 });
+
+const privateProducerEvidence = new WeakSet();
+
+export function notePrivateProducerEvidence(value) {
+  if (value !== null && typeof value === 'object') privateProducerEvidence.add(value);
+  return value;
+}
+
+export function hasPrivateProducerEvidence(value) {
+  return privateProducerEvidence.has(value);
+}
 
 const MAX_DEPTH = 6;
 const MAX_ARRAY = 32;
@@ -303,11 +316,21 @@ export function sanitizeRunnerSuccessResult(result) {
     operationPlanSha256: result?.operationPlanSha256,
     liveEligibility: result?.liveEligibility === true,
     authenticMutationAuthority: result?.authenticMutationAuthority === true,
-    authenticLiveAcceptance: result?.authenticLiveAcceptance === true,
+    authenticLiveAcceptance: hasPrivateProducerEvidence(result) === true
+      && result?.testOnly !== true
+      && result?.cloned !== true
+      && result?.forged !== true
+      && result?.authenticLiveAcceptance === true,
     testOnly: result?.testOnly === true,
     standingAuthority: false,
     operational: false,
-    acceptanceClass: result?.acceptanceClass,
+    acceptanceClass: hasPrivateProducerEvidence(result) === true
+      ? result?.acceptanceClass
+      : (result?.acceptanceClass === 'AUTHENTIC_LIVE_ACCEPTANCE'
+        ? 'STRUCTURAL_CONTRACT_VALIDATION'
+        : result?.acceptanceClass),
+    fencingEpoch: result?.fencingEpoch,
+    observedLeaseVersion: result?.observedLeaseVersion,
     postgresActions: result?.postgresActions,
   });
 }

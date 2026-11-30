@@ -2922,3 +2922,180 @@ it('IA01_LIVE_mode_requires_verifier_capability_not_inert_ticket', async () => {
   assert.equal(publicClosed.ok, false);
   assert.equal(publicClosed.invoked, false);
 });
+
+describe('S2 B6 R6 discriminating defects', () => {
+  it('RED05 rule02 blob is the git object id and digest is the file sha256', async () => {
+    const verifier = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
+    const governance = verifier.readActualB6Rule02Governance();
+    assert.equal(governance.ok, true);
+    assert.equal(governance.blob, '14af10516cf0eefd924a9c8d9ce917b88caf1afb');
+    assert.equal(governance.digest, '54fa5171fe88c1501fe7fb15184cf75d77668676cb3f8558217e4c6693300692');
+    assert.notEqual(governance.blob, '8a9af8dd371148f7673710f14653149279495581');
+  });
+
+  it('RED05 fresh clock is re-read before consume', async () => {
+    const { createHash, createPrivateKey, generateKeyPairSync, sign } = await import('node:crypto');
+    const verifier = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
+    const harness = await import('../src/disposableOpsPilotDbHarness.js');
+    verifier.__testOnlyResetS2Tier3OwnerCapabilityRegistries();
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const kid = 'r6-fresh-clock-kid';
+    const publicPem = publicKey.export({ type: 'spki', format: 'pem' });
+    const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+    verifier.__testOnlyRegisterOwnerPublicKeyForVerification(kid, publicPem);
+    const nowMs = 1_700_000_100_000;
+    const claims = {
+      alg: 'Ed25519',
+      capabilityId: 'r6-fresh-clock-cap',
+      exp: nowMs + 120_000,
+      iss: verifier.S2_OWNER_CAPABILITY_ISSUER,
+      jti: 'jti-r6-fresh-clock-001',
+      kid,
+      kind: verifier.S2_OWNER_CAPABILITY_KIND,
+      nbf: nowMs,
+      pinnedMainSha: harness.OPS_PILOT_PINNED_MAIN_SHA,
+      purpose: verifier.S2_OWNER_CAPABILITY_PURPOSE,
+      repositoryId: verifier.S2_OWNER_CAPABILITY_REPOSITORY_ID,
+      suitePath: harness.OPS_PILOT_APPROVED_TEST_ACTIONS[0],
+    };
+    const keyOrder = [
+      'alg', 'capabilityId', 'exp', 'iss', 'jti', 'kid', 'kind', 'nbf',
+      'pinnedMainSha', 'purpose', 'repositoryId', 'suitePath',
+    ];
+    const ordered = {};
+    for (const key of keyOrder) ordered[key] = claims[key];
+    const payload = JSON.stringify(ordered);
+    const signature = sign(null, Buffer.from(payload, 'utf8'), createPrivateKey(privatePem));
+    const token = `${Buffer.from(payload, 'utf8').toString('base64url')}.${Buffer.from(signature).toString('base64url')}`;
+    let reads = 0;
+    let consumed = 0;
+    const deps = verifier.__testOnlyCreateS2Tier3OwnerCapabilityVerifierDeps({
+      clock: {
+        nowMs() {
+          reads += 1;
+          return reads < 2 ? nowMs + 500 : claims.exp + 5;
+        },
+      },
+      replayRegistry: {
+        has() { return false; },
+        consumeAtomic() {
+          consumed += 1;
+          return { ok: true, outcome: 'CLAIM_CONSUMED_SUCCESSFULLY' };
+        },
+      },
+      revocationRegistry: {
+        isRevoked() { return { ok: true, revoked: false }; },
+      },
+    });
+    const result = verifier.verifyS2Tier3OwnerCapabilityArtifact(token, {
+      purpose: claims.purpose,
+      suitePath: claims.suitePath,
+      pinnedMainSha: claims.pinnedMainSha,
+    }, deps);
+    assert.equal(consumed, 0);
+    assert.ok(reads >= 2);
+    assert.equal(result.ok, false);
+    assert.ok((result.reasons || []).includes('FRESH_CLOCK_EXPIRED_BEFORE_CONSUME'));
+    void createHash;
+  });
+
+  it('RED02 runner verifies before the B6 harness route and ignores caller clock or SHA fallbacks', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const runnerSrc = readFileSync(resolve(__dirname, '../scripts/ownerControlledTier3LocalRunner.js'), 'utf8');
+    const harnessSrc = readFileSync(resolve(__dirname, '../src/disposableOpsPilotDbHarness.js'), 'utf8');
+    const b6At = runnerSrc.indexOf('if (suiteCheck.b6PurposeScopedRoute === true)');
+    const verifyAt = runnerSrc.indexOf('verifyLiveOwnerCapabilityForRunner(', b6At);
+    const routeAt = runnerSrc.indexOf('runB6HarnessOwnedRoute(', b6At);
+    assert.ok(b6At > 0);
+    assert.ok(verifyAt > b6At);
+    assert.ok(routeAt > verifyAt);
+    assert.equal(harnessSrc.includes('5_000_000'), false);
+    assert.equal(harnessSrc.includes('57422305a7db3b035131bf3541704bad92840e57'), false);
+    const h = await import('../src/disposableOpsPilotDbHarness.js');
+    h.resetB6HarnessLifecycleCounters();
+    const forged = await h.runB6HarnessOwnedRoute({
+      suitePath: h.OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH,
+      purpose: h.OPS_PILOT_B6_CAPABILITY_PURPOSE,
+      verifiedCapability: { ok: true, claims: { purpose: h.OPS_PILOT_B6_CAPABILITY_PURPOSE } },
+      capabilityVerification: { ok: true, testOnly: true },
+      provenance: { authenticConsumedB6Grant: true },
+      plan: { attemptId: 'caller-forged' },
+      repositoryHeadSha: 'a'.repeat(40),
+      clock: { now: () => 5_000_000 },
+    });
+    assert.equal(forged.ok, false);
+    assert.equal(forged.prepareInvocationCount, 0);
+    assert.notEqual(forged.headShaSource, 'CALLER');
+    assert.equal(forged.authenticLiveAcceptance, false);
+  });
+
+  it('RED01 RED07 inert route continues through structural aggregate and never mints real SQL authority', async () => {
+    const { writeFileSync } = await import('node:fs');
+    const h = await import('../src/disposableOpsPilotDbHarness.js');
+    h.resetB6HarnessLifecycleCounters();
+    const exact = h.OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH;
+    const ends = [];
+    const inert = await h.runB6InertProductionShapedRoute({
+      suitePath: exact,
+      purpose: h.OPS_PILOT_B6_CAPABILITY_PURPOSE,
+      repositoryHeadSha: 'a'.repeat(40),
+      clock: { now: () => 5_000_000 },
+      authorizesRealSql: false,
+      spawnSyncFn: inertSpawner().spawnSyncFn,
+      stopFn: () => ({ status: 0 }),
+      inspectFn: () => ({ status: POSTMASTER_STATUS.STOPPED, reason: 'inert_stopped' }),
+      inertClientFactory: () => ({
+        async connect() {},
+        async query() { return { rowCount: 0, rows: [] }; },
+        async end() { ends.push('end'); },
+      }),
+      privateObservations: { producer: 'CALLER', cases: {} },
+      ownerInstruction: 'CANARY_SECRET_B6_QA008_DO_NOT_LEAK',
+    });
+    const trace = {
+      route: 'INERT_OFFLINE_POSITIVE',
+      stages: inert.stages || [],
+      numbered: inert.stageTrace || [],
+      authorizesRealSql: inert.authorizesRealSql,
+      realSqlBootstrapInvoked: inert.realSqlBootstrapInvoked,
+      inertRealSqlAuthorityMints: inert.inertRealSqlAuthorityMints,
+      acceptanceClass: inert.acceptanceClass,
+      authenticLiveAcceptance: inert.authenticLiveAcceptance,
+      headShaSource: inert.headShaSource,
+      repositoryHeadSha: inert.repositoryHeadSha,
+    };
+    writeFileSync('/tmp/s2b6_r6_e2e_trace.json', `${JSON.stringify(trace, null, 2)}\n`);
+    assert.equal(inert.authorizesRealSql, false);
+    assert.equal(inert.realSqlBootstrapInvoked, false);
+    assert.equal(inert.inertRealSqlAuthorityMints, 0);
+    assert.equal(inert.authenticLiveAcceptance, false);
+    assert.equal(inert.acceptanceClass, 'STRUCTURAL_CONTRACT_VALIDATION');
+    assert.equal(inert.headShaSource, 'CANONICAL_GIT');
+    assert.notEqual(inert.repositoryHeadSha, 'a'.repeat(40));
+    assert.equal(inert.ok, true);
+    for (const stage of [
+      'SESSION',
+      'SUITE_EXECUTOR',
+      'BIND',
+      'RELEASE',
+      'TEARDOWN',
+      'STRUCTURAL_AGGREGATE',
+    ]) {
+      assert.ok(inert.stages.includes(stage), stage);
+      assert.ok(inert.stages.indexOf('APPLY_SCHEMAS') < inert.stages.indexOf(stage));
+      assert.ok(inert.stages.indexOf(stage) < inert.stages.indexOf('CLOSE_STOP_CLEANUP'));
+    }
+    assert.equal(Array.isArray(inert.stageTrace) && inert.stageTrace.length, 21);
+    assert.equal(inert.stageTrace[0], '01_ADMIT_SUITE');
+    assert.equal(inert.stageTrace[20], '21_NEGATIVE_BOUNDARIES');
+    assert.equal(inert.B6_REAL_SUITE_EXECUTED, 'NO');
+    assert.equal(inert.B6_REAL_SQL_PROVEN, 'NO');
+    assert.equal(inert.AUTHENTIC_LIVE_AGGREGATE_PASS_OBSERVED, 'NO');
+    assert.equal(inert.suiteInvocationCount, 0);
+    assert.ok(inert.schemaInvocationCount > 0);
+    assert.equal(JSON.stringify(inert).includes('CANARY_SECRET_B6_QA008_DO_NOT_LEAK'), false);
+    assert.equal(h.OPS_PILOT_APPROVED_TEST_ACTIONS.length, 2);
+    assert.ok(ends.length >= 1);
+  });
+});

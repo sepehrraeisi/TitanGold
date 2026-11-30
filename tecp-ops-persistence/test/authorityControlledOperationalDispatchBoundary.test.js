@@ -221,3 +221,84 @@ describe('authorityControlledOperationalDispatchBoundary offline', () => {
     }), B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED);
   });
 });
+
+describe('S2 B6 R6 reconciliation identity retention', () => {
+  it('RED06 fencing version and identities block a present-only commit', () => {
+    const outcome = classifyB6IdentityReconciliation({
+      helperReturned: true,
+      workCompleted: true,
+      baselineAllAbsent: true,
+      identities: {
+        fencingEpoch: 2,
+        observedLeaseVersion: 2,
+        leaseKey: 'lease-kept',
+        presentationId: 'presentation-kept',
+        taskId: 'task-kept',
+        claimKey: 'claim-kept',
+      },
+      observed: {
+        presentation: 'PRESENT',
+        task: 'PRESENT',
+        claim: 'PRESENT',
+        lease: 'PRESENT',
+        audit: 'PRESENT',
+        evidence: 'PRESENT',
+      },
+    });
+    assert.notEqual(outcome, B6_COMMIT_OUTCOMES.COMMITTED);
+    assert.equal(outcome, B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED);
+  });
+
+  it('RED06 inert observation keeps fencing version and identities', async () => {
+    const { validateB6OperationPlan } = await import('../src/b6OperationPlan.js');
+    const { createNonAuthenticB6SessionSeam } = await import('../src/b6AuthorizedLabSession.js');
+    const validated = validateB6OperationPlan({
+      schemaVersion: 'B6_OPERATION_PLAN_V1',
+      repositoryId: 'sepehrraeisi/TitanGold',
+      canonicalMainSha: '57422305a7db3b035131bf3541704bad92840e57',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_R2_EXACT_THIRTEEN_FILE_GOVERNANCE_20261129',
+      rule02Blob: '14af10516cf0eefd924a9c8d9ce917b88caf1afb',
+      rule02Digest: '54fa5171fe88c1501fe7fb15184cf75d77668676cb3f8558217e4c6693300692',
+      suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
+      venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
+      attemptId: 'r6-identity-collision',
+      syntheticLabPrincipalId: 'p-r6',
+      taskScope: ['t-r6'],
+      resourceScope: ['r-r6'],
+      permittedOperations: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
+      maxOperationCount: 2,
+      allowedOrdering: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
+      leaseIdempotencyBindingRules: {
+        failedAttemptsConsumeBudget: true,
+        fencingEpochDistinctFromObservedVersion: true,
+        releaseExpectedVersionSource: 'OBSERVED_LEASE_VERSION',
+        bindAndReleaseUseDistinctTransactions: true,
+        idempotencyBindsTaskActorResourceLease: true,
+      },
+      exp: Date.now() + 600000,
+      expectedNegativeBoundaries: [{
+        scenarioId: 'DENY_WRONG_PRINCIPAL',
+        consumesAttempt: true,
+        authorization: 'INCLUDED_IN_GRANT_BUDGET',
+      }],
+      workerMcpProductionAuthority: 'DENY',
+    });
+    assert.equal(validated.ok, true);
+    const seam = createNonAuthenticB6SessionSeam(validated.plan, { seamKey: 'r6-identity-collision' });
+    assert.equal(seam.ok, true);
+    const dbl = createTestOnlyB6DispatchDouble({ identityCollision: true });
+    const observed = await dbl.bind(seam.session, {
+      principalId: 'p-r6',
+      taskId: 't-r6',
+      resourceId: 'r-r6',
+    });
+    assert.equal(observed.identityObservation.lease.fencingEpoch, 3);
+    assert.equal(observed.identityObservation.lease.version, 3);
+    assert.equal(observed.identityObservation.lease.identity, observed.identityObservation.lease.identity);
+    assert.ok(observed.identityObservation.presentation.identity);
+    assert.notEqual(observed.decision, 'ALLOW');
+    assert.notEqual(observed.decision, B6_COMMIT_OUTCOMES.COMMITTED);
+    assert.equal(observed.authenticLiveAcceptance, false);
+    assert.equal(JSON.stringify(observed).includes('INERT_SQL'), false);
+  });
+});

@@ -658,12 +658,49 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
     };
   }
   if (suiteCheck.b6PurposeScopedRoute === true) {
+    const capabilityToken = typeof request.ownerCapabilityArtifact === 'string'
+      ? request.ownerCapabilityArtifact
+      : '';
+    const preStartAuth = verifyLiveOwnerCapabilityForRunner(
+      capabilityToken,
+      {
+        purpose: b6PurposeHint || S2_OWNER_CAPABILITY_PURPOSE_B6,
+        suitePath: suiteCheck.suitePath,
+        b6OperationPlan: request.b6OperationPlan || request.plan || null,
+      },
+      deps.trustedVerifierDeps || deps.verifierDeps || null,
+    );
+    if (!preStartAuth.ok || preStartAuth.dbControllerStartPermitted !== true) {
+      return {
+        ok: false,
+        allowed: false,
+        decision: preStartAuth.decision || OWNER_RUNNER_DECISIONS.DENY_LIVE_DB_GATE_CLOSED,
+        reasons: preStartAuth.reasons || [],
+        evidence: evidenceEnvelope({
+          failure: {
+            decision: preStartAuth.decision || 'DENY',
+            liveEligibility: false,
+          },
+          suite: {
+            suitePath: suiteCheck.suitePath,
+            purpose: 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1',
+          },
+        }),
+        postgresActions: 0,
+        dbActions: 0,
+        prepareInvocationCount: 0,
+        startInvocationCount: 0,
+        clientInvocationCount: 0,
+        liveEligibility: false,
+      };
+    }
+    const { getAttachedGenuineB6Provenance } = await import('./s2Tier3OwnerCapabilityVerifier.js');
     const b6Route = await runB6HarnessOwnedRoute({
       suitePath: suiteCheck.suitePath,
       purpose: b6PurposeHint || S2_OWNER_CAPABILITY_PURPOSE_B6,
-      provenance: request.provenance || request.genuineConsumedProvenance || null,
+      provenance: getAttachedGenuineB6Provenance(preStartAuth.capabilityVerified),
       plan: request.plan || request.b6OperationPlan || null,
-      repositoryHeadSha: request.repositoryHeadSha || null,
+      verifiedCapability: preStartAuth.capabilityVerified,
       attemptId: request.attemptId || null,
     });
     return {

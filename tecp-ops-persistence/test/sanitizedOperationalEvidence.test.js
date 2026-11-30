@@ -191,3 +191,22 @@ describe('sanitizedOperationalEvidence', () => {
     assert.equal(S2_EVIDENCE_REDACTION_001, 'OPEN');
   });
 });
+
+describe('S2 B6 R6 evidence identity retention', () => {
+  it('keeps fencing and version and does not treat public authentic labels as proof', async () => {
+    const evidence = await import('../src/sanitizedOperationalEvidence.js');
+    const plain = {
+      authenticLiveAcceptance: true,
+      acceptanceClass: 'AUTHENTIC_LIVE_ACCEPTANCE',
+      fencingEpoch: 4,
+      observedLeaseVersion: 2,
+      fencingEpochPresent: true,
+    };
+    assert.equal(evidence.hasPrivateProducerEvidence(plain), false);
+    const projected = evidence.sanitizeRunnerSuccessResult(plain);
+    assert.equal(projected.fencingEpoch, 4);
+    assert.equal(projected.observedLeaseVersion, 2);
+    assert.equal(projected.authenticLiveAcceptance, false);
+    assert.equal(projected.acceptanceClass, 'STRUCTURAL_CONTRACT_VALIDATION');
+  });
+});
