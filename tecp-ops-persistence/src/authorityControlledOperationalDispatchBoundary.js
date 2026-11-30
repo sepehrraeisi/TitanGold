@@ -9,10 +9,6 @@
 
 import { createHash } from 'node:crypto';
 import {
-  assertContextBoundToTransaction,
-  invalidateContextsForTransaction,
-  isDbProvenLeaseContext,
-  projectFromTrustedValidateWriteLease,
   rejectCallerLeaseObject,
 } from './dbIssuedLeaseContext.js';
 import {
@@ -41,6 +37,7 @@ import {
 } from './disposableOpsPilotDbHarness.js';
 import {
   APPROVED_GOVERNANCE_REVISION as WRITE_LEASE_GOVERNANCE_REVISION,
+  assertOwnedWriteLeaseTransaction,
   validateWriteLease,
   withOwnedWriteLeaseTransaction,
 } from '../../tecp-persistence/src/writeLeaseRepository.js';
@@ -108,7 +105,8 @@ export const B6_GENUINE_COMPOSITION_STEPS = Object.freeze([
 const RESOURCE_TYPE = 'B6_LAB_RESOURCE';
 const persistedBySession = new WeakMap();
 const testOnlyDoubles = new WeakSet();
-const bindTxnBySession = new WeakMap();
+const bindGenerationBySession = new WeakMap();
+const activeOwnedClients = new WeakSet();
 const commitAttemptsByDouble = new WeakMap();
 
 function isPlainObject(value) {
@@ -117,6 +115,32 @@ function isPlainObject(value) {
 
 function sha256(value) {
   return createHash('sha256').update(String(value), 'utf8').digest('hex');
+}
+
+function parseCanonicalDbInteger(value) {
+  if (typeof value === 'bigint') return value >= 1n ? value : null;
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 1) return null;
+    return BigInt(value);
+  }
+  if (typeof value !== 'string' || !/^[1-9][0-9]*$/.test(value)) return null;
+  try {
+    const parsed = BigInt(value);
+    return parsed >= 1n ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function transportDbInteger(parsed) {
+  if (parsed <= BigInt(Number.MAX_SAFE_INTEGER)) return Number(parsed);
+  return parsed.toString();
+}
+
+function dbIntegersEqual(left, right) {
+  const a = parseCanonicalDbInteger(left);
+  const b = parseCanonicalDbInteger(right);
+  return a != null && b != null && a === b;
 }
 
 function evidenceFor(fields) {
@@ -315,12 +339,12 @@ function idsFromBindResult(bind, request) {
   const leaseId = lease?.leaseKey;
   const claimId = claim?.claimKey;
   const taskId = task?.taskId || request.taskId;
-  const fencingEpoch = lease?.fencingEpoch;
-  const observedLeaseVersion = lease?.version;
+  const fencingParsed = parseCanonicalDbInteger(lease?.fencingEpoch);
+  const versionParsed = parseCanonicalDbInteger(lease?.version);
   if (!leaseId || !claimId || !taskId) return null;
-  if (!Number.isSafeInteger(fencingEpoch) || fencingEpoch < 1) return null;
-  if (!Number.isSafeInteger(observedLeaseVersion) || observedLeaseVersion < 1) return null;
-  if (fencingEpoch === observedLeaseVersion) return null;
+  if (fencingParsed == null || versionParsed == null) return null;
+  const fencingEpoch = transportDbInteger(fencingParsed);
+  const observedLeaseVersion = transportDbInteger(versionParsed);
   return {
     leaseId,
     claimId,
@@ -361,16 +385,11 @@ export async function enforceFinalPreCommitCheckpoint(session, registries, jti, 
   if (!revoked.ok) return { ok: false, code: 'DENY_STOP_OR_REVOCATION' };
   const stop = assertB6SessionSecurityCheckpoint(session);
   if (!stop.ok) return { ok: false, code: 'DENY_STOP_OR_REVOCATION' };
-  if (plan && Number.isSafeInteger(stop.now) && plan.exp <= stop.now) {
+  const identity = getB6SessionIdentity(session);
+  if (!plan || !Number.isSafeInteger(stop.now) || !Number.isSafeInteger(plan.exp) || plan.exp <= stop.now) {
     return { ok: false, code: 'DENY_STOP_OR_REVOCATION' };
   }
-  const identity = getB6SessionIdentity(session);
-  if (
-    identity
-    && Number.isSafeInteger(identity.expiry)
-    && Number.isSafeInteger(stop.now)
-    && identity.expiry <= stop.now
-  ) {
+  if (identity && (!Number.isSafeInteger(identity.expiry) || identity.expiry <= stop.now)) {
     return { ok: false, code: 'DENY_STOP_OR_REVOCATION' };
   }
   return { ok: true, now: stop.now };
@@ -405,11 +424,13 @@ async function readLeaseIdentity(client, leaseKey) {
     if (res.rowCount === 0) return emptyLeaseIdentity('ABSENT');
     const row = Array.isArray(res.rows) ? (res.rows[0] || {}) : {};
     const identity = typeof row.lease_key === 'string' && row.lease_key.length > 0 ? row.lease_key : null;
+    const fencingParsed = parseCanonicalDbInteger(row.fencing_epoch);
+    const versionParsed = parseCanonicalDbInteger(row.version);
     return {
       state: 'PRESENT',
       identity,
-      fencingEpoch: Number.isSafeInteger(row.fencing_epoch) ? row.fencing_epoch : null,
-      version: Number.isSafeInteger(row.version) ? row.version : null,
+      fencingEpoch: fencingParsed == null ? null : transportDbInteger(fencingParsed),
+      version: versionParsed == null ? null : transportDbInteger(versionParsed),
       status: typeof row.status === 'string' && row.status.length > 0 ? row.status : null,
       releasedAt: normalizeReleasedAt(row.released_at),
     };
@@ -478,15 +499,6 @@ function identityState(value) {
 function identityConflict(observation, leaseRow) {
   const ids = observation && typeof observation.identities === 'object' ? observation.identities : null;
   const lease = leaseRow && typeof leaseRow === 'object' ? leaseRow : null;
-  const fencing = Number.isSafeInteger(ids?.fencingEpoch)
-    ? ids.fencingEpoch
-    : (Number.isSafeInteger(lease?.fencingEpoch) ? lease.fencingEpoch : null);
-  const version = Number.isSafeInteger(ids?.observedLeaseVersion)
-    ? ids.observedLeaseVersion
-    : (Number.isSafeInteger(ids?.version)
-      ? ids.version
-      : (Number.isSafeInteger(lease?.version) ? lease.version : null));
-  if (fencing != null && version != null && fencing === version) return true;
   if (
     typeof ids?.leaseKey === 'string'
     && typeof lease?.identity === 'string'
@@ -500,10 +512,10 @@ function identityConflict(observation, leaseRow) {
 function operationLeaseFacts(observation, leaseRow) {
   const ids = observation && typeof observation.identities === 'object' ? observation.identities : null;
   const lease = leaseRow && typeof leaseRow === 'object' ? leaseRow : null;
-  const fencing = Number.isSafeInteger(lease?.fencingEpoch)
-    ? lease.fencingEpoch
-    : (Number.isSafeInteger(ids?.fencingEpoch) ? ids.fencingEpoch : null);
-  const version = Number.isSafeInteger(lease?.version) ? lease.version : null;
+  const fencingParsed = parseCanonicalDbInteger(lease?.fencingEpoch) ?? parseCanonicalDbInteger(ids?.fencingEpoch);
+  const versionParsed = parseCanonicalDbInteger(lease?.version);
+  const fencing = fencingParsed == null ? null : transportDbInteger(fencingParsed);
+  const version = versionParsed == null ? null : transportDbInteger(versionParsed);
   const leaseKey = typeof ids?.leaseKey === 'string' ? ids.leaseKey : null;
   const leaseIdentity = typeof lease?.identity === 'string' ? lease.identity : null;
   return { fencing, version, leaseKey, leaseIdentity };
@@ -513,6 +525,23 @@ function operationStates(rows) {
   const keys = ['presentation', 'task', 'claim', 'lease', 'audit', 'evidence'];
   if (!rows || typeof rows !== 'object') return null;
   return keys.map((key) => identityState(rows[key]));
+}
+
+function leaseCarriesCanonicalFacts(lease) {
+  return lease != null
+    && typeof lease === 'object'
+    && parseCanonicalDbInteger(lease.fencingEpoch) != null
+    && parseCanonicalDbInteger(lease.version) != null;
+}
+
+function prestateAllowsBind(pre) {
+  if (!pre || typeof pre !== 'object') return false;
+  const task = identityState(pre.task);
+  if (task !== 'ABSENT' && task !== 'PRESENT') return false;
+  for (const key of ['presentation', 'claim', 'lease', 'audit', 'evidence']) {
+    if (identityState(pre[key]) !== 'ABSENT') return false;
+  }
+  return true;
 }
 
 function classifyOperationSpecificReconciliation(observation) {
@@ -539,25 +568,21 @@ function classifyOperationSpecificReconciliation(observation) {
     return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
   }
   const facts = operationLeaseFacts(observation, observation.observed.lease);
-  const identityOk = facts.fencing != null
-    && facts.version != null
-    && facts.fencing !== facts.version
-    && facts.fencing >= 1
-    && facts.version >= 1
+  const identityOk = parseCanonicalDbInteger(facts.fencing) != null
+    && parseCanonicalDbInteger(facts.version) != null
     && (facts.leaseKey == null || facts.leaseIdentity == null || facts.leaseKey === facts.leaseIdentity);
   if (observation.action === 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT') {
-    const pre = observation.prestate ? operationStates(observation.prestate) : null;
-    const preAbsent = observation.baselineAllAbsent === true
-      || (pre != null && pre.every((state) => state === 'ABSENT'));
-    if (preAbsent && allPresent && identityOk && workCompleted && helperReturned) {
+    const pre = observation.prestate;
+    const preClean = prestateAllowsBind(pre);
+    if (preClean && allPresent && identityOk && workCompleted && helperReturned) {
       return B6_COMMIT_OUTCOMES.COMMITTED;
     }
     return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
   }
   if (observation.action === 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT') {
     const preLease = observation.prestate && observation.prestate.lease;
-    const preVersion = Number.isSafeInteger(preLease?.version) ? preLease.version : null;
-    const preEpoch = Number.isSafeInteger(preLease?.fencingEpoch) ? preLease.fencingEpoch : null;
+    const preVersion = parseCanonicalDbInteger(preLease?.version);
+    const preEpoch = parseCanonicalDbInteger(preLease?.fencingEpoch);
     const postLease = observation.observed.lease;
     const leaseState = identityState(postLease);
     const auditOk = identityState(observation.observed.audit) === 'PRESENT'
@@ -573,8 +598,29 @@ function classifyOperationSpecificReconciliation(observation) {
     }
     const status = typeof postLease?.status === 'string' ? postLease.status : null;
     const releasedAt = normalizeReleasedAt(postLease?.releasedAt);
-    const versionChanged = preVersion != null && facts.version === preVersion + 1;
-    const epochPreserved = facts.fencing != null && preEpoch != null && facts.fencing === preEpoch;
+    const postVersion = parseCanonicalDbInteger(facts.version);
+    const postEpoch = parseCanonicalDbInteger(facts.fencing);
+    const versionChanged = preVersion != null && postVersion != null && postVersion === preVersion + 1n;
+    const epochPreserved = postEpoch != null && preEpoch != null && postEpoch === preEpoch;
+    const ids = observation.identities && typeof observation.identities === 'object' ? observation.identities : {};
+    const expectedTask = typeof ids.taskId === 'string' ? ids.taskId : null;
+    const expectedClaim = typeof ids.claimId === 'string'
+      ? ids.claimId
+      : (typeof ids.claimKey === 'string' ? ids.claimKey : null);
+    const taskIdentity = observation.observed?.task?.identity;
+    const claimIdentity = observation.observed?.claim?.identity;
+    const taskRelated = identityState(observation.observed.task) === 'PRESENT'
+      && typeof taskIdentity === 'string'
+      && taskIdentity.length > 0
+      && (expectedTask == null || taskIdentity === expectedTask);
+    const claimRelated = identityState(observation.observed.claim) === 'PRESENT'
+      && typeof claimIdentity === 'string'
+      && claimIdentity.length > 0
+      && (expectedClaim == null || claimIdentity === expectedClaim);
+    const attemptBound = typeof observation.attemptId === 'string'
+      && observation.attemptId.length > 0
+      && typeof observation.sessionRef === 'string'
+      && observation.sessionRef.length > 0;
     const identityExact = typeof facts.leaseKey === 'string'
       && facts.leaseKey.length > 0
       && typeof facts.leaseIdentity === 'string'
@@ -587,7 +633,17 @@ function classifyOperationSpecificReconciliation(observation) {
       && versionChanged
       && epochPreserved
       && identityExact;
-    if (released && auditOk && identityOk && prePresent && workCompleted && helperReturned) {
+    if (
+      released
+      && auditOk
+      && identityOk
+      && prePresent
+      && taskRelated
+      && claimRelated
+      && attemptBound
+      && workCompleted
+      && helperReturned
+    ) {
       return B6_COMMIT_OUTCOMES.COMMITTED;
     }
     return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
@@ -620,8 +676,14 @@ export function classifyB6IdentityReconciliation(observation) {
     allPresent
     && observation.helperReturned === true
     && observation.workCompleted === true
-    && observation.baselineAllAbsent === true
   ) {
+    const preOk = observation.prestate
+      ? prestateAllowsBind(observation.prestate)
+      : observation.baselineAllAbsent === true;
+    if (!preOk) return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+    if (!leaseCarriesCanonicalFacts(rows.lease)) {
+      return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+    }
     if (identityConflict(observation, rows.lease)) {
       return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
     }
@@ -696,11 +758,14 @@ async function executeCanonicalMutationSequence(spec) {
   }
 
   const jti = innerPresentationId(identity, action, admission.attemptNumber, authentic === true);
-  const revoked = await awaitRegistry(registries.isRevoked(jti, registryScope(plan)));
-  if (!revoked.ok) {
-    return deny(B6_BOUNDARY_DECISIONS.DENY_STOP_OR_REVOCATION, ['REVOCATION'], { testOnly });
+  if (
+    authentic === true
+    && identity
+    && (jti === identity.capabilityId || jti === identity.jtiSha256)
+  ) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_PRESENTATION, ['OUTER_JTI_REUSE_FORBIDDEN'], { testOnly: false });
   }
-  const presented = await awaitRegistry(registries.consumeJti(jti, {
+  const presentationBinding = Object.freeze({
     principalId: request.principalId,
     taskId: request.taskId,
     action,
@@ -709,42 +774,35 @@ async function executeCanonicalMutationSequence(spec) {
     governanceRevision: plan.governanceRevision,
     issuerId: authentic === true ? S2_OWNER_CAPABILITY_ISSUER_B6 : 'TEST_ONLY',
     audience: authentic === true ? plan.venue : 'TEST_ONLY',
-  }));
-  if (!presented.ok) {
-    const replay = presented.decision === 'DENY_REPLAY'
-      || (Array.isArray(presented.reasons) && presented.reasons.includes('JTI_REPLAY'));
-    const decision = replay
-      ? B6_BOUNDARY_DECISIONS.DENY_REPLAY
-      : B6_BOUNDARY_DECISIONS.DENY_PRESENTATION;
-    return deny(decision, [decision], { testOnly });
-  }
+  });
 
   const prior = action === 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'
     ? persistedBySession.get(session)
     : null;
-  const bindTxn = bindTxnBySession.get(session) || null;
   if (action === 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT') {
     if (!prior || prior.observedLeaseVersionSource !== 'LEASE_VERSION_COLUMN') {
       return deny(B6_BOUNDARY_DECISIONS.DENY_VALIDATION, ['MISSING_CANONICAL_BIND_OBSERVATION'], { testOnly });
     }
-    if (!Number.isSafeInteger(prior.observedLeaseVersion) || prior.observedLeaseVersion < 1) {
+    if (parseCanonicalDbInteger(prior.observedLeaseVersion) == null) {
       return deny(B6_BOUNDARY_DECISIONS.DENY_VALIDATION, ['OBSERVED_LEASE_VERSION_REQUIRED'], { testOnly });
     }
-    if (!Number.isSafeInteger(prior.bindExpectedVersion) || prior.bindExpectedVersion !== prior.observedLeaseVersion) {
+    if (!dbIntegersEqual(prior.bindExpectedVersion, prior.observedLeaseVersion)) {
       return deny(B6_BOUNDARY_DECISIONS.DENY_VALIDATION, ['ORIGINAL_BIND_EXPECTED_VERSION_REQUIRED'], { testOnly });
     }
-    if (!bindTxn) {
+    if (prior.expectedVersionSource === 'FENCING_EPOCH') {
+      return deny(B6_BOUNDARY_DECISIONS.DENY_VALIDATION, ['FENCING_IS_NOT_EXPECTED_VERSION'], { testOnly });
+    }
+    if ((bindGenerationBySession.get(session) || 0) < 1) {
       return deny(B6_BOUNDARY_DECISIONS.DENY_CROSS_TRANSACTION, ['BIND_TXN_REQUIRED'], { testOnly });
     }
   }
-
-  const txnHandle = { purpose: action, owned: true, id: sha256(`${plan.attemptId}|${action}|${admission.attemptNumber}|${Date.now()}`) };
-  if (action === 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT' && txnHandle === bindTxn) {
-    return deny(B6_BOUNDARY_DECISIONS.DENY_CROSS_TRANSACTION, ['BIND_TXN_REUSE'], { testOnly });
+  if (activeOwnedClients.has(client)) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_CROSS_TRANSACTION, ['NESTED_OWNED_TRANSACTION'], { testOnly });
   }
 
   let workCompleted = false;
   let helperReturned = false;
+  let mutationPhase = 'PRE';
   let returnedIds = null;
   let capturedIdentity = null;
   let baselineAllAbsent = false;
@@ -752,8 +810,21 @@ async function executeCanonicalMutationSequence(spec) {
   const sqlProbe = instrumentClientSql(client);
   try {
     const value = await withOwnedWriteLeaseTransaction(client, async () => {
+      await assertOwnedWriteLeaseTransaction(client);
+      if (activeOwnedClients.has(client)) throw codedFailure('DENY_CROSS_TRANSACTION');
+      activeOwnedClients.add(client);
+      try {
       const innerStop = assertB6SessionSecurityCheckpoint(session);
       if (!innerStop.ok) throw codedFailure('DENY_STOP_OR_REVOCATION');
+      const revoked = await awaitRegistry(registries.isRevoked(jti, registryScope(plan)));
+      if (!revoked.ok) throw codedFailure('DENY_STOP_OR_REVOCATION');
+      const presented = await awaitRegistry(registries.consumeJti(jti, presentationBinding));
+      if (!presented.ok) {
+        const replay = presented.decision === 'DENY_REPLAY'
+          || (Array.isArray(presented.reasons) && presented.reasons.includes('JTI_REPLAY'));
+        throw codedFailure(replay ? 'DENY_REPLAY' : 'DENY_PRESENTATION');
+      }
+      mutationPhase = 'MUTATION';
       const bindInput = internalBindInput(plan, request, identity, admission.attemptNumber);
       const auditInput = internalAuditInput(plan, request, action, admission.attemptNumber);
       const evidenceInput = internalEvidenceInput(plan, request, action, admission.attemptNumber);
@@ -796,32 +867,18 @@ async function executeCanonicalMutationSequence(spec) {
           throw codedFailure('DENY_STALE_OR_FOREIGN_LEASE');
         }
         const originalBindExpectedVersion = prior.bindExpectedVersion;
-        if (
-          !Number.isSafeInteger(originalBindExpectedVersion)
-          || !Number.isSafeInteger(validated.lease.version)
-          || validated.lease.version !== originalBindExpectedVersion
-        ) {
+        const validatedVersion = parseCanonicalDbInteger(validated.lease.version);
+        const expectedVersion = parseCanonicalDbInteger(originalBindExpectedVersion);
+        const validatedEpoch = parseCanonicalDbInteger(validated.lease.fencingEpoch);
+        const priorEpoch = parseCanonicalDbInteger(prior.fencingEpoch);
+        if (expectedVersion == null || validatedVersion == null || validatedVersion !== expectedVersion) {
           throw codedFailure('DENY_STALE_OR_FOREIGN_LEASE');
         }
-        const projected = projectFromTrustedValidateWriteLease({
-          ok: true,
-          trustedValidateWriteLease: true,
-          lease: validated.lease,
-        }, txnHandle, {
-          leaseKey: prior.leaseId,
-          fencingEpoch: prior.fencingEpoch,
-          taskId: prior.taskId,
-          principalId: request.principalId,
-          resourceKey: request.resourceId,
-        });
-        if (!projected?.ok || !isDbProvenLeaseContext(projected.context)) {
-          throw codedFailure('DENY_VALIDATION');
+        if (validatedEpoch == null || priorEpoch == null || validatedEpoch !== priorEpoch) {
+          throw codedFailure('DENY_STALE_OR_FOREIGN_LEASE');
         }
-        if (assertContextBoundToTransaction(projected.context, bindTxn).ok) {
+        if (activeOwnedClients.has(client) !== true) {
           throw codedFailure('DENY_CROSS_TRANSACTION');
-        }
-        if (!assertContextBoundToTransaction(projected.context, txnHandle).ok) {
-          throw codedFailure('DENY_VALIDATION');
         }
         const released = await releaseTaskClaimLeaseInTransaction(client, {
           taskId: prior.taskId,
@@ -840,10 +897,14 @@ async function executeCanonicalMutationSequence(spec) {
       if (!audit || audit.ok !== true) throw codedFailure('DENY_ROLLBACK');
       const evidence = await appendEvidenceInTransaction(client, evidenceInput);
       if (!evidence || evidence.ok !== true) throw codedFailure('DENY_ROLLBACK');
+      mutationPhase = 'FINAL_GATE';
       const finalGate = await enforceFinalPreCommitCheckpoint(session, registries, jti, plan);
       if (!finalGate.ok) throw codedFailure(finalGate.code || 'DENY_STOP_OR_REVOCATION');
       workCompleted = true;
       return returnedIds || Object.freeze({ released: true });
+      } finally {
+        activeOwnedClients.delete(client);
+      }
     });
     helperReturned = true;
     const poststate = await observeB6CommitIdentities(client, capturedIdentity);
@@ -856,13 +917,14 @@ async function executeCanonicalMutationSequence(spec) {
       prestate: baselineObservation,
       observed: poststate,
       identities: returnedIds || capturedIdentity || null,
+      attemptId: plan.attemptId,
+      sessionRef: (identity && identity.jtiSha256) || `session-${plan.attemptId}`,
     });
       if (outcome !== B6_COMMIT_OUTCOMES.COMMITTED) {
       captureB6TerminalEvidenceSnapshot(session);
       invalidateB6AuthorizedLabSession(session, outcome);
       return deny(outcomeDecision(outcome), [outcome, 'NO_BLIND_RETRY'], { testOnly });
     }
-    invalidateContextsForTransaction(txnHandle);
     if (action === 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT') {
       const ids = value && value.leaseId ? value : returnedIds;
       if (!ids) return deny(B6_BOUNDARY_DECISIONS.DENY_VALIDATION, ['IDS_MISSING_AFTER_COMMIT'], { testOnly });
@@ -871,7 +933,7 @@ async function executeCanonicalMutationSequence(spec) {
         authentic: authentic === true,
         source: authentic === true ? 'CANONICAL_DB' : 'CANONICAL_RETURN_NON_AUTHENTIC',
       });
-      bindTxnBySession.set(session, txnHandle);
+      bindGenerationBySession.set(session, (bindGenerationBySession.get(session) || 0) + 1);
       return Object.freeze({
         ok: true,
         decision: B6_BOUNDARY_DECISIONS.ALLOW,
@@ -887,8 +949,8 @@ async function executeCanonicalMutationSequence(spec) {
           bindOutcome: 'COMMITTED',
           committed: true,
           leaseIdPresent: typeof poststate?.lease?.identity === 'string' && poststate.lease.identity.length > 0,
-          fencingEpochPresent: Number.isSafeInteger(poststate?.lease?.fencingEpoch),
-          observedVersionPresent: Number.isSafeInteger(poststate?.lease?.version),
+          fencingEpochPresent: parseCanonicalDbInteger(poststate?.lease?.fencingEpoch) != null,
+          observedVersionPresent: parseCanonicalDbInteger(poststate?.lease?.version) != null,
           sqlAttempted: sqlProbe.sqlAttempted,
           sqlObservedSuccess: sqlProbe.sqlObservedSuccess,
           unauthorizedRowCount: 0,
@@ -919,8 +981,8 @@ async function executeCanonicalMutationSequence(spec) {
         crossTransactionDenied: true,
         sessionInvalidated: true,
         leaseIdPresent: typeof poststate?.lease?.identity === 'string' && poststate.lease.identity.length > 0,
-        fencingEpochPresent: Number.isSafeInteger(poststate?.lease?.fencingEpoch),
-        observedVersionPresent: Number.isSafeInteger(poststate?.lease?.version),
+        fencingEpochPresent: parseCanonicalDbInteger(poststate?.lease?.fencingEpoch) != null,
+        observedVersionPresent: parseCanonicalDbInteger(poststate?.lease?.version) != null,
         sqlAttempted: sqlProbe.sqlAttempted,
         sqlObservedSuccess: sqlProbe.sqlObservedSuccess,
         unauthorizedRowCount: 0,
@@ -936,7 +998,15 @@ async function executeCanonicalMutationSequence(spec) {
       }),
     });
   } catch (error) {
-    invalidateContextsForTransaction(txnHandle);
+    activeOwnedClients.delete(client);
+    const code = error && typeof error.publicCode === 'string' ? error.publicCode : null;
+    if (
+      mutationPhase === 'PRE'
+      && (code === 'DENY_REPLAY' || code === 'DENY_PRESENTATION' || code === 'DENY_STOP_OR_REVOCATION')
+    ) {
+      const decision = B6_BOUNDARY_DECISIONS[code] || B6_BOUNDARY_DECISIONS.DENY_DEFAULT_FAIL_CLOSED;
+      return deny(decision, [decision, 'NO_BLIND_RETRY'], { testOnly });
+    }
     const observed = await observeB6CommitIdentities(client, capturedIdentity || {
       presentationId: 'unobserved',
       taskId: request.taskId,
@@ -956,6 +1026,8 @@ async function executeCanonicalMutationSequence(spec) {
       prestate: baselineObservation,
       baselineAllAbsent: baselineAllAbsent === true,
       identities: capturedIdentity,
+      attemptId: plan.attemptId,
+      sessionRef: (identity && identity.jtiSha256) || `session-${plan.attemptId}`,
     });
     if (
       outcome === B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN
@@ -992,15 +1064,15 @@ async function executeCanonicalMutationSequence(spec) {
   }
 }
 
-function requireBrandedClient(session) {
-  const client = readB6LifecycleOwnedClient(session);
+function requireBrandedClient(session, ticket) {
+  const client = readB6LifecycleOwnedClient(session, ticket);
   const binding = readB6OwnedClientBinding(session);
   if (!client || !isB6PrivatelyOwnedClient(client, binding)) return null;
   return client;
 }
 
-async function composeGenuine(session, request, admission, action) {
-  const client = requireBrandedClient(session);
+async function composeGenuine(session, request, admission, action, ticket) {
+  const client = requireBrandedClient(session, ticket);
   if (!client) {
     return deny(B6_BOUNDARY_DECISIONS.DENY_OWNED_CLIENT, [
       'OWNED_CLIENT_NOT_BOUND',
@@ -1025,7 +1097,7 @@ async function composeGenuine(session, request, admission, action) {
   });
 }
 
-async function runLivePhase(session, request, action) {
+async function runLivePhase(session, request, action, ticket) {
   const callerReject = callerAuthorityViolation(request);
   if (callerReject) return deny(B6_BOUNDARY_DECISIONS.DENY_CALLER_AUTHORITY, [callerReject]);
   if (!isLiveB6AuthorizedLabSession(session)) {
@@ -1040,7 +1112,7 @@ async function runLivePhase(session, request, action) {
     principalId: request.principalId,
     taskId: request.taskId,
     resourceId: request.resourceId,
-  }, async (admission) => composeGenuine(session, request, admission, action));
+  }, async (admission) => composeGenuine(session, request, admission, action, ticket));
   if (!result.ok && result.evidence == null) {
     return deny(B6_BOUNDARY_DECISIONS.DENY_ADMISSION, result.reasons || ['ADMISSION']);
   }
@@ -1051,14 +1123,28 @@ export async function bindTaskClaimLeaseWithAudit(session, request, deps) {
   if (deps !== undefined) {
     return deny(B6_BOUNDARY_DECISIONS.DENY_CALLER_AUTHORITY, ['CALLER_DEPS_NOT_AUTHORITY']);
   }
-  return runLivePhase(session, request, 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT');
+  return runLivePhase(session, request, 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT', null);
 }
 
 export async function releaseTaskClaimLeaseWithAudit(session, request, deps) {
   if (deps !== undefined) {
     return deny(B6_BOUNDARY_DECISIONS.DENY_CALLER_AUTHORITY, ['CALLER_DEPS_NOT_AUTHORITY']);
   }
-  return runLivePhase(session, request, 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT');
+  return runLivePhase(session, request, 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT', null);
+}
+
+export async function bindTaskClaimLeaseWithLifecycleTicket(session, request, ticket) {
+  if (!ticket || typeof ticket !== 'object' || ticket.cloned === true || ticket.testOnly === true) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_OWNED_CLIENT, ['LIFECYCLE_TICKET_REQUIRED']);
+  }
+  return runLivePhase(session, request, 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT', ticket);
+}
+
+export async function releaseTaskClaimLeaseWithLifecycleTicket(session, request, ticket) {
+  if (!ticket || typeof ticket !== 'object' || ticket.cloned === true || ticket.testOnly === true) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_OWNED_CLIENT, ['LIFECYCLE_TICKET_REQUIRED']);
+  }
+  return runLivePhase(session, request, 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT', ticket);
 }
 
 function refuseSkip(options, flag, decision) {

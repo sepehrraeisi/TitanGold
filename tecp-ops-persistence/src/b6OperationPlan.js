@@ -375,6 +375,8 @@ function validateLeaseIdempotencyBindingRules(rules) {
       reasons: ['FENCING_EPOCH_IS_NOT_TASK_VERSION'],
     };
   }
+  // The flag requires distinct semantic fields (epoch versus observed version).
+  // Equal numeric values are legal and are not a plan-validation failure.
   if (rules.releaseExpectedVersionSource !== 'OBSERVED_LEASE_VERSION') {
     return {
       ok: false,

@@ -3685,6 +3685,8 @@ export function evaluateTier3FinalExecutionReadiness(input = {}, deps = {}) {
 const b6HarnessLifecycleCounters = { prepare: 0, start: 0, client: 0, schema: 0, suite: 0 };
 const b6OwnedBrand = new WeakMap();
 const b6ClientBySession = new WeakMap();
+const b6LifecycleTickets = new WeakMap();
+let b6LifecycleOwnerDepth = 0;
 const connectedGraphContexts = new WeakSet();
 const b6LiveGraphFollowUp = new WeakMap();
 
@@ -3737,10 +3739,26 @@ export function readB6OwnedClientBinding(session) {
   });
 }
 
-export function readB6LifecycleOwnedClient(session) {
+function issueB6LifecycleAccessTicket(session, client) {
+  const ticket = Object.freeze({
+    kind: 'B6_LIFECYCLE_OWNED_CLIENT_TICKET',
+    custodyClass: OPS_PILOT_LIVE_CUSTODY_CLASS_FUNCTIONAL_LAB,
+  });
+  b6LifecycleTickets.set(ticket, Object.freeze({ session, client }));
+  return ticket;
+}
+
+export function readB6LifecycleOwnedClient(session, ticket) {
+  if (b6LifecycleOwnerDepth < 1) return null;
+  if (!ticket || typeof ticket !== 'object') return null;
+  if (ticket.kind !== 'B6_LIFECYCLE_OWNED_CLIENT_TICKET') return null;
+  if (ticket.custodyClass !== OPS_PILOT_LIVE_CUSTODY_CLASS_FUNCTIONAL_LAB) return null;
+  if (ticket.testOnly === true || ticket.cloned === true || ticket.forged === true) return null;
+  if (ticket.ohsaCustodyClaimed === true || ticket.claimOhsaIndependentCustody === true) return null;
+  const record = b6LifecycleTickets.get(ticket);
+  if (!record || record.session !== session) return null;
   const client = b6ClientBySession.get(session);
-  const binding = client ? b6OwnedBrand.get(client) : null;
-  if (!client || !binding) return null;
+  if (!client || client !== record.client) return null;
   return client;
 }
 
@@ -3984,6 +4002,7 @@ async function executeB6OwnedLifecycle(input, mode) {
     });
   }
   let postgresActions = 0;
+  b6LifecycleOwnerDepth += 1;
   let outcome = {
     ok: false,
     decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
@@ -4050,6 +4069,7 @@ async function executeB6OwnedLifecycle(input, mode) {
       liveEligible: false,
     };
   } finally {
+    if (b6LifecycleOwnerDepth > 0) b6LifecycleOwnerDepth -= 1;
     stages.push('CLOSE_STOP_CLEANUP');
     try {
       const ended = await endAllRegisteredOwnedClientsForController(controller);
@@ -4420,6 +4440,7 @@ async function evaluateB6ConnectedLiveGraph(spec) {
       lifecycleId,
     };
     brandB6OwnedClient(sessionResult.session, spec.ownedProofClient, brandBinding);
+    const lifecycleTicket = issueB6LifecycleAccessTicket(sessionResult.session, spec.ownedProofClient);
     if (isB6PrivatelyOwnedClient(spec.ownedProofClient, brandBinding) !== true) {
       return closedGraphResult(spec, {
         reasons: Object.freeze(['OWNED_CLIENT_BRAND_MISMATCH']),
@@ -4469,6 +4490,8 @@ async function evaluateB6ConnectedLiveGraph(spec) {
       bindRequest,
       releaseRequest,
       producerContracts: produced.producerContracts,
+      lifecycleTicket,
+      harnessInvocationContext: spec.harnessInvocationContext,
     });
     sessionMod.captureB6TerminalEvidenceSnapshot(sessionResult.session);
     if (sessionMod.isLiveB6AuthorizedLabSession(sessionResult.session)) {

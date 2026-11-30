@@ -366,6 +366,8 @@ describe('S2 B6 R7 operation reconciliation discriminators', () => {
       helperReturned: true,
       workCompleted: true,
       commitResponseFailed: false,
+      attemptId: 'attempt-1',
+      sessionRef: 'session-1',
       prestate: {
         presentation: { state: 'PRESENT', identity: 'presentation-1' },
         task: { state: 'PRESENT', identity: 'task-1' },

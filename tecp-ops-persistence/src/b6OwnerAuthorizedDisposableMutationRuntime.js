@@ -22,10 +22,10 @@ import {
   B6_ACCEPTANCE_AUTHENTIC,
   B6_ACCEPTANCE_STRUCTURAL,
   B6_COMMIT_OUTCOMES,
-  bindTaskClaimLeaseWithAudit,
+  bindTaskClaimLeaseWithLifecycleTicket,
   classifyB6IdentityReconciliation,
   createTestOnlyB6DispatchDouble,
-  releaseTaskClaimLeaseWithAudit,
+  releaseTaskClaimLeaseWithLifecycleTicket,
 } from './authorityControlledOperationalDispatchBoundary.js';
 
 export const B6_SUITE_PATH = 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js';
@@ -128,7 +128,7 @@ function sealSqlObservation(caseId, details) {
       authorization: typeof details.authorization === 'string' ? details.authorization : null,
     }),
   });
-  producerLatch.add(observation);
+  rememberProducer(observation);
   return observation;
 }
 
@@ -183,6 +183,36 @@ async function caseExactPlan(ctx) {
 }
 
 const producerLatch = new WeakSet();
+const moduleProduced = new WeakSet();
+
+function parseCanonicalDbInteger(value) {
+  if (typeof value === 'bigint') return value >= 1n ? value : null;
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 1) return null;
+    return BigInt(value);
+  }
+  if (typeof value !== 'string' || !/^[1-9][0-9]*$/.test(value)) return null;
+  try {
+    const parsed = BigInt(value);
+    return parsed >= 1n ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function dbIntegerPresent(value) {
+  return parseCanonicalDbInteger(value) != null;
+}
+
+function rememberProducer(value) {
+  if (!value || typeof value !== 'object') return false;
+  moduleProduced.add(value);
+  if (value.cloned === true || value.testOnly === true || value.forged === true || value.synthetic === true) {
+    return false;
+  }
+  producerLatch.add(value);
+  return true;
+}
 
 function derivedObservation(ctx, caseId) {
   if (!ctx || Object.prototype.hasOwnProperty.call(ctx, 'privateObservations')) return null;
@@ -273,7 +303,7 @@ async function caseBind(ctx) {
   const rejected = rejectCallerShapedCase(ctx);
   if (rejected) return { ok: false, reason: rejected };
   captureB6TerminalEvidenceSnapshot(ctx.session);
-  const bound = await bindTaskClaimLeaseWithAudit(ctx.session, ctx.bindRequest);
+  const bound = await bindTaskClaimLeaseWithLifecycleTicket(ctx.session, ctx.bindRequest, ctx.lifecycleTicket);
   if (!bound || bound.ok !== true || bound.testOnly === true || bound.authenticLiveAcceptance !== true) {
     return { ok: false, reason: bound && bound.testOnly === true ? 'TEST_ONLY_NOT_AUTHENTIC' : 'BIND' };
   }
@@ -281,14 +311,15 @@ async function caseBind(ctx) {
   if (!evidence) return { ok: false, reason: 'BIND' };
   const observed = bound.identityObservation;
   const counts = boundaryEvidenceCounts(bound);
-  const fencingEpochPresent = Number.isSafeInteger(observed?.lease?.fencingEpoch);
-  const observedVersionPresent = Number.isSafeInteger(observed?.lease?.version);
+  const fencingEpochPresent = dbIntegerPresent(observed?.lease?.fencingEpoch);
+  const observedVersionPresent = dbIntegerPresent(observed?.lease?.version);
   const leaseIdPresent = typeof observed?.lease?.identity === 'string' && observed.lease.identity.length > 0;
   if (
     counts.sqlAttempted == null
     || counts.sqlAttempted < 1
     || counts.sqlObservedSuccess == null
     || counts.sqlObservedSuccess < 1
+    || counts.sqlObservedSuccess > counts.sqlAttempted
     || !fencingEpochPresent
     || !observedVersionPresent
     || !leaseIdPresent
@@ -317,7 +348,7 @@ async function caseRelease(ctx) {
   const rejected = rejectCallerShapedCase(ctx);
   if (rejected) return { ok: false, reason: rejected };
   captureB6TerminalEvidenceSnapshot(ctx.session);
-  const released = await releaseTaskClaimLeaseWithAudit(ctx.session, ctx.releaseRequest);
+  const released = await releaseTaskClaimLeaseWithLifecycleTicket(ctx.session, ctx.releaseRequest, ctx.lifecycleTicket);
   if (!released || released.ok !== true || released.testOnly === true || released.result?.freshContext !== true || released.authenticLiveAcceptance !== true) {
     return { ok: false, reason: released && released.testOnly === true ? 'TEST_ONLY_NOT_AUTHENTIC' : 'RELEASE' };
   }
@@ -325,8 +356,8 @@ async function caseRelease(ctx) {
   if (!evidence) return { ok: false, reason: 'RELEASE' };
   const observed = released.identityObservation;
   const counts = boundaryEvidenceCounts(released);
-  const fencingEpochPresent = Number.isSafeInteger(observed?.lease?.fencingEpoch);
-  const observedVersionPresent = Number.isSafeInteger(observed?.lease?.version);
+  const fencingEpochPresent = dbIntegerPresent(observed?.lease?.fencingEpoch);
+  const observedVersionPresent = dbIntegerPresent(observed?.lease?.version);
   const leaseIdPresent = typeof observed?.lease?.identity === 'string' && observed.lease.identity.length > 0;
   const releasedState = observed?.lease?.status === 'RELEASED' && observed?.lease?.releasedAt != null;
   if (
@@ -334,6 +365,7 @@ async function caseRelease(ctx) {
     || counts.sqlAttempted < 1
     || counts.sqlObservedSuccess == null
     || counts.sqlObservedSuccess < 1
+    || counts.sqlObservedSuccess > counts.sqlAttempted
     || !fencingEpochPresent
     || !observedVersionPresent
     || !leaseIdPresent
@@ -384,9 +416,20 @@ async function caseFencing(ctx) {
       honestNonExecution: true,
     };
   }
-  const epoch = observed.fencingEpoch;
-  if (!Number.isSafeInteger(epoch) || epoch < 1) return { ok: false, reason: 'FENCING' };
-  if (observed.observedLeaseVersion === epoch) return { ok: false, reason: 'FENCING_EQUALS_VERSION' };
+  const epoch = parseCanonicalDbInteger(observed.fencingEpoch);
+  const version = parseCanonicalDbInteger(observed.observedLeaseVersion);
+  if (epoch == null || version == null) return { ok: false, reason: 'FENCING' };
+  if (
+    observed.expectedVersionSource === 'FENCING_EPOCH'
+    || (
+      observed.expectedVersion != null
+      && parseCanonicalDbInteger(observed.expectedVersion) != null
+      && parseCanonicalDbInteger(observed.expectedVersion) === epoch
+      && parseCanonicalDbInteger(observed.expectedVersion) !== version
+    )
+  ) {
+    return { ok: false, reason: 'FENCING_IS_NOT_EXPECTED_VERSION' };
+  }
   const observation = sealSqlObservation('LEASE_FENCING_OWNERSHIP', {
     attemptId: evidence.attemptId,
     sessionRef: evidence.sessionRef,
@@ -396,8 +439,8 @@ async function caseFencing(ctx) {
     transactionOutcome: 'OBSERVED',
     unauthorizedRowCount: 0,
     leaseIdPresent: true,
-    fencingEpochPresent: true,
-    observedVersionPresent: Number.isSafeInteger(observed.observedLeaseVersion),
+    fencingEpochPresent: dbIntegerPresent(observed.fencingEpoch),
+    observedVersionPresent: dbIntegerPresent(observed.observedLeaseVersion),
   });
   return { ok: true, caseId: 'LEASE_FENCING_OWNERSHIP', observation };
 }
@@ -711,6 +754,13 @@ export async function executeB6PositiveSqlProof(input = {}) {
       ...outcome.observation.record,
       caseId,
       acceptanceKind: B6_SQL_CASE_ACCEPTANCE,
+      producer: 'BOUNDARY_OR_LIFECYCLE',
+      attemptId: outcome.observation.attemptId,
+      sessionRef: outcome.observation.sessionRef,
+      operationPlanSha256: outcome.observation.operationPlanSha256,
+      testOnly: false,
+      cloned: false,
+      forged: false,
     }));
   }
   const identity = getB6SessionIdentity(input.session);
@@ -737,7 +787,7 @@ export async function executeB6PositiveSqlProof(input = {}) {
     acceptanceClass: 'SQL_PHASE_ACCEPTANCE',
     authenticLiveAcceptance: false,
   });
-  producerLatch.add(phase);
+  rememberProducer(phase);
   return phase;
 }
 
@@ -757,9 +807,51 @@ function samePrivateBinding(sqlPhase, lifecycle) {
   return true;
 }
 
+function caseCountsTruthful(entry) {
+  const attempted = entry.sqlAttempted;
+  const success = entry.sqlObservedSuccess;
+  if (!Number.isSafeInteger(attempted) || attempted < 0) return false;
+  if (!Number.isSafeInteger(success) || success < 0 || success > attempted) return false;
+  const outcome = entry.transactionOutcome;
+  if (outcome === 'NOT_EXECUTED' || outcome === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED') {
+    return attempted === 0 && success === 0 && entry.passed !== true && entry.negativeExecuted === false;
+  }
+  if (
+    (entry.caseId === 'AUTHORIZED_BIND_COMMITTED' || entry.caseId === 'FRESH_CONTEXT_RELEASE')
+    && outcome === 'COMMITTED'
+  ) {
+    return attempted >= 1 && success >= 1 && entry.passed === true;
+  }
+  return true;
+}
+
 function requiredSqlCasesPresent(sqlPhase) {
-  const cases = Array.isArray(sqlPhase?.cases) ? sqlPhase.cases : [];
-  const seen = new Set(cases.filter((entry) => entry && typeof entry.caseId === 'string').map((entry) => entry.caseId));
+  const cases = Array.isArray(sqlPhase?.cases) ? sqlPhase.cases : null;
+  if (!cases || cases.length !== REQUIRED_SQL_CASES.length) return false;
+  const seen = new Set();
+  for (const entry of cases) {
+    if (!entry || typeof entry !== 'object' || typeof entry.caseId !== 'string') return false;
+    if (seen.has(entry.caseId) || !REQUIRED_SQL_CASES.includes(entry.caseId)) return false;
+    seen.add(entry.caseId);
+    if (entry.cloned === true || entry.testOnly === true || entry.forged === true || entry.synthetic === true) {
+      return false;
+    }
+    if (entry.producer != null && entry.producer !== 'BOUNDARY_OR_LIFECYCLE') return false;
+    if (entry.acceptanceKind != null && entry.acceptanceKind !== B6_SQL_CASE_ACCEPTANCE) return false;
+    if (entry.attemptId != null && entry.attemptId !== sqlPhase.attemptId) return false;
+    if (entry.sessionRef != null && entry.sessionRef !== sqlPhase.sessionRef) return false;
+    if (entry.operationPlanSha256 != null && entry.operationPlanSha256 !== sqlPhase.operationPlanSha256) return false;
+    const receipt = entry.receipt;
+    if (receipt != null) {
+      if (typeof receipt !== 'object') return false;
+      if (receipt.cloned === true || receipt.testOnly === true || receipt.forged === true) return false;
+      if (receipt.producer != null && receipt.producer !== 'BOUNDARY_OR_LIFECYCLE') return false;
+      if (receipt.attemptId !== sqlPhase.attemptId) return false;
+      if (receipt.sessionRef !== sqlPhase.sessionRef) return false;
+      if (receipt.operationPlanSha256 !== sqlPhase.operationPlanSha256) return false;
+    }
+    if (!caseCountsTruthful(entry)) return false;
+  }
   return REQUIRED_SQL_CASES.every((caseId) => seen.has(caseId));
 }
 
@@ -994,7 +1086,7 @@ export async function executeSignedPlanStructuralRoute(input = {}) {
     fencingEpoch: bound?.identityObservation?.lease?.fencingEpoch ?? null,
     observedLeaseVersion: bound?.identityObservation?.lease?.version ?? null,
   });
-  producerLatch.add(record);
+  rememberProducer(record);
   return Object.freeze({
     ok: true,
     decision: 'ALLOW_STRUCTURAL',
@@ -1148,7 +1240,7 @@ function latchProducerRow(caseId, fields) {
     callerSupplied: false,
     ...fields,
   });
-  producerLatch.add(row);
+  rememberProducer(row);
   return row;
 }
 
@@ -1312,7 +1404,7 @@ export function createHarnessBoundProducerContracts(binding, harnessCtx) {
     ...shared,
     cases,
   });
-  producerLatch.add(bag);
+  rememberProducer(bag);
   return Object.freeze({ ok: true, producerContracts: bag });
 }
 
@@ -1388,7 +1480,7 @@ export function consumePrivateLifecycleReceipt(receipt) {
     cloned: false,
     forged: false,
   });
-  producerLatch.add(phase);
+  rememberProducer(phase);
   return phase;
 }
 
@@ -1430,9 +1522,18 @@ export function issueNonAuthenticLifecycleReceiptForTest(fields) {
   return issueSameModuleTestReceipt(fields);
 }
 
-export function latchStructuralBudgetPhases(sqlPhase, lifecycle) {
+function latchStructuralBudgetPhases(sqlPhase, lifecycle) {
+  if (!sqlPhase || !lifecycle || typeof sqlPhase !== 'object' || typeof lifecycle !== 'object') return false;
+  if (moduleProduced.has(sqlPhase) !== true || moduleProduced.has(lifecycle) !== true) return false;
+  if (sqlPhase.cloned === true || sqlPhase.testOnly === true || sqlPhase.forged === true || sqlPhase.synthetic === true) {
+    return false;
+  }
+  if (lifecycle.cloned === true || lifecycle.testOnly === true || lifecycle.forged === true || lifecycle.synthetic === true) {
+    return false;
+  }
   producerLatch.add(sqlPhase);
   producerLatch.add(lifecycle);
+  return true;
 }
 function r8SeamPlan(attemptId) {
   return validateB6OperationPlan({
@@ -1619,14 +1720,18 @@ export async function assertB6R8OfflineDiscriminators() {
     forged: false,
     synthetic: false,
   });
-  latchStructuralBudgetPhases(sqlPhase, lifecycle);
+  assert.equal(latchStructuralBudgetPhases(sqlPhase, lifecycle), false);
   const aggregate = finalizeB6AuthenticAggregate(sqlPhase, lifecycle);
-  assert.equal(aggregate.ok, true);
+  assert.equal(aggregate.ok, false);
   assert.equal(aggregate.authenticLiveAcceptance, false);
-  assert.equal(aggregate.acceptanceClass, B6_ACCEPTANCE_STRUCTURAL);
-  assert.equal(aggregate.scenarioBudget, 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED');
   assert.notEqual(aggregate.acceptanceClass, B6_ACCEPTANCE_AUTHENTIC);
   assert.equal(isAuthenticLiveB6Acceptance(aggregate), false);
   assert.equal(isAuthenticLiveB6Acceptance(aggregate.aggregate), false);
+  const clonedPhase = Object.freeze({ ...sqlPhase, cloned: true });
+  const testOnlyPhase = Object.freeze({ ...sqlPhase, testOnly: true });
+  assert.equal(latchStructuralBudgetPhases(clonedPhase, lifecycle), false);
+  assert.equal(latchStructuralBudgetPhases(testOnlyPhase, lifecycle), false);
+  assert.equal(finalizeB6AuthenticAggregate(clonedPhase, lifecycle).authenticLiveAcceptance, false);
+  assert.equal(finalizeB6AuthenticAggregate(testOnlyPhase, lifecycle).authenticLiveAcceptance, false);
 }
 

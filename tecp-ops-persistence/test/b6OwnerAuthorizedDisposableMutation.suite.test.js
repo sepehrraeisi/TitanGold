@@ -6,6 +6,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { OPS_PILOT_B6_LIVE_ELIGIBILITY } from '../src/disposableOpsPilotDbHarness.js';
+import * as b6RuntimeModule from '../src/b6OwnerAuthorizedDisposableMutationRuntime.js';
 import {
   captureB6TerminalEvidenceSnapshot,
   createNonAuthenticB6SessionSeam,
@@ -47,7 +48,6 @@ import {
   isB6CaseExecutorInstalled,
   issueNonAuthenticLifecycleReceiptForTest,
   issueOwnedLifecycleReceipt,
-  latchStructuralBudgetPhases,
   produceB6SqlCaseObservation,
   runB6OwnerAuthorizedDisposableMutationSuite,
   validateB6AggregateEvidence,
@@ -351,6 +351,265 @@ describe('S2 B6 R6 aggregate provenance discriminators', () => {
     assert.equal(OPS_PILOT_B6_LIVE_ELIGIBILITY, false);
   });
 
+});
+
+describe('S2 B6 R9 REQA security corrections', () => {
+  it('REQA-01 public latch cannot mint authentic evidence', () => {
+    assert.equal(b6RuntimeModule.latchStructuralBudgetPhases, undefined);
+    const lifecycle = {
+      ok: true,
+      acceptanceKind: B6_LIFECYCLE_ACCEPTANCE,
+      source: 'LIFECYCLE_OWNER',
+      producer: 'BOUNDARY_OR_LIFECYCLE',
+      clientEndValidated: true,
+      stopValidated: true,
+      cleanupValidated: true,
+      attemptId: 'reqa01',
+      sessionRef: 'reqa01-session',
+      operationPlanSha256: 'ab'.repeat(32),
+      testOnly: false,
+      cloned: false,
+      forged: false,
+    };
+    const sqlPhase = {
+      ok: true,
+      acceptanceClass: 'SQL_PHASE_ACCEPTANCE',
+      attemptId: 'reqa01',
+      sessionRef: 'reqa01-session',
+      operationPlanSha256: 'ab'.repeat(32),
+      testOnly: false,
+      cloned: false,
+      forged: false,
+      cases: getB6RequiredSqlCaseIds().map((caseId) => ({
+        caseId,
+        passed: caseId !== 'COMMITTED_OPERATIONAL_REPLAY_DENIAL',
+        producer: 'BOUNDARY_OR_LIFECYCLE',
+        acceptanceKind: B6_SQL_CASE_ACCEPTANCE,
+        attemptId: 'reqa01',
+        sessionRef: 'reqa01-session',
+        operationPlanSha256: 'ab'.repeat(32),
+        sqlAttempted: 0,
+        sqlObservedSuccess: 0,
+        transactionOutcome: 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
+        negativeExecuted: false,
+        authorization: 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
+      })),
+    };
+    const caller = finalizeB6AuthenticAggregate(sqlPhase, lifecycle);
+    assert.equal(caller.authenticLiveAcceptance, false);
+    assert.equal(isAuthenticLiveB6Acceptance(caller), false);
+    const cloned = finalizeB6AuthenticAggregate(
+      { ...sqlPhase, cloned: true },
+      { ...lifecycle, cloned: true },
+    );
+    assert.equal(cloned.ok, false);
+    assert.equal(cloned.authenticLiveAcceptance, false);
+    const testOnly = finalizeB6AuthenticAggregate(
+      { ...sqlPhase, testOnly: true },
+      { ...lifecycle, testOnly: true },
+    );
+    assert.equal(testOnly.authenticLiveAcceptance, false);
+  });
+
+  it('REQA-07 rejects duplicate extra foreign and mismatched receipts', () => {
+    const lifecycle = {
+      ok: true,
+      acceptanceKind: B6_LIFECYCLE_ACCEPTANCE,
+      source: 'LIFECYCLE_OWNER',
+      producer: 'BOUNDARY_OR_LIFECYCLE',
+      clientEndValidated: true,
+      stopValidated: true,
+      cleanupValidated: true,
+      attemptId: 'reqa07',
+      sessionRef: 'reqa07-session',
+      operationPlanSha256: 'cd'.repeat(32),
+    };
+    const base = getB6RequiredSqlCaseIds().map((caseId) => ({
+      caseId,
+      passed: false,
+      producer: 'BOUNDARY_OR_LIFECYCLE',
+      acceptanceKind: B6_SQL_CASE_ACCEPTANCE,
+      attemptId: 'reqa07',
+      sessionRef: 'reqa07-session',
+      operationPlanSha256: 'cd'.repeat(32),
+      sqlAttempted: 0,
+      sqlObservedSuccess: 0,
+      transactionOutcome: 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
+      negativeExecuted: false,
+    }));
+    const duplicate = finalizeB6AuthenticAggregate({
+      ok: true,
+      acceptanceClass: 'SQL_PHASE_ACCEPTANCE',
+      attemptId: 'reqa07',
+      sessionRef: 'reqa07-session',
+      operationPlanSha256: 'cd'.repeat(32),
+      cases: [base[0], ...base],
+    }, lifecycle);
+    assert.equal(duplicate.ok, false);
+    assert.ok(duplicate.reasons.includes('REQUIRED_SQL_CASES_MISSING'));
+    const extra = finalizeB6AuthenticAggregate({
+      ok: true,
+      acceptanceClass: 'SQL_PHASE_ACCEPTANCE',
+      attemptId: 'reqa07',
+      sessionRef: 'reqa07-session',
+      operationPlanSha256: 'cd'.repeat(32),
+      cases: [...base, { ...base[0], caseId: 'EXTRA_CASE' }],
+    }, lifecycle);
+    assert.equal(extra.ok, false);
+    const foreign = finalizeB6AuthenticAggregate({
+      ok: true,
+      acceptanceClass: 'SQL_PHASE_ACCEPTANCE',
+      attemptId: 'reqa07',
+      sessionRef: 'reqa07-session',
+      operationPlanSha256: 'cd'.repeat(32),
+      cases: base.map((entry, index) => (index === 0 ? { ...entry, producer: 'FOREIGN' } : entry)),
+    }, lifecycle);
+    assert.equal(foreign.ok, false);
+    const mismatched = finalizeB6AuthenticAggregate({
+      ok: true,
+      acceptanceClass: 'SQL_PHASE_ACCEPTANCE',
+      attemptId: 'reqa07',
+      sessionRef: 'reqa07-session',
+      operationPlanSha256: 'cd'.repeat(32),
+      cases: base.map((entry, index) => (index === 0 ? {
+        ...entry,
+        receipt: {
+          attemptId: 'other',
+          sessionRef: 'reqa07-session',
+          operationPlanSha256: 'cd'.repeat(32),
+          producer: 'BOUNDARY_OR_LIFECYCLE',
+        },
+      } : entry)),
+    }, lifecycle);
+    assert.equal(mismatched.ok, false);
+    assert.equal(mismatched.authenticLiveAcceptance, false);
+  });
+
+  function leaseRow(fencing, version, status = 'ACTIVE', releasedAt = null) {
+    return {
+      state: 'PRESENT',
+      identity: 'lease-1',
+      fencingEpoch: fencing,
+      version,
+      status,
+      releasedAt,
+    };
+  }
+
+  it('REQA-03 and REQA-04 equal bigint malformed fencing and pre-existing task', () => {
+    const present = { state: 'PRESENT', identity: 'id' };
+    const absent = { state: 'ABSENT', identity: null };
+    const big = '9007199254740993';
+    const equalCommitted = classifyB6IdentityReconciliation({
+      action: 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT',
+      helperReturned: true,
+      workCompleted: true,
+      prestate: {
+        presentation: absent,
+        task: { state: 'PRESENT', identity: 'task-1' },
+        claim: absent,
+        lease: absent,
+        audit: absent,
+        evidence: absent,
+      },
+      observed: {
+        presentation: present,
+        task: { state: 'PRESENT', identity: 'task-1' },
+        claim: present,
+        lease: leaseRow(4, 4),
+        audit: present,
+        evidence: present,
+      },
+      identities: { fencingEpoch: 4, observedLeaseVersion: 4, leaseKey: 'lease-1' },
+    });
+    assert.equal(equalCommitted, B6_COMMIT_OUTCOMES.COMMITTED);
+    const bigintCommitted = classifyB6IdentityReconciliation({
+      action: 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT',
+      helperReturned: true,
+      workCompleted: true,
+      prestate: {
+        presentation: absent,
+        task: absent,
+        claim: absent,
+        lease: absent,
+        audit: absent,
+        evidence: absent,
+      },
+      observed: {
+        presentation: present,
+        task: present,
+        claim: present,
+        lease: leaseRow(big, big),
+        audit: present,
+        evidence: present,
+      },
+      identities: { fencingEpoch: big, observedLeaseVersion: big },
+    });
+    assert.equal(bigintCommitted, B6_COMMIT_OUTCOMES.COMMITTED);
+    const malformed = classifyB6IdentityReconciliation({
+      action: 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT',
+      helperReturned: true,
+      workCompleted: true,
+      prestate: {
+        presentation: absent,
+        task: absent,
+        claim: absent,
+        lease: absent,
+        audit: absent,
+        evidence: absent,
+      },
+      observed: {
+        presentation: present,
+        task: present,
+        claim: present,
+        lease: leaseRow('-1', '01'),
+        audit: present,
+        evidence: present,
+      },
+    });
+    assert.equal(malformed, B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED);
+    const released = classifyB6IdentityReconciliation({
+      action: 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT',
+      helperReturned: true,
+      workCompleted: true,
+      attemptId: 'attempt-1',
+      sessionRef: 'session-1',
+      prestate: {
+        lease: { state: 'PRESENT', identity: 'lease-1', fencingEpoch: big, version: big, status: 'ACTIVE' },
+      },
+      observed: {
+        presentation: present,
+        task: { state: 'PRESENT', identity: 'task-1' },
+        claim: { state: 'PRESENT', identity: 'claim-1' },
+        lease: leaseRow(big, '9007199254740994', 'RELEASED', '2026-01-01T00:00:00.000Z'),
+        audit: present,
+        evidence: present,
+      },
+      identities: { taskId: 'task-1', claimId: 'claim-1', leaseKey: 'lease-1' },
+    });
+    assert.equal(released, B6_COMMIT_OUTCOMES.COMMITTED);
+    const presenceOnly = classifyB6IdentityReconciliation({
+      action: 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT',
+      helperReturned: true,
+      workCompleted: true,
+      attemptId: 'attempt-1',
+      sessionRef: 'session-1',
+      prestate: {
+        lease: { state: 'PRESENT', identity: 'lease-1', fencingEpoch: 2, version: 2, status: 'ACTIVE' },
+      },
+      observed: {
+        presentation: present,
+        task: present,
+        claim: present,
+        lease: leaseRow(2, 2, 'ACTIVE', null),
+        audit: present,
+        evidence: present,
+      },
+      identities: { taskId: 'task-1', claimId: 'claim-1', leaseKey: 'lease-1' },
+    });
+    assert.equal(presenceOnly, B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED);
+    assert.notEqual(presenceOnly, B6_COMMIT_OUTCOMES.COMMITTED);
+  });
 });
 
 export { assertB6R8OfflineDiscriminators } from '../src/b6OwnerAuthorizedDisposableMutationRuntime.js';

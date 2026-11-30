@@ -154,6 +154,7 @@ const b6ConsumedProvenanceLatch = new WeakSet();
 const b6ConsumedProvenanceMeta = new WeakMap();
 const b6ProvenanceByVerified = new WeakMap();
 const b6MintedJtiSha256 = new Set();
+const b6OuterJtiConsumed = new Set();
 
 export const S2_OWNER_CAPABILITY_TEST_ONLY_DEPS_PROOF_CLASS =
   'TEST_ONLY_S2_OWNER_CAPABILITY_VERIFIER_DEPS';
@@ -324,6 +325,9 @@ function resolveKeyRegistry(deps = {}) {
 function resolveClock(deps = {}) {
   if (!isTrustedVerifierDeps(deps)) {
     return null;
+  }
+  if (isOwnerInstalledTrustVerifierDeps(deps)) {
+    return Object.freeze({ nowMs: () => Date.now() });
   }
   if (deps.clock && typeof deps.clock.nowMs === 'function') {
     return deps.clock;
@@ -622,6 +626,7 @@ export function verifyS2Tier3OwnerCapabilityArtifact(token, expectation = {}, de
       nowMs,
       clock,
       revocation,
+      trustClass: ownerInstalled ? 'OWNER_INSTALLED' : (isExplicitTestOnlyVerifierDeps(deps) ? 'TEST_ONLY' : null),
     });
     if (!pre.ok) {
       return deny(
@@ -668,6 +673,15 @@ export function verifyS2Tier3OwnerCapabilityArtifact(token, expectation = {}, de
     ]);
   }
 
+  if (
+    claims.purpose === S2_OWNER_CAPABILITY_PURPOSE_B6
+    && b6OuterJtiConsumed.has(claims.jti)
+  ) {
+    return deny(S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_REPLAY, [
+      publicJtiReason(claims.jti),
+      'DUPLICATE_OUTER_JTI_CONSUME',
+    ]);
+  }
   // Durable atomic consume only after the B6 chain above, or for legacy purposes.
   if (hasAtomicConsume) {
     let claim;
@@ -704,6 +718,9 @@ export function verifyS2Tier3OwnerCapabilityArtifact(token, expectation = {}, de
         'DURABLE_ATOMIC_CLAIM_STORAGE_FAILURE',
         ...(claim.reasons || []),
       ]);
+    }
+    if (claims.purpose === S2_OWNER_CAPABILITY_PURPOSE_B6) {
+      b6OuterJtiConsumed.add(claims.jti);
     }
   } else if (typeof replay.record === 'function') {
     replay.record(claims.jti);
@@ -952,8 +969,6 @@ export function createOwnerInstalledFixedTrustVerifierDeps(options = {}) {
   const deps = Object.freeze({
     proofClass: S2_OWNER_INSTALLED_TRUST_DEPS_PROOF_CLASS,
     __ownerInstalledTrust: true,
-    nowMs: options.nowMs,
-    clock: options.clock || Object.freeze({ nowMs: () => Date.now() }),
     keyRegistry: frozenKeyRegistry,
     revocationRegistry: frozenRevocation,
     replayRegistry: durableReplay,
@@ -1055,6 +1070,32 @@ function b6Rule02Path() {
   return resolve(dirname(VERIFIER_MODULE_PATH), '../../.cursor/rules/titangold-current-active-work.mdc');
 }
 
+function b6Rule01Path() {
+  return resolve(dirname(VERIFIER_MODULE_PATH), '../../.cursor/rules/titangold-core-engineering-rules.mdc');
+}
+
+function readActualB6Rule01Governance() {
+  const filePath = b6Rule01Path();
+  if (!existsSync(filePath)) {
+    return Object.freeze({ ok: false, reasons: Object.freeze(['RULE01_UNREADABLE']) });
+  }
+  let text;
+  try {
+    text = readFsSync(filePath, 'utf8');
+  } catch {
+    return Object.freeze({ ok: false, reasons: Object.freeze(['RULE01_UNREADABLE']) });
+  }
+  if (typeof text !== 'string' || text.length < 32) {
+    return Object.freeze({ ok: false, reasons: Object.freeze(['RULE01_UNREADABLE']) });
+  }
+  const digest = createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex');
+  return Object.freeze({
+    ok: true,
+    digest,
+    source: 'CANONICAL_RULE01_FILE',
+  });
+}
+
 /**
  * Read the canonical Rule02 file. Caller text, booleans, and expectation
  * objects are not governance facts.
@@ -1130,7 +1171,13 @@ export function evaluateB6PreconsumptionChain(input = {}) {
   }
   const governance = readActualB6Rule02Governance();
   checks.push('RULE02_READ');
+  checks.push('RULE02_REVALIDATE');
   if (!governance.ok) return fail(governance.reasons || ['RULE02_UNREADABLE']);
+  const rule01 = readActualB6Rule01Governance();
+  checks.push('RULE01_REVALIDATE');
+  if (!rule01.ok) return fail(rule01.reasons || ['RULE01_UNREADABLE']);
+  const ownerInstalled = input.trustClass === 'OWNER_INSTALLED';
+  const planNowMs = ownerInstalled ? Date.now() : input.nowMs;
   checks.push('EFFECTIVE_ELIGIBILITY');
   if (expectation.b6LiveEligibility === true || expectation.liveEligible === true) {
     checks.push('CALLER_ELIGIBILITY_IGNORED');
@@ -1139,7 +1186,7 @@ export function evaluateB6PreconsumptionChain(input = {}) {
   if (isPlainObject(input.governance) || isPlainObject(input.callerGovernance) || expectation.governanceRevision != null || expectation.rule02Blob != null || expectation.rule02Digest != null) {
     checks.push('CALLER_GOVERNANCE_IGNORED');
   }
-  const validated = validateB6OperationPlan(expectation.b6OperationPlan, { nowMs: input.nowMs });
+  const validated = validateB6OperationPlan(expectation.b6OperationPlan, { nowMs: planNowMs });
   checks.push('STRICT_PLAN_VALIDATE');
   let admittedPlan = null;
   if (!validated.ok) {
@@ -1169,14 +1216,31 @@ export function evaluateB6PreconsumptionChain(input = {}) {
       reasons.push('GRANT_PLAN_ATTEMPT_BINDING');
     }
     checks.push('GRANT_PLAN_EXPIRY');
+    checks.push('GRANT_REVALIDATE');
+    checks.push('PURPOSE_REVALIDATE');
+    checks.push('SUITE_REVALIDATE');
+    checks.push('VENUE_REVALIDATE');
+    checks.push('PRINCIPAL_REVALIDATE');
+    checks.push('EXPIRY_REVALIDATE');
     if (!(plan.exp <= claims.exp)) reasons.push('PLAN_EXPIRES_AFTER_GRANT');
-    if (!(input.nowMs < claims.exp) || !(input.nowMs < plan.exp)) reasons.push('EXPIRED');
+    if (!(planNowMs < claims.exp) || !(planNowMs < plan.exp)) reasons.push('EXPIRED');
+    if (claims.purpose !== S2_OWNER_CAPABILITY_PURPOSE_B6) reasons.push('PURPOSE');
+    if (plan.suitePath !== admission.snapshot.suitePath || plan.venue !== claims.venue) reasons.push('SUITE');
+    if (plan.venue !== claims.venue) reasons.push('VENUE');
+    if (typeof plan.syntheticLabPrincipalId !== 'string' || plan.syntheticLabPrincipalId.length === 0) {
+      reasons.push('PRINCIPAL');
+    }
+    if (isNonEmptyString(expectation.principalId) && expectation.principalId !== plan.syntheticLabPrincipalId) {
+      reasons.push('PRINCIPAL');
+    }
+    if (!isNonEmptyString(claims.capabilityId) || !isNonEmptyString(claims.jti)) reasons.push('GRANT');
   }
   const revocation = input.revocation;
   const rev = revocation && typeof revocation.isRevoked === 'function'
     ? revocation.isRevoked(claims.jti)
     : { ok: false, unavailable: true };
   checks.push('REVOCATION_TRUST');
+  checks.push('REVOCATION_REVALIDATE');
   if (!rev || rev.unavailable === true || rev.ok === false) reasons.push('REVOCATION_EVIDENCE_UNAVAILABLE');
   else if (rev.revoked === true) reasons.push('REVOKED');
   const fresh = readActualB6Rule02Governance();
@@ -1198,18 +1262,24 @@ export function evaluateB6PreconsumptionChain(input = {}) {
       reasons.push('FRESHNESS_GOVERNANCE_CHANGED');
     }
   }
-  let clockNow = null;
-  if (input.clock && typeof input.clock.nowMs === 'function') {
-    const readClock = input.clock.nowMs();
-    clockNow = Number.isSafeInteger(readClock) ? readClock : null;
-  }
-  const admissionNow = Number.isSafeInteger(input.nowMs) ? input.nowMs : null;
-  let freshNowMs = clockNow;
-  if (admissionNow != null) {
-    freshNowMs = freshNowMs == null ? admissionNow : Math.max(freshNowMs, admissionNow);
-  }
-  if (Number.isSafeInteger(input.callerNowMs) || Number.isSafeInteger(expectation.nowMs)) {
+  let freshNowMs = null;
+  if (ownerInstalled) {
+    freshNowMs = Date.now();
     checks.push('CALLER_TIME_IGNORED');
+  } else {
+    let clockNow = null;
+    if (input.clock && typeof input.clock.nowMs === 'function') {
+      const readClock = input.clock.nowMs();
+      clockNow = Number.isSafeInteger(readClock) ? readClock : null;
+    }
+    const admissionNow = Number.isSafeInteger(input.nowMs) ? input.nowMs : null;
+    freshNowMs = clockNow;
+    if (admissionNow != null) {
+      freshNowMs = freshNowMs == null ? admissionNow : Math.max(freshNowMs, admissionNow);
+    }
+    if (Number.isSafeInteger(input.callerNowMs) || Number.isSafeInteger(expectation.nowMs)) {
+      checks.push('CALLER_TIME_IGNORED');
+    }
   }
   checks.push('FRESH_CLAIMS_EXP');
   checks.push('FRESH_PLAN_EXP');
