@@ -357,4 +357,71 @@ describe('S2 B6 R7 operation reconciliation discriminators', () => {
     assert.notEqual(outcome, B6_COMMIT_OUTCOMES.COMMITTED);
     assert.notEqual(outcome, B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED);
   });
+
+  function releaseObservation(lease, identities) {
+    return {
+      action: 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT',
+      helperReturned: true,
+      workCompleted: true,
+      commitResponseFailed: false,
+      prestate: {
+        presentation: { state: 'PRESENT', identity: 'presentation-1' },
+        task: { state: 'PRESENT', identity: 'task-1' },
+        claim: { state: 'PRESENT', identity: 'claim-1' },
+        lease: { state: 'PRESENT', fencingEpoch: 4, version: 2, identity: 'lease-1', status: 'HELD', releasedAt: null },
+        audit: { state: 'ABSENT', identity: null },
+        evidence: { state: 'ABSENT', identity: null },
+      },
+      observed: {
+        presentation: { state: 'PRESENT', identity: 'presentation-1' },
+        task: { state: 'PRESENT', identity: 'task-1' },
+        claim: { state: 'PRESENT', identity: 'claim-1' },
+        lease,
+        audit: { state: 'PRESENT', identity: 'audit-1' },
+        evidence: { state: 'PRESENT', identity: 'evidence-1' },
+      },
+      identities,
+    };
+  }
+
+  it('REQA-005 version-only release is unresolved and absent is not success', () => {
+    const versionOnly = classifyB6IdentityReconciliation(releaseObservation(
+      { state: 'PRESENT', fencingEpoch: 4, version: 3, identity: 'lease-1', status: 'ACTIVE', releasedAt: null },
+      { fencingEpoch: 4, observedLeaseVersion: 3, leaseKey: 'lease-1' },
+    ));
+    assert.equal(versionOnly, B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED);
+    assert.notEqual(versionOnly, B6_COMMIT_OUTCOMES.COMMITTED);
+    const absent = classifyB6IdentityReconciliation(releaseObservation(
+      { state: 'ABSENT', fencingEpoch: null, version: null, identity: null, status: null, releasedAt: null },
+      { fencingEpoch: 4, observedLeaseVersion: 3, leaseKey: 'lease-1' },
+    ));
+    assert.notEqual(absent, B6_COMMIT_OUTCOMES.COMMITTED);
+    assert.equal(absent, B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED);
+    const missingIdentity = classifyB6IdentityReconciliation(releaseObservation(
+      { state: 'PRESENT', fencingEpoch: 4, version: 3, identity: null, status: 'RELEASED', releasedAt: '2026-11-30T00:00:00.000Z' },
+      { fencingEpoch: 4, observedLeaseVersion: 3, leaseKey: 'lease-1' },
+    ));
+    assert.equal(missingIdentity, B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED);
+    const unavailable = classifyB6IdentityReconciliation(releaseObservation(
+      { state: 'UNAVAILABLE', fencingEpoch: null, version: null, identity: null, status: null, releasedAt: null },
+      { fencingEpoch: 4, observedLeaseVersion: 3, leaseKey: 'lease-1' },
+    ));
+    assert.equal(unavailable, B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN);
+    assert.notEqual(unavailable, B6_COMMIT_OUTCOMES.COMMITTED);
+  });
+
+  it('REQA-005 released status with released_at version change and exact identity commits', () => {
+    const released = classifyB6IdentityReconciliation(releaseObservation(
+      {
+        state: 'PRESENT',
+        fencingEpoch: 4,
+        version: 3,
+        identity: 'lease-1',
+        status: 'RELEASED',
+        releasedAt: '2026-11-30T00:00:00.000Z',
+      },
+      { fencingEpoch: 4, observedLeaseVersion: 3, leaseKey: 'lease-1' },
+    ));
+    assert.equal(released, B6_COMMIT_OUTCOMES.COMMITTED);
+  });
 });

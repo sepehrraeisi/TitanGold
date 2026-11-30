@@ -5,13 +5,17 @@ import { fileURLToPath } from 'node:url';
 import {
   admitB6SessionAction,
   bindPersistedIdentifiersFromCanonicalDb,
+  captureB6TerminalEvidenceSnapshot,
   createB6AuthorizedLabSession,
   createNonAuthenticB6SessionSeam,
   createTestOnlyB6SessionFixture,
+  getB6SessionIdentity,
+  getB6SessionPlan,
   invalidateB6AuthorizedLabSession,
   isB6SessionInFlight,
   isLiveB6AuthorizedLabSession,
   isNonAuthenticB6SessionSeam,
+  readB6TerminalEvidenceSnapshot,
   triggerB6SessionEmergencyStop,
   withB6AdmittedInFlight,
 } from '../src/b6AuthorizedLabSession.js';
@@ -213,5 +217,25 @@ describe('b6AuthorizedLabSession security', () => {
     assert.equal(source.includes('createEmergencyStopController'), false);
     assert.equal(source.includes('Minimal internal controller'), false);
     assert.equal(source.includes('markGenuineConsumedB6Provenance'), false);
+  });
+
+  it('REQA-006 terminal snapshot is kept after invalidation and does not authorize', () => {
+    const validated = validateB6OperationPlan({ ...basePlan(), attemptId: 'b6-terminal-snap', maxOperationCount: 2 });
+    const created = createNonAuthenticB6SessionSeam(validated.plan, { seamKey: 'terminal-snap' });
+    assert.equal(created.ok, true);
+    const snap = captureB6TerminalEvidenceSnapshot(created.session);
+    assert.equal(snap.kind, 'B6_TERMINAL_EVIDENCE_SNAPSHOT');
+    assert.equal(snap.authorization, false);
+    assert.equal(snap.authenticAuthority, false);
+    assert.equal(snap.attemptId, 'b6-terminal-snap');
+    assert.equal(snap.operationPlanSha256, validated.operationPlanSha256);
+    assert.equal(snap.maxOperationCount, 2);
+    assert.equal(invalidateB6AuthorizedLabSession(created.session, 'SNAP_TEST'), true);
+    assert.equal(getB6SessionPlan(created.session), null);
+    assert.equal(getB6SessionIdentity(created.session), null);
+    assert.equal(isLiveB6AuthorizedLabSession(created.session), false);
+    assert.equal(readB6TerminalEvidenceSnapshot(created.session), snap);
+    assert.equal(captureB6TerminalEvidenceSnapshot(created.session), snap);
+    assert.equal(readB6TerminalEvidenceSnapshot(created.session).attemptId, 'b6-terminal-snap');
   });
 });

@@ -3685,6 +3685,28 @@ export function evaluateTier3FinalExecutionReadiness(input = {}, deps = {}) {
 const b6HarnessLifecycleCounters = { prepare: 0, start: 0, client: 0, schema: 0, suite: 0 };
 const b6OwnedBrand = new WeakMap();
 const b6ClientBySession = new WeakMap();
+const connectedGraphContexts = new WeakSet();
+const b6LiveGraphFollowUp = new WeakMap();
+
+function issueConnectedGraphContext() {
+  const ctx = Object.freeze({ kind: 'B6_CONNECTED_GRAPH_CONTEXT' });
+  connectedGraphContexts.add(ctx);
+  return ctx;
+}
+
+export function isB6HarnessInvocationContext(value) {
+  return connectedGraphContexts.has(value);
+}
+
+function ensureB6ControllerId(controller) {
+  if (!controller || typeof controller !== 'object') return null;
+  let id = b6ControllerIds.get(controller);
+  if (!id) {
+    id = randomBytes(8).toString('hex');
+    b6ControllerIds.set(controller, id);
+  }
+  return id;
+}
 
 function brandB6OwnedClient(session, client, binding) {
   const frozen = Object.freeze({
@@ -4048,6 +4070,54 @@ async function executeB6OwnedLifecycle(input, mode) {
       cleanupValidated = false;
     }
   }
+  const followUp = controller ? b6LiveGraphFollowUp.get(controller) : null;
+  if (controller && followUp) b6LiveGraphFollowUp.delete(controller);
+  const pendingSqlPhase = outcome && outcome.pendingSqlPhase
+    ? outcome.pendingSqlPhase
+    : (followUp && followUp.pendingSqlPhase);
+  if (pendingSqlPhase && followUp && followUp.harnessCtx) {
+    const suite = await import('../test/b6OwnerAuthorizedDisposableMutation.suite.test.js');
+    const evidenceMod = await import('./sanitizedOperationalEvidence.js');
+    const receipt = suite.issueOwnedLifecycleReceipt({
+      source: 'LIFECYCLE_OWNER',
+      clientEndValidated,
+      stopValidated,
+      cleanupValidated,
+      attemptId: String(followUp.attemptId || ''),
+      sessionRef: String(followUp.sessionRef || ''),
+      operationPlanSha256: String(followUp.operationPlanSha256 || ''),
+    }, followUp.harnessCtx);
+    const lifecycle = suite.consumePrivateLifecycleReceipt(receipt);
+    const aggregate = suite.finalizeB6AuthenticAggregate(pendingSqlPhase, lifecycle);
+    const sanitized = evidenceMod.sanitizeRunnerSuccessResult({
+      ok: aggregate?.authenticLiveAcceptance === true,
+      decision: aggregate?.decision || 'DENY',
+      acceptanceClass: aggregate?.acceptanceClass,
+      authenticLiveAcceptance: aggregate?.authenticLiveAcceptance === true,
+      testOnly: false,
+    });
+    const rest = { ...(outcome || {}) };
+    delete rest.pendingSqlPhase;
+    outcome = {
+      ...rest,
+      reasons: Object.freeze(aggregate?.reasons || rest.reasons || ['LIVE_GRAPH_DENIED']),
+      authenticLiveAcceptance: aggregate?.authenticLiveAcceptance === true,
+      acceptanceClass: aggregate?.authenticLiveAcceptance === true
+        ? 'AUTHENTIC_LIVE_ACCEPTANCE'
+        : (aggregate?.acceptanceClass || 'STRUCTURAL_CONTRACT_VALIDATION'),
+      aggregate,
+      sanitized,
+      ok: aggregate?.authenticLiveAcceptance === true,
+    };
+  } else if (outcome && Object.prototype.hasOwnProperty.call(outcome, 'pendingSqlPhase')) {
+    const rest = { ...outcome };
+    delete rest.pendingSqlPhase;
+    outcome = {
+      ...rest,
+      authenticLiveAcceptance: false,
+      ok: false,
+    };
+  }
   return b6RouteResult({
     ...outcome,
     stages: Object.freeze([...stages]),
@@ -4248,8 +4318,20 @@ function closedGraphResult(spec, fields) {
   };
 }
 
-export async function evaluateB6ConnectedLiveGraph(spec) {
+async function evaluateB6ConnectedLiveGraph(spec) {
   const stages = Array.isArray(spec?.stages) ? spec.stages : [];
+  if (!spec || connectedGraphContexts.has(spec.harnessInvocationContext) !== true) {
+    return closedGraphResult(spec || {}, {
+      reasons: Object.freeze([
+        'HARNESS_INVOCATION_CONTEXT_REQUIRED',
+        'CONNECTED_GRAPH_NOT_PUBLIC',
+      ]),
+      observedStageEvents: Object.freeze([]),
+      stagesObserved: Object.freeze([...stages]),
+      authenticLiveAcceptance: false,
+      acceptanceClass: 'STRUCTURAL_CONTRACT_VALIDATION',
+    });
+  }
   const verifierMod = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
   const sessionMod = await import('./b6AuthorizedLabSession.js');
   const suite = await import('../test/b6OwnerAuthorizedDisposableMutation.suite.test.js');
@@ -4283,45 +4365,136 @@ export async function evaluateB6ConnectedLiveGraph(spec) {
         stagesObserved: Object.freeze([...stages]),
       });
     }
+    if (!spec.ownedProofClient) {
+      return closedGraphResult(spec, {
+        reasons: Object.freeze(['OWNED_PROOF_CLIENT_REQUIRED', 'BIND_NOT_EXECUTED', 'RELEASE_NOT_EXECUTED']),
+        observedStageEvents: Object.freeze([]),
+        stagesObserved: Object.freeze([...stages]),
+        liveEligible: true,
+      });
+    }
+    if (spec.client != null && spec.client !== spec.ownedProofClient) {
+      return closedGraphResult(spec, {
+        reasons: Object.freeze(['FOREIGN_CLIENT_DENIED']),
+        observedStageEvents: Object.freeze([]),
+        stagesObserved: Object.freeze([...stages]),
+        liveEligible: true,
+        authenticLiveAcceptance: false,
+      });
+    }
+    const plan = spec.plan;
+    if (
+      !plan
+      || typeof plan.syntheticLabPrincipalId !== 'string'
+      || !Array.isArray(plan.taskScope)
+      || typeof plan.taskScope[0] !== 'string'
+      || !Array.isArray(plan.resourceScope)
+      || typeof plan.resourceScope[0] !== 'string'
+    ) {
+      return closedGraphResult(spec, {
+        reasons: Object.freeze(['SIGNED_PLAN_FIELDS_REQUIRED']),
+        observedStageEvents: Object.freeze([]),
+        stagesObserved: Object.freeze([...stages]),
+        liveEligible: true,
+      });
+    }
+    const attemptId = String(plan.attemptId || sessionResult.observation?.attemptId || '');
+    const sessionRef = String(sessionResult.observation?.jtiSha256 || '');
+    const operationPlanSha256 = String(sessionResult.observation?.operationPlanSha256 || '');
+    const suitePath = String(spec.admitted?.suitePath || suite.B6_SUITE_PATH);
+    const grantId = String(
+      sessionResult.observation?.grantId
+      || sessionResult.observation?.capabilityId
+      || sessionResult.observation?.jtiSha256
+      || 'grant',
+    );
+    const sessionId = String(sessionResult.observation?.sessionId || sessionResult.observation?.jtiSha256 || '');
+    const lifecycleId = String(spec.lifecycleId || `life-${randomBytes(8).toString('hex')}`);
+    const controllerId = ensureB6ControllerId(spec.controller);
+    const brandBinding = {
+      controllerId: String(controllerId || ''),
+      attemptId,
+      suitePath,
+      grantId,
+      sessionId,
+      lifecycleId,
+    };
+    brandB6OwnedClient(sessionResult.session, spec.ownedProofClient, brandBinding);
+    if (isB6PrivatelyOwnedClient(spec.ownedProofClient, brandBinding) !== true) {
+      return closedGraphResult(spec, {
+        reasons: Object.freeze(['OWNED_CLIENT_BRAND_MISMATCH']),
+        observedStageEvents: Object.freeze([]),
+        stagesObserved: Object.freeze([...stages]),
+        liveEligible: true,
+      });
+    }
+    if (spec.foreignClient != null && isB6PrivatelyOwnedClient(spec.foreignClient, brandBinding) !== true) {
+      return closedGraphResult(spec, {
+        reasons: Object.freeze(['FOREIGN_CLIENT_DENIED']),
+        observedStageEvents: Object.freeze([]),
+        stagesObserved: Object.freeze([...stages]),
+        liveEligible: true,
+      });
+    }
+    const produced = suite.createHarnessBoundProducerContracts({
+      attemptId,
+      sessionRef,
+      operationPlanSha256,
+      outerConsumptionCount: 1,
+    }, spec.harnessInvocationContext);
+    if (!produced || produced.ok !== true || !produced.producerContracts) {
+      return closedGraphResult(spec, {
+        reasons: Object.freeze([...(produced?.reasons || ['PRODUCER_CONTRACTS_UNBOUND'])]),
+        observedStageEvents: Object.freeze([]),
+        stagesObserved: Object.freeze([...stages]),
+        liveEligible: true,
+      });
+    }
     stages.push('SUITE_EXECUTOR');
+    const bindRequest = {
+      principalId: plan.syntheticLabPrincipalId,
+      taskId: plan.taskScope[0],
+      resourceId: plan.resourceScope[0],
+    };
+    const releaseRequest = {
+      principalId: plan.syntheticLabPrincipalId,
+      taskId: plan.taskScope[0],
+      resourceId: plan.resourceScope[0],
+    };
     const sqlPhase = await suite.executeB6PositiveSqlProof({
       b6LiveEligibility: true,
       purpose: suite.B6_SUITE_PURPOSE,
       suitePath: suite.B6_SUITE_PATH,
       provenance: spec.provenance,
       session: sessionResult.session,
-      operationPlanSha256: sessionResult.observation?.operationPlanSha256,
+      operationPlanSha256,
+      bindRequest,
+      releaseRequest,
+      producerContracts: produced.producerContracts,
     });
-    const lifecycleInput = {
-      source: 'LIFECYCLE_OWNER',
-      clientEndValidated: false,
-      stopValidated: false,
-      cleanupValidated: false,
-      attemptId: spec.plan && spec.plan.attemptId,
-      sessionRef: sessionResult.observation?.jtiSha256,
-      operationPlanSha256: sessionResult.observation?.operationPlanSha256,
-    };
-    const lifecycle = lifecycleInput.clientEndValidated === true
-      ? await suite.executeB6LifecycleAcceptance(lifecycleInput)
-      : { ok: false, acceptanceKind: suite.B6_LIFECYCLE_ACCEPTANCE };
-    const aggregate = suite.finalizeB6AuthenticAggregate(sqlPhase, lifecycle);
-    const sanitized = evidenceMod.sanitizeRunnerSuccessResult({
-      ok: aggregate?.authenticLiveAcceptance === true,
-      decision: aggregate?.decision || 'DENY',
-      acceptanceClass: aggregate?.acceptanceClass,
-      authenticLiveAcceptance: aggregate?.authenticLiveAcceptance === true,
-      testOnly: false,
-    });
-    stages.push('SANITIZED_EVIDENCE');
+    sessionMod.captureB6TerminalEvidenceSnapshot(sessionResult.session);
+    if (sessionMod.isLiveB6AuthorizedLabSession(sessionResult.session)) {
+      sessionMod.invalidateB6AuthorizedLabSession(sessionResult.session, 'SQL_PHASE_COMPLETE');
+    }
+    const pendingSqlPhase = sqlPhase && sqlPhase.ok === true ? sqlPhase : null;
+    if (pendingSqlPhase && spec.controller) {
+      b6LiveGraphFollowUp.set(spec.controller, {
+        pendingSqlPhase,
+        attemptId,
+        sessionRef,
+        operationPlanSha256,
+        harnessCtx: spec.harnessInvocationContext,
+      });
+    }
     return closedGraphResult(spec, {
-      ok: sanitized?.authenticLiveAcceptance === true,
-      reasons: Object.freeze(aggregate?.reasons || ['LIVE_GRAPH_DENIED']),
-      authenticLiveAcceptance: sanitized?.authenticLiveAcceptance === true,
-      acceptanceClass: sanitized?.authenticLiveAcceptance === true
-        ? 'AUTHENTIC_LIVE_ACCEPTANCE'
-        : 'STRUCTURAL_CONTRACT_VALIDATION',
-      aggregate,
-      sanitized,
+      ok: false,
+      reasons: Object.freeze(sqlPhase?.reasons || ['SQL_PHASE_PENDING_TEARDOWN']),
+      authenticLiveAcceptance: false,
+      acceptanceClass: pendingSqlPhase ? 'SQL_PHASE_ACCEPTANCE' : 'STRUCTURAL_CONTRACT_VALIDATION',
+      pendingSqlPhase,
+      attemptId,
+      sessionRef,
+      operationPlanSha256,
       stagesObserved: Object.freeze([...stages]),
       liveEligible: true,
     });
@@ -4369,6 +4542,7 @@ export async function evaluateB6ConnectedLiveGraph(spec) {
 async function continueLiveAfterSchemas(spec) {
   spec.schemaBootstrapObserved = true;
   spec.realSqlBootstrapInvoked = true;
+  spec.harnessInvocationContext = issueConnectedGraphContext();
   return evaluateB6ConnectedLiveGraph(spec);
 }
 
@@ -4463,6 +4637,12 @@ async function continueB6OwnedBootstrap(spec) {
       schemaBootstrapObserved: true,
     };
   }
+  spec.ownedProofClient = dlpResult.client;
+  spec.controller = spec.controller;
+  if (spec.controller && spec.ticket && !b6ControllerIds.get(spec.controller)) {
+    bindTicketController(spec.controller, spec.ticket);
+  }
+  ensureB6ControllerId(spec.controller);
   b6HarnessLifecycleCounters.schema += 1;
   spec.stages.push('APPLY_SCHEMAS');
   let applied;

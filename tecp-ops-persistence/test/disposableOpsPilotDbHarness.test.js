@@ -3105,10 +3105,18 @@ describe('S2 B6 R7 connected graph and fresh plan expiry', () => {
     const h = await import('../src/disposableOpsPilotDbHarness.js');
     const { readFileSync } = await import('node:fs');
     const src = readFileSync(new URL('../src/disposableOpsPilotDbHarness.js', import.meta.url), 'utf8');
-    const start = src.indexOf('export async function evaluateB6ConnectedLiveGraph');
+    const start = src.indexOf('async function evaluateB6ConnectedLiveGraph');
     const end = src.indexOf('async function continueLiveAfterSchemas');
     const body = src.slice(start, end);
     assert.ok(start > 0 && end > start);
+    assert.equal(src.includes('export async function evaluateB6ConnectedLiveGraph'), false);
+    assert.equal(typeof h.evaluateB6ConnectedLiveGraph, 'undefined');
+    assert.equal(body.includes('harnessInvocationContext'), true);
+    assert.equal(body.includes('HARNESS_INVOCATION_CONTEXT_REQUIRED'), true);
+    assert.equal(body.includes('ownedProofClient'), true);
+    assert.equal(body.includes('brandB6OwnedClient'), true);
+    assert.equal(body.includes('isB6PrivatelyOwnedClient'), true);
+    assert.equal(body.includes('FOREIGN_CLIENT_DENIED'), true);
     assert.equal(body.includes('STRUCTURAL_CLASS_ONLY'), false);
     assert.equal(body.includes("push('BIND')"), false);
     assert.equal(body.includes("push('RELEASE')"), false);
@@ -3116,20 +3124,30 @@ describe('S2 B6 R7 connected graph and fresh plan expiry', () => {
     assert.equal(body.includes('executeB6PositiveSqlProof'), true);
     assert.equal(body.includes('executeSignedPlanStructuralRoute'), true);
     assert.equal(body.includes('sanitizeRunnerSuccessResult'), true);
-    const stages = [];
-    const missing = await h.evaluateB6ConnectedLiveGraph({
-      stages,
+    assert.equal(body.includes('finalizeB6AuthenticAggregate'), false);
+    assert.equal(body.includes('GENUINE_CONSUMED_PROVENANCE_REQUIRED'), true);
+    assert.equal(h.isB6HarnessInvocationContext({ kind: 'B6_CONNECTED_GRAPH_CONTEXT' }), false);
+    assert.equal(h.isB6PrivatelyOwnedClient({ query() {} }, {
+      controllerId: 'c',
+      attemptId: 'a',
+      suitePath: 's',
+      grantId: 'g',
+      sessionId: 'sid',
+      lifecycleId: 'l',
+    }), false);
+    h.resetB6HarnessLifecycleCounters();
+    const missing = await h.runB6HarnessOwnedRoute({
+      suitePath: h.OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH,
+      purpose: h.OPS_PILOT_B6_CAPABILITY_PURPOSE,
       provenance: { authenticConsumedB6Grant: true },
-      headSha: '57422305a7db3b035131bf3541704bad92840e57',
+      plan: { attemptId: 'r8-missing-provenance' },
     });
     assert.equal(missing.ok, false);
     assert.equal(missing.authenticLiveAcceptance, false);
-    assert.equal(missing.authorizesRealSql, false);
-    assert.equal(missing.inertRealSqlAuthorityMints, 0);
-    assert.equal(missing.positiveBindReleaseClaimed, false);
-    assert.equal(missing.stagesObserved.includes('BIND'), false);
-    assert.equal(missing.stagesObserved.includes('RELEASE'), false);
-    assert.ok(missing.reasons.includes('GENUINE_CONSUMED_PROVENANCE_REQUIRED'));
+    assert.equal(missing.authorizesRealSql === true, false);
+    assert.equal(missing.prepareInvocationCount, 0);
+    assert.ok(missing.reasons.includes('B6_LIVE_ELIGIBILITY_CLOSED'));
+    assert.equal(JSON.stringify(missing).includes('BIND_COMMITTED'), false);
     assert.equal(h.OPS_PILOT_B6_LIVE_ELIGIBILITY, false);
     assert.equal(h.OPS_PILOT_APPROVED_TEST_ACTIONS.length, 2);
   });
@@ -3223,6 +3241,13 @@ describe('S2 B6 R7 connected graph and fresh plan expiry', () => {
     assert.ok(pre.checks.includes('FRESH_CLAIMS_EXP'));
     assert.equal(revocationCalls, 1);
     assert.ok(pre.reasons.includes('B6_LIVE_ELIGIBILITY=NO'));
+  });
+});
+
+describe('S2 B6 R8 executable contract discriminators', () => {
+  it('REQA-002 REQA-004 REQA-006 REQA-007 lifecycle producer receipt and budget fail closed', async () => {
+    const suite = await import('./b6OwnerAuthorizedDisposableMutation.suite.test.js');
+    await suite.assertB6R8OfflineDiscriminators();
   });
 });
 

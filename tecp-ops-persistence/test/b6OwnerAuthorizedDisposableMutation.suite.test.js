@@ -8,9 +8,18 @@
 import { createHash } from 'node:crypto';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { OPS_PILOT_B6_LIVE_ELIGIBILITY } from '../src/disposableOpsPilotDbHarness.js';
-import { createNonAuthenticB6SessionSeam, getB6SessionIdentity, getB6SessionPlan, isLiveB6AuthorizedLabSession } from '../src/b6AuthorizedLabSession.js';
+import { OPS_PILOT_B6_LIVE_ELIGIBILITY, isB6HarnessInvocationContext } from '../src/disposableOpsPilotDbHarness.js';
+import {
+  captureB6TerminalEvidenceSnapshot,
+  createNonAuthenticB6SessionSeam,
+  getB6SessionIdentity,
+  getB6SessionPlan,
+  invalidateB6AuthorizedLabSession,
+  isLiveB6AuthorizedLabSession,
+  readB6TerminalEvidenceSnapshot,
+} from '../src/b6AuthorizedLabSession.js';
 import { isGenuineConsumedB6Provenance } from '../scripts/s2Tier3OwnerCapabilityVerifier.js';
+import { validateB6OperationPlan } from '../src/b6OperationPlan.js';
 import {
   B6_ACCEPTANCE_AUTHENTIC,
   B6_ACCEPTANCE_STRUCTURAL,
@@ -80,8 +89,10 @@ function rejectCallerShapedCase(ctx) {
   if (Object.prototype.hasOwnProperty.call(ctx, 'privateObservations')) {
     return 'CALLER_PRIVATE_OBSERVATIONS_NOT_PROOF';
   }
-  if (ctx.producerContracts && ctx.producerContracts.callerSupplied === true) {
-    return 'CALLER_PRIVATE_OBSERVATIONS_NOT_PROOF';
+  if (ctx.producerContracts) {
+    if (ctx.producerContracts.callerSupplied === true || producerLatch.has(ctx.producerContracts) !== true) {
+      return 'CALLER_PRIVATE_OBSERVATIONS_NOT_PROOF';
+    }
   }
   if (ctx.testOnly === true || ctx.cloned === true || ctx.forged === true || ctx.synthetic === true) {
     return 'TEST_ONLY_NOT_AUTHENTIC';
@@ -101,7 +112,7 @@ function sealSqlObservation(caseId, details) {
     forged: false,
     record: Object.freeze({
       caseId,
-      passed: true,
+      passed: details.negativeExecuted !== false,
       acceptanceKind: B6_SQL_CASE_ACCEPTANCE,
       sqlAttempted: details.sqlAttempted,
       sqlObservedSuccess: details.sqlObservedSuccess,
@@ -115,6 +126,8 @@ function sealSqlObservation(caseId, details) {
         fencingEpochPresent: details.fencingEpochPresent === true,
         observedVersionPresent: details.observedVersionPresent === true,
       }),
+      negativeExecuted: details.negativeExecuted !== false,
+      authorization: typeof details.authorization === 'string' ? details.authorization : null,
     }),
   });
   producerLatch.add(observation);
@@ -177,9 +190,46 @@ function derivedObservation(ctx, caseId) {
   if (!ctx || Object.prototype.hasOwnProperty.call(ctx, 'privateObservations')) return null;
   const bag = ctx.producerContracts;
   if (!bag || bag.producer !== 'BOUNDARY_OR_LIFECYCLE' || bag.callerSupplied === true) return null;
+  if (producerLatch.has(bag) !== true) return null;
   const row = bag.cases && bag.cases[caseId];
   if (!row || row.producer !== 'BOUNDARY_OR_LIFECYCLE' || producerLatch.has(row) !== true) return null;
   return row;
+}
+
+function sessionEvidence(ctx) {
+  const session = ctx && ctx.session;
+  const plan = getB6SessionPlan(session);
+  const identity = getB6SessionIdentity(session);
+  const snap = readB6TerminalEvidenceSnapshot(session);
+  const attemptId = (plan && plan.attemptId) || (snap && snap.attemptId) || null;
+  const sessionRef = (identity && identity.jtiSha256) || (snap && snap.sessionRef) || null;
+  const operationPlanSha256 = (identity && identity.operationPlanSha256)
+    || (snap && snap.operationPlanSha256)
+    || null;
+  if (typeof attemptId !== 'string' || attemptId.length === 0) return null;
+  if (typeof sessionRef !== 'string' || sessionRef.length === 0) return null;
+  if (typeof operationPlanSha256 !== 'string' || operationPlanSha256.length === 0) return null;
+  return { attemptId, sessionRef, operationPlanSha256 };
+}
+
+function honestNegativeObservation(caseId, evidence, authorization) {
+  const outcome = authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+    ? 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+    : 'NOT_EXECUTED';
+  return sealSqlObservation(caseId, {
+    attemptId: evidence.attemptId,
+    sessionRef: evidence.sessionRef,
+    operationPlanSha256: evidence.operationPlanSha256,
+    sqlAttempted: 0,
+    sqlObservedSuccess: 0,
+    transactionOutcome: outcome,
+    unauthorizedRowCount: 0,
+    leaseIdPresent: false,
+    fencingEpochPresent: false,
+    observedVersionPresent: false,
+    negativeExecuted: false,
+    authorization: outcome,
+  });
 }
 
 async function caseOuterConsumption(ctx) {
@@ -187,13 +237,12 @@ async function caseOuterConsumption(ctx) {
   if (rejected) return { ok: false, reason: rejected };
   const observed = derivedObservation(ctx, 'OUTER_CONSUMPTION_COUNT');
   if (!observed || observed.outerConsumptionCount !== 1 || observed.testOnly === true) return { ok: false, reason: 'CONSUMPTION_COUNT' };
-  const plan = getB6SessionPlan(ctx.session);
-  const identity = getB6SessionIdentity(ctx.session);
-  if (!plan || !identity) return { ok: false, reason: 'PRODUCER_BINDING' };
+  const evidence = sessionEvidence(ctx);
+  if (!evidence) return { ok: false, reason: 'PRODUCER_BINDING' };
   const observation = sealSqlObservation('OUTER_CONSUMPTION_COUNT', {
-    attemptId: plan.attemptId,
-    sessionRef: identity.jtiSha256,
-    operationPlanSha256: identity.operationPlanSha256,
+    attemptId: evidence.attemptId,
+    sessionRef: evidence.sessionRef,
+    operationPlanSha256: evidence.operationPlanSha256,
     sqlAttempted: 1,
     sqlObservedSuccess: 1,
     transactionOutcome: 'CONSUMED',
@@ -208,16 +257,17 @@ async function caseOuterConsumption(ctx) {
 async function caseBind(ctx) {
   const rejected = rejectCallerShapedCase(ctx);
   if (rejected) return { ok: false, reason: rejected };
+  captureB6TerminalEvidenceSnapshot(ctx.session);
   const bound = await bindTaskClaimLeaseWithAudit(ctx.session, ctx.bindRequest);
   if (!bound || bound.ok !== true || bound.testOnly === true || bound.authenticLiveAcceptance !== true) {
     return { ok: false, reason: bound && bound.testOnly === true ? 'TEST_ONLY_NOT_AUTHENTIC' : 'BIND' };
   }
-  const plan = getB6SessionPlan(ctx.session);
-  const identity = getB6SessionIdentity(ctx.session);
+  const evidence = sessionEvidence(ctx);
+  if (!evidence) return { ok: false, reason: 'BIND' };
   const observation = sealSqlObservation('AUTHORIZED_BIND_COMMITTED', {
-    attemptId: plan && plan.attemptId,
-    sessionRef: identity && identity.jtiSha256,
-    operationPlanSha256: identity && identity.operationPlanSha256,
+    attemptId: evidence.attemptId,
+    sessionRef: evidence.sessionRef,
+    operationPlanSha256: evidence.operationPlanSha256,
     sqlAttempted: 1,
     sqlObservedSuccess: 1,
     transactionOutcome: 'COMMITTED',
@@ -232,16 +282,17 @@ async function caseBind(ctx) {
 async function caseRelease(ctx) {
   const rejected = rejectCallerShapedCase(ctx);
   if (rejected) return { ok: false, reason: rejected };
+  captureB6TerminalEvidenceSnapshot(ctx.session);
   const released = await releaseTaskClaimLeaseWithAudit(ctx.session, ctx.releaseRequest);
   if (!released || released.ok !== true || released.testOnly === true || released.result?.freshContext !== true || released.authenticLiveAcceptance !== true) {
     return { ok: false, reason: released && released.testOnly === true ? 'TEST_ONLY_NOT_AUTHENTIC' : 'RELEASE' };
   }
-  const plan = getB6SessionPlan(ctx.session);
-  const identity = getB6SessionIdentity(ctx.session);
+  const evidence = sessionEvidence(ctx);
+  if (!evidence) return { ok: false, reason: 'RELEASE' };
   const observation = sealSqlObservation('FRESH_CONTEXT_RELEASE', {
-    attemptId: plan && plan.attemptId,
-    sessionRef: identity && identity.jtiSha256,
-    operationPlanSha256: identity && identity.operationPlanSha256,
+    attemptId: evidence.attemptId,
+    sessionRef: evidence.sessionRef,
+    operationPlanSha256: evidence.operationPlanSha256,
     sqlAttempted: 1,
     sqlObservedSuccess: 1,
     transactionOutcome: 'COMMITTED',
@@ -257,17 +308,34 @@ async function caseFencing(ctx) {
   const rejected = rejectCallerShapedCase(ctx);
   if (rejected) return { ok: false, reason: rejected };
   const observed = derivedObservation(ctx, 'LEASE_FENCING_OWNERSHIP');
-  const epoch = observed?.fencingEpoch;
+  if (!observed) return { ok: false, reason: 'FENCING_PRODUCER_MISSING' };
+  const evidence = sessionEvidence(ctx);
+  if (!evidence) return { ok: false, reason: 'FENCING' };
+  if (
+    observed.executed !== true
+    || observed.authorization === 'NOT_EXECUTED'
+    || observed.authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+    || observed.testOnly === true
+    || observed.cloned === true
+    || observed.forged === true
+  ) {
+    const authorization = observed.authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+      ? 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+      : 'NOT_EXECUTED';
+    return {
+      ok: true,
+      caseId: 'LEASE_FENCING_OWNERSHIP',
+      observation: honestNegativeObservation('LEASE_FENCING_OWNERSHIP', evidence, authorization),
+      honestNonExecution: true,
+    };
+  }
+  const epoch = observed.fencingEpoch;
   if (!Number.isSafeInteger(epoch) || epoch < 1) return { ok: false, reason: 'FENCING' };
   if (observed.observedLeaseVersion === epoch) return { ok: false, reason: 'FENCING_EQUALS_VERSION' };
-  if (observed.testOnly === true || observed.cloned === true || observed.forged === true) return { ok: false, reason: 'FENCING' };
-  const plan = getB6SessionPlan(ctx.session);
-  const identity = getB6SessionIdentity(ctx.session);
-  if (!plan || !identity) return { ok: false, reason: 'FENCING' };
   const observation = sealSqlObservation('LEASE_FENCING_OWNERSHIP', {
-    attemptId: plan.attemptId,
-    sessionRef: identity.jtiSha256,
-    operationPlanSha256: identity.operationPlanSha256,
+    attemptId: evidence.attemptId,
+    sessionRef: evidence.sessionRef,
+    operationPlanSha256: evidence.operationPlanSha256,
     sqlAttempted: 1,
     sqlObservedSuccess: 1,
     transactionOutcome: 'OBSERVED',
@@ -283,16 +351,29 @@ async function caseReplay(ctx) {
   const rejected = rejectCallerShapedCase(ctx);
   if (rejected) return { ok: false, reason: rejected };
   const observed = derivedObservation(ctx, 'COMMITTED_OPERATIONAL_REPLAY_DENIAL');
-  if (observed?.replayDenied !== true || observed.authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED' || observed.testOnly === true) {
-    return { ok: false, reason: 'REPLAY' };
+  if (!observed) return { ok: false, reason: 'REPLAY_PRODUCER_MISSING' };
+  const evidence = sessionEvidence(ctx);
+  if (!evidence) return { ok: false, reason: 'REPLAY' };
+  if (
+    observed.replayDenied !== true
+    || observed.executed !== true
+    || observed.authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+    || observed.testOnly === true
+  ) {
+    const authorization = observed.authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+      ? 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+      : 'NOT_EXECUTED';
+    return {
+      ok: true,
+      caseId: 'COMMITTED_OPERATIONAL_REPLAY_DENIAL',
+      observation: honestNegativeObservation('COMMITTED_OPERATIONAL_REPLAY_DENIAL', evidence, authorization),
+      honestNonExecution: true,
+    };
   }
-  const plan = getB6SessionPlan(ctx.session);
-  const identity = getB6SessionIdentity(ctx.session);
-  if (!plan || !identity) return { ok: false, reason: 'REPLAY' };
   const observation = sealSqlObservation('COMMITTED_OPERATIONAL_REPLAY_DENIAL', {
-    attemptId: plan.attemptId,
-    sessionRef: identity.jtiSha256,
-    operationPlanSha256: identity.operationPlanSha256,
+    attemptId: evidence.attemptId,
+    sessionRef: evidence.sessionRef,
+    operationPlanSha256: evidence.operationPlanSha256,
     sqlAttempted: 1,
     sqlObservedSuccess: 0,
     transactionOutcome: 'REPLAY_DENIED',
@@ -308,16 +389,32 @@ async function caseAtomic(ctx) {
   const rejected = rejectCallerShapedCase(ctx);
   if (rejected) return { ok: false, reason: rejected };
   const observed = derivedObservation(ctx, 'ATOMIC_TASK_CLAIM_LEASE_AUDIT_EVIDENCE');
-  if (!observed || observed.auditOk !== true || observed.evidenceOk !== true || observed.taskOk !== true || observed.leaseOk !== true || observed.testOnly === true) {
+  if (!observed) return { ok: false, reason: 'ATOMICITY_PRODUCER_MISSING' };
+  const evidence = sessionEvidence(ctx);
+  if (!evidence) return { ok: false, reason: 'ATOMICITY' };
+  if (
+    observed.executed !== true
+    || observed.authorization === 'NOT_EXECUTED'
+    || observed.authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+    || observed.testOnly === true
+  ) {
+    const authorization = observed.authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+      ? 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+      : 'NOT_EXECUTED';
+    return {
+      ok: true,
+      caseId: 'ATOMIC_TASK_CLAIM_LEASE_AUDIT_EVIDENCE',
+      observation: honestNegativeObservation('ATOMIC_TASK_CLAIM_LEASE_AUDIT_EVIDENCE', evidence, authorization),
+      honestNonExecution: true,
+    };
+  }
+  if (observed.auditOk !== true || observed.evidenceOk !== true || observed.taskOk !== true || observed.leaseOk !== true) {
     return { ok: false, reason: 'ATOMICITY' };
   }
-  const plan = getB6SessionPlan(ctx.session);
-  const identity = getB6SessionIdentity(ctx.session);
-  if (!plan || !identity) return { ok: false, reason: 'ATOMICITY' };
   const observation = sealSqlObservation('ATOMIC_TASK_CLAIM_LEASE_AUDIT_EVIDENCE', {
-    attemptId: plan.attemptId,
-    sessionRef: identity.jtiSha256,
-    operationPlanSha256: identity.operationPlanSha256,
+    attemptId: evidence.attemptId,
+    sessionRef: evidence.sessionRef,
+    operationPlanSha256: evidence.operationPlanSha256,
     sqlAttempted: 1,
     sqlObservedSuccess: 1,
     transactionOutcome: 'COMMITTED',
@@ -333,14 +430,30 @@ async function caseRollback(ctx) {
   const rejected = rejectCallerShapedCase(ctx);
   if (rejected) return { ok: false, reason: rejected };
   const observed = derivedObservation(ctx, 'FAILURE_ROLLBACK_NO_UNAUTHORIZED_ROWS');
-  if (!observed || observed.unauthorizedRowCount !== 0 || observed.testOnly === true) return { ok: false, reason: 'ROWS' };
-  const plan = getB6SessionPlan(ctx.session);
-  const identity = getB6SessionIdentity(ctx.session);
-  if (!plan || !identity) return { ok: false, reason: 'ROWS' };
+  if (!observed) return { ok: false, reason: 'ROWS_PRODUCER_MISSING' };
+  const evidence = sessionEvidence(ctx);
+  if (!evidence) return { ok: false, reason: 'ROWS' };
+  if (
+    observed.executed !== true
+    || observed.authorization === 'NOT_EXECUTED'
+    || observed.authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+    || observed.testOnly === true
+  ) {
+    const authorization = observed.authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+      ? 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+      : 'NOT_EXECUTED';
+    return {
+      ok: true,
+      caseId: 'FAILURE_ROLLBACK_NO_UNAUTHORIZED_ROWS',
+      observation: honestNegativeObservation('FAILURE_ROLLBACK_NO_UNAUTHORIZED_ROWS', evidence, authorization),
+      honestNonExecution: true,
+    };
+  }
+  if (observed.unauthorizedRowCount !== 0) return { ok: false, reason: 'ROWS' };
   const observation = sealSqlObservation('FAILURE_ROLLBACK_NO_UNAUTHORIZED_ROWS', {
-    attemptId: plan.attemptId,
-    sessionRef: identity.jtiSha256,
-    operationPlanSha256: identity.operationPlanSha256,
+    attemptId: evidence.attemptId,
+    sessionRef: evidence.sessionRef,
+    operationPlanSha256: evidence.operationPlanSha256,
     sqlAttempted: 1,
     sqlObservedSuccess: 0,
     transactionOutcome: 'ROLLBACK_OBSERVED',
@@ -356,15 +469,30 @@ async function caseStop(ctx) {
   const rejected = rejectCallerShapedCase(ctx);
   if (rejected) return { ok: false, reason: rejected };
   const observed = derivedObservation(ctx, 'STOP_AND_REVOCATION_BEHAVIOR');
-  if (observed?.stopHonored !== true || observed.revocationHonored !== true || observed.testOnly === true) return { ok: false, reason: 'STOP' };
-  if (observed.authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED') return { ok: false, reason: 'SEPARATE_AUTHORIZATION' };
-  const plan = getB6SessionPlan(ctx.session);
-  const identity = getB6SessionIdentity(ctx.session);
-  if (!plan || !identity) return { ok: false, reason: 'STOP' };
+  if (!observed) return { ok: false, reason: 'STOP_PRODUCER_MISSING' };
+  const evidence = sessionEvidence(ctx);
+  if (!evidence) return { ok: false, reason: 'STOP' };
+  if (
+    observed.executed !== true
+    || observed.stopHonored !== true
+    || observed.revocationHonored !== true
+    || observed.authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+    || observed.testOnly === true
+  ) {
+    const authorization = observed.authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+      ? 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+      : 'NOT_EXECUTED';
+    return {
+      ok: true,
+      caseId: 'STOP_AND_REVOCATION_BEHAVIOR',
+      observation: honestNegativeObservation('STOP_AND_REVOCATION_BEHAVIOR', evidence, authorization),
+      honestNonExecution: true,
+    };
+  }
   const observation = sealSqlObservation('STOP_AND_REVOCATION_BEHAVIOR', {
-    attemptId: plan.attemptId,
-    sessionRef: identity.jtiSha256,
-    operationPlanSha256: identity.operationPlanSha256,
+    attemptId: evidence.attemptId,
+    sessionRef: evidence.sessionRef,
+    operationPlanSha256: evidence.operationPlanSha256,
     sqlAttempted: 0,
     sqlObservedSuccess: 0,
     transactionOutcome: 'STOPPED',
@@ -379,14 +507,19 @@ async function caseStop(ctx) {
 async function caseInvalidation(ctx) {
   const rejected = rejectCallerShapedCase(ctx);
   if (rejected) return { ok: false, reason: rejected };
+  if (isLiveB6AuthorizedLabSession(ctx.session)) {
+    captureB6TerminalEvidenceSnapshot(ctx.session);
+    invalidateB6AuthorizedLabSession(ctx.session, 'SESSION_INVALIDATION');
+  } else {
+    captureB6TerminalEvidenceSnapshot(ctx.session);
+  }
   if (isLiveB6AuthorizedLabSession(ctx.session)) return { ok: false, reason: 'STILL_LIVE' };
-  const plan = getB6SessionPlan(ctx.session);
-  const identity = getB6SessionIdentity(ctx.session);
-  if (!plan) return { ok: false, reason: 'PLAN' };
+  const evidence = sessionEvidence(ctx);
+  if (!evidence) return { ok: false, reason: 'PLAN' };
   const observation = sealSqlObservation('SESSION_INVALIDATION', {
-    attemptId: plan.attemptId,
-    sessionRef: identity && identity.jtiSha256 ? identity.jtiSha256 : plan.attemptId,
-    operationPlanSha256: identity && identity.operationPlanSha256,
+    attemptId: evidence.attemptId,
+    sessionRef: evidence.sessionRef,
+    operationPlanSha256: evidence.operationPlanSha256,
     sqlAttempted: 0,
     sqlObservedSuccess: 0,
     transactionOutcome: 'SESSION_INVALIDATED',
@@ -496,6 +629,14 @@ export async function executeB6PositiveSqlProof(input = {}) {
       'POSITIVE_EXECUTOR_NOT_ENTERED',
     ]);
   }
+  if (input.producerContracts != null) {
+    if (input.producerContracts.callerSupplied === true || producerLatch.has(input.producerContracts) !== true) {
+      return deny('DENY_CALLER_SHAPED_OBSERVATION', [
+        'CALLER_PRODUCER_CONTRACTS_NOT_PROOF',
+        'POSITIVE_EXECUTOR_NOT_ENTERED',
+      ]);
+    }
+  }
   if (!liveGateOpen(input)) {
     return deny('DENY_LIVE_ELIGIBILITY', [
       'B6_LIVE_ELIGIBILITY_NO',
@@ -504,6 +645,7 @@ export async function executeB6PositiveSqlProof(input = {}) {
     ]);
   }
   positiveExecutorEntries += 1;
+  captureB6TerminalEvidenceSnapshot(input.session);
   const cases = [];
   for (const caseId of REQUIRED_SQL_CASES) {
     const outcome = await CASE_EXECUTORS[caseId](input);
@@ -566,6 +708,50 @@ function requiredSqlCasesPresent(sqlPhase) {
   return REQUIRED_SQL_CASES.every((caseId) => seen.has(caseId));
 }
 
+function scenarioBudgetClass(sqlPhase) {
+  const cases = Array.isArray(sqlPhase?.cases) ? sqlPhase.cases : [];
+  const watched = [
+    ['LEASE_FENCING_OWNERSHIP', 'OBSERVED'],
+    ['COMMITTED_OPERATIONAL_REPLAY_DENIAL', 'REPLAY_DENIED'],
+    ['ATOMIC_TASK_CLAIM_LEASE_AUDIT_EVIDENCE', 'COMMITTED'],
+    ['FAILURE_ROLLBACK_NO_UNAUTHORIZED_ROWS', 'ROLLBACK_OBSERVED'],
+    ['STOP_AND_REVOCATION_BEHAVIOR', 'STOPPED'],
+  ];
+  let future = false;
+  let notExecuted = false;
+  let verified = 0;
+  for (const [caseId, successOutcome] of watched) {
+    const entry = cases.find((item) => item && item.caseId === caseId);
+    if (!entry) {
+      notExecuted = true;
+      continue;
+    }
+    if (
+      entry.authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+      || entry.transactionOutcome === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+    ) {
+      future = true;
+      continue;
+    }
+    if (
+      entry.negativeExecuted === false
+      || entry.authorization === 'NOT_EXECUTED'
+      || entry.transactionOutcome === 'NOT_EXECUTED'
+    ) {
+      notExecuted = true;
+      continue;
+    }
+    if (entry.transactionOutcome === successOutcome && entry.passed === true && entry.negativeExecuted !== false) {
+      verified += 1;
+    } else {
+      notExecuted = true;
+    }
+  }
+  if (future) return 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED';
+  if (notExecuted || verified !== watched.length) return 'NOT_EXECUTED';
+  return 'VERIFIED_WITHIN_AUTHORIZED_SCENARIO';
+}
+
 export function finalizeB6AuthenticAggregate(sqlPhase, lifecycle) {
   if (!lifecycle || lifecycle.acceptanceKind !== B6_LIFECYCLE_ACCEPTANCE || lifecycle.ok !== true) {
     return deny('DENY_LIFECYCLE', ['TEARDOWN_REQUIRED_BEFORE_FINAL']);
@@ -600,17 +786,28 @@ export function finalizeB6AuthenticAggregate(sqlPhase, lifecycle) {
       sqlProven: false,
     });
   }
-  if (OPS_PILOT_B6_LIVE_ELIGIBILITY !== true) {
+  const scenarioBudget = scenarioBudgetClass(sqlPhase);
+  if (OPS_PILOT_B6_LIVE_ELIGIBILITY !== true || scenarioBudget !== 'VERIFIED_WITHIN_AUTHORIZED_SCENARIO') {
+    const offline = OPS_PILOT_B6_LIVE_ELIGIBILITY !== true;
     return Object.freeze({
       ok: true,
       decision: 'ALLOW_STRUCTURAL',
-      reasons: Object.freeze(['OFFLINE_STRUCTURAL_CLASS_ONLY']),
+      reasons: Object.freeze([
+        offline ? 'OFFLINE_STRUCTURAL_CLASS_ONLY' : 'SCENARIO_BUDGET_NOT_VERIFIED',
+        scenarioBudget,
+      ]),
       acceptanceClass: B6_ACCEPTANCE_STRUCTURAL,
       authenticLiveAcceptance: false,
+      scenarioBudget: offline && scenarioBudget === 'VERIFIED_WITHIN_AUTHORIZED_SCENARIO'
+        ? 'STRUCTURAL_ONLY'
+        : scenarioBudget,
       aggregate: Object.freeze({
         accepted: false,
         authenticLiveAcceptance: false,
         acceptanceClass: B6_ACCEPTANCE_STRUCTURAL,
+        scenarioBudget: offline && scenarioBudget === 'VERIFIED_WITHIN_AUTHORIZED_SCENARIO'
+          ? 'STRUCTURAL_ONLY'
+          : scenarioBudget,
       }),
       liveExecuted: false,
       sqlProven: false,
@@ -621,6 +818,7 @@ export function finalizeB6AuthenticAggregate(sqlPhase, lifecycle) {
     authenticLiveAcceptance: true,
     acceptanceClass: B6_ACCEPTANCE_AUTHENTIC,
     cases: sqlPhase.cases,
+    scenarioBudget: 'VERIFIED_WITHIN_AUTHORIZED_SCENARIO',
     liveExecuted: false,
     sqlProven: false,
   });
@@ -883,14 +1081,162 @@ export function isAuthenticLiveB6Acceptance(value) {
   return authenticLatch.has(value) === true;
 }
 
-export async function executeB6LifecycleAcceptance(lifecycle) {
-  const client = await caseClient(lifecycle);
-  const teardown = await caseTeardown(lifecycle);
-  if (!client.ok || !teardown.ok) {
-    return deny('DENY_LIFECYCLE', [client.reason || teardown.reason || 'LIFECYCLE']);
+const lifecycleReceiptSlots = new WeakMap();
+
+function latchProducerRow(caseId, fields) {
+  const row = Object.freeze({
+    producer: 'BOUNDARY_OR_LIFECYCLE',
+    caseId,
+    testOnly: false,
+    cloned: false,
+    forged: false,
+    callerSupplied: false,
+    ...fields,
+  });
+  producerLatch.add(row);
+  return row;
+}
+
+/**
+ * Harness-only producer bag. A lookalike context is not a harness brand.
+ * Caller-supplied contracts are never latched here.
+ */
+export function createHarnessBoundProducerContracts(binding, harnessCtx) {
+  if (isB6HarnessInvocationContext(harnessCtx) !== true) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_HARNESS_BRAND',
+      reasons: Object.freeze(['HARNESS_BRAND_REQUIRED']),
+      producerContracts: null,
+    });
   }
-  if (lifecycle.testOnly === true || lifecycle.cloned === true || lifecycle.forged === true || lifecycle.synthetic === true) {
+  if (
+    !binding
+    || typeof binding.attemptId !== 'string'
+    || binding.attemptId.length === 0
+    || typeof binding.sessionRef !== 'string'
+    || binding.sessionRef.length === 0
+    || typeof binding.operationPlanSha256 !== 'string'
+    || binding.operationPlanSha256.length === 0
+  ) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_BINDING',
+      reasons: Object.freeze(['BINDING_REQUIRED']),
+      producerContracts: null,
+    });
+  }
+  const shared = {
+    attemptId: binding.attemptId,
+    sessionRef: binding.sessionRef,
+    operationPlanSha256: binding.operationPlanSha256,
+  };
+  const cases = Object.freeze({
+    OUTER_CONSUMPTION_COUNT: latchProducerRow('OUTER_CONSUMPTION_COUNT', {
+      ...shared,
+      outerConsumptionCount: binding.outerConsumptionCount === 1 ? 1 : 0,
+      executed: binding.outerConsumptionCount === 1,
+    }),
+    LEASE_FENCING_OWNERSHIP: latchProducerRow('LEASE_FENCING_OWNERSHIP', {
+      ...shared,
+      executed: false,
+      authorization: 'NOT_EXECUTED',
+      fencingEpoch: null,
+      observedLeaseVersion: null,
+    }),
+    COMMITTED_OPERATIONAL_REPLAY_DENIAL: latchProducerRow('COMMITTED_OPERATIONAL_REPLAY_DENIAL', {
+      ...shared,
+      replayDenied: false,
+      executed: false,
+      authorization: 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
+    }),
+    ATOMIC_TASK_CLAIM_LEASE_AUDIT_EVIDENCE: latchProducerRow('ATOMIC_TASK_CLAIM_LEASE_AUDIT_EVIDENCE', {
+      ...shared,
+      executed: false,
+      authorization: 'NOT_EXECUTED',
+      auditOk: false,
+      evidenceOk: false,
+      taskOk: false,
+      leaseOk: false,
+    }),
+    FAILURE_ROLLBACK_NO_UNAUTHORIZED_ROWS: latchProducerRow('FAILURE_ROLLBACK_NO_UNAUTHORIZED_ROWS', {
+      ...shared,
+      executed: false,
+      authorization: 'NOT_EXECUTED',
+      unauthorizedRowCount: null,
+    }),
+    STOP_AND_REVOCATION_BEHAVIOR: latchProducerRow('STOP_AND_REVOCATION_BEHAVIOR', {
+      ...shared,
+      executed: false,
+      stopHonored: false,
+      revocationHonored: false,
+      authorization: 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
+    }),
+  });
+  const bag = Object.freeze({
+    producer: 'BOUNDARY_OR_LIFECYCLE',
+    callerSupplied: false,
+    testOnly: false,
+    cloned: false,
+    forged: false,
+    ...shared,
+    cases,
+  });
+  producerLatch.add(bag);
+  return Object.freeze({ ok: true, producerContracts: bag });
+}
+
+function storeLifecycleReceipt(fields, extra = {}) {
+  const receipt = Object.freeze({ kind: 'B6_PRIVATE_LIFECYCLE_RECEIPT' });
+  lifecycleReceiptSlots.set(receipt, {
+    used: false,
+    testOnly: extra.testOnly === true,
+    cloned: extra.cloned === true,
+    forged: extra.forged === true,
+    source: 'LIFECYCLE_OWNER',
+    clientEndValidated: fields.clientEndValidated === true,
+    stopValidated: fields.stopValidated === true,
+    cleanupValidated: fields.cleanupValidated === true,
+    attemptId: typeof fields.attemptId === 'string' ? fields.attemptId : null,
+    sessionRef: typeof fields.sessionRef === 'string' ? fields.sessionRef : null,
+    operationPlanSha256: typeof fields.operationPlanSha256 === 'string' ? fields.operationPlanSha256 : null,
+  });
+  return receipt;
+}
+
+export function issueOwnedLifecycleReceipt(fields, harnessCtx) {
+  if (isB6HarnessInvocationContext(harnessCtx) !== true) return null;
+  if (!fields || fields.source !== 'LIFECYCLE_OWNER') return null;
+  if (fields.testOnly === true || fields.cloned === true || fields.forged === true || fields.synthetic === true) {
+    return null;
+  }
+  return storeLifecycleReceipt(fields);
+}
+
+function issueSameModuleTestReceipt(fields) {
+  return storeLifecycleReceipt(fields, { testOnly: true });
+}
+
+export function consumePrivateLifecycleReceipt(receipt) {
+  if (!receipt || receipt.kind !== 'B6_PRIVATE_LIFECYCLE_RECEIPT' || receipt.cloned === true || receipt.forged === true) {
+    return deny('DENY_LIFECYCLE', ['PRIVATE_RECEIPT_REQUIRED', 'CALLER_BOOLEANS_NOT_ACCEPTANCE']);
+  }
+  const slot = lifecycleReceiptSlots.get(receipt);
+  if (!slot) {
+    return deny('DENY_LIFECYCLE', ['PRIVATE_RECEIPT_REQUIRED', 'CALLER_BOOLEANS_NOT_ACCEPTANCE']);
+  }
+  if (slot.used === true) {
+    return deny('DENY_LIFECYCLE', ['RECEIPT_ALREADY_CONSUMED']);
+  }
+  slot.used = true;
+  if (slot.testOnly === true || slot.cloned === true || slot.forged === true) {
     return deny('DENY_FORGED_LIVE', ['FORGED_CLONED_OR_TEST_ONLY_NOT_AUTHENTIC']);
+  }
+  if (slot.source !== 'LIFECYCLE_OWNER') {
+    return deny('DENY_LIFECYCLE', ['LIFECYCLE_PRODUCER_REQUIRED']);
+  }
+  if (slot.clientEndValidated !== true || slot.stopValidated !== true || slot.cleanupValidated !== true) {
+    return deny('DENY_LIFECYCLE', ['CLIENT_CLOSURE_AND_TEARDOWN_REQUIRED']);
   }
   const phase = Object.freeze({
     ok: true,
@@ -902,9 +1248,9 @@ export async function executeB6LifecycleAcceptance(lifecycle) {
     clientEndValidated: true,
     stopValidated: true,
     cleanupValidated: true,
-    attemptId: typeof lifecycle.attemptId === 'string' ? lifecycle.attemptId : null,
-    sessionRef: typeof lifecycle.sessionRef === 'string' ? lifecycle.sessionRef : null,
-    operationPlanSha256: typeof lifecycle.operationPlanSha256 === 'string' ? lifecycle.operationPlanSha256 : null,
+    attemptId: slot.attemptId,
+    sessionRef: slot.sessionRef,
+    operationPlanSha256: slot.operationPlanSha256,
     liveExecuted: false,
     sqlProven: false,
     authenticLiveAcceptance: false,
@@ -914,6 +1260,10 @@ export async function executeB6LifecycleAcceptance(lifecycle) {
   });
   producerLatch.add(phase);
   return phase;
+}
+
+export async function executeB6LifecycleAcceptance(lifecycle) {
+  return consumePrivateLifecycleReceipt(lifecycle);
 }
 
 export async function runB6OwnerAuthorizedDisposableMutationSuite(input = {}) {
@@ -1206,4 +1556,202 @@ describe('S2 B6 R6 aggregate provenance discriminators', () => {
     assert.equal(isAuthenticLiveB6Acceptance(mismatch.aggregate), false);
     assert.equal(OPS_PILOT_B6_LIVE_ELIGIBILITY, false);
   });
+
 });
+
+function r8SeamPlan(attemptId) {
+  return validateB6OperationPlan({
+    schemaVersion: 'B6_OPERATION_PLAN_V1',
+    repositoryId: 'sepehrraeisi/TitanGold',
+    canonicalMainSha: '57422305a7db3b035131bf3541704bad92840e57',
+    governanceRevision: 'OPS_PILOT_001_S2_B6_R2_EXACT_THIRTEEN_FILE_GOVERNANCE_20261129',
+    rule02Blob: '14af10516cf0eefd924a9c8d9ce917b88caf1afb',
+    rule02Digest: '54fa5171fe88c1501fe7fb15184cf75d77668676cb3f8558217e4c6693300692',
+    suitePath: B6_SUITE_PATH,
+    venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
+    attemptId,
+    syntheticLabPrincipalId: 'p-r8',
+    taskScope: ['t-r8'],
+    resourceScope: ['r-r8'],
+    permittedOperations: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
+    maxOperationCount: 2,
+    allowedOrdering: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
+    leaseIdempotencyBindingRules: {
+      failedAttemptsConsumeBudget: true,
+      fencingEpochDistinctFromObservedVersion: true,
+      releaseExpectedVersionSource: 'OBSERVED_LEASE_VERSION',
+      bindAndReleaseUseDistinctTransactions: true,
+      idempotencyBindsTaskActorResourceLease: true,
+    },
+    exp: Date.now() + 600000,
+    expectedNegativeBoundaries: [{
+      scenarioId: 'DENY_WRONG_PRINCIPAL',
+      consumesAttempt: true,
+      authorization: 'INCLUDED_IN_GRANT_BUDGET',
+    }],
+    workerMcpProductionAuthority: 'DENY',
+  });
+}
+
+export async function assertB6R8OfflineDiscriminators() {
+  const forged = await executeB6LifecycleAcceptance({
+    source: 'LIFECYCLE_OWNER',
+    clientEndValidated: true,
+    stopValidated: true,
+    cleanupValidated: true,
+    attemptId: 'forged-attempt',
+    sessionRef: 'forged-session',
+    operationPlanSha256: 'ab'.repeat(32),
+  });
+  assert.equal(forged.ok, false);
+  assert.equal(forged.authenticLiveAcceptance, false);
+  assert.ok(forged.reasons.includes('PRIVATE_RECEIPT_REQUIRED'));
+  assert.ok(forged.reasons.includes('CALLER_BOOLEANS_NOT_ACCEPTANCE'));
+  const cloned = consumePrivateLifecycleReceipt({
+    kind: 'B6_PRIVATE_LIFECYCLE_RECEIPT',
+    cloned: true,
+    clientEndValidated: true,
+    stopValidated: true,
+    cleanupValidated: true,
+  });
+  assert.equal(cloned.ok, false);
+  assert.equal(cloned.authenticLiveAcceptance, false);
+  const clonedCase = await produceB6SqlCaseObservation('LEASE_FENCING_OWNERSHIP', {
+    cloned: true,
+    session: { kind: 'CLONED_OBSERVATION' },
+  });
+  assert.equal(clonedCase.ok, false);
+  assert.equal(clonedCase.reason, 'TEST_ONLY_NOT_AUTHENTIC');
+  assert.equal(clonedCase.observation, null);
+
+  const receipt = issueSameModuleTestReceipt({
+    clientEndValidated: true,
+    stopValidated: true,
+    cleanupValidated: true,
+    attemptId: 'once',
+    sessionRef: 'once-session',
+    operationPlanSha256: 'cd'.repeat(32),
+  });
+  const first = consumePrivateLifecycleReceipt(receipt);
+  assert.equal(first.ok, false);
+  assert.equal(first.authenticLiveAcceptance, false);
+  assert.ok(first.reasons.includes('FORGED_CLONED_OR_TEST_ONLY_NOT_AUTHENTIC'));
+  const second = consumePrivateLifecycleReceipt(receipt);
+  assert.equal(second.ok, false);
+  assert.ok(second.reasons.includes('RECEIPT_ALREADY_CONSUMED'));
+  assert.equal(issueOwnedLifecycleReceipt({
+    source: 'LIFECYCLE_OWNER',
+    clientEndValidated: true,
+    stopValidated: true,
+    cleanupValidated: true,
+    attemptId: 'x',
+    sessionRef: 'y',
+    operationPlanSha256: 'ef'.repeat(32),
+  }, { kind: 'B6_CONNECTED_GRAPH_CONTEXT' }), null);
+
+  const missing = await produceB6SqlCaseObservation('COMMITTED_OPERATIONAL_REPLAY_DENIAL', {
+    session: { kind: 'UNBOUND' },
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.reason, 'REPLAY_PRODUCER_MISSING');
+  assert.equal(missing.observation ?? null, null);
+  const unbound = createHarnessBoundProducerContracts({
+    attemptId: 'a',
+    sessionRef: 'b',
+    operationPlanSha256: 'aa'.repeat(32),
+    outerConsumptionCount: 1,
+  }, { kind: 'B6_CONNECTED_GRAPH_CONTEXT' });
+  assert.equal(unbound.ok, false);
+  assert.equal(unbound.producerContracts, null);
+  assert.ok(unbound.reasons.includes('HARNESS_BRAND_REQUIRED'));
+  const before = getB6PositiveExecutorEntryCount();
+  const callerBag = await executeB6PositiveSqlProof({
+    producerContracts: {
+      producer: 'BOUNDARY_OR_LIFECYCLE',
+      callerSupplied: true,
+      cases: {},
+    },
+  });
+  assert.equal(callerBag.ok, false);
+  assert.ok(callerBag.reasons.includes('CALLER_PRODUCER_CONTRACTS_NOT_PROOF'));
+  assert.equal(getB6PositiveExecutorEntryCount(), before);
+
+  const validated = r8SeamPlan('r8-terminal-snapshot');
+  assert.equal(validated.ok, true);
+  const created = createNonAuthenticB6SessionSeam(validated.plan, { seamKey: `r8-terminal-snapshot-${Date.now()}` });
+  assert.equal(created.ok, true);
+  const snap = captureB6TerminalEvidenceSnapshot(created.session);
+  assert.equal(snap.authorization, false);
+  assert.equal(snap.authenticAuthority, false);
+  assert.equal(snap.attemptId, 'r8-terminal-snapshot');
+  assert.equal(snap.operationPlanSha256, validated.operationPlanSha256);
+  assert.equal(snap.maxOperationCount, 2);
+  invalidateB6AuthorizedLabSession(created.session, 'R8_INVALIDATED');
+  assert.equal(getB6SessionPlan(created.session), null);
+  assert.equal(getB6SessionIdentity(created.session), null);
+  assert.equal(isLiveB6AuthorizedLabSession(created.session), false);
+  const read = readB6TerminalEvidenceSnapshot(created.session);
+  assert.equal(read, snap);
+  assert.equal(captureB6TerminalEvidenceSnapshot(created.session), snap);
+
+  const attemptId = 'budget-attempt';
+  const sessionRef = 'budget-session';
+  const operationPlanSha256 = '12'.repeat(32);
+  const cases = REQUIRED_SQL_CASES.map((caseId) => {
+    if (caseId === 'COMMITTED_OPERATIONAL_REPLAY_DENIAL' || caseId === 'STOP_AND_REVOCATION_BEHAVIOR') {
+      return Object.freeze({
+        caseId,
+        passed: false,
+        negativeExecuted: false,
+        authorization: 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
+        transactionOutcome: 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
+        acceptanceKind: B6_SQL_CASE_ACCEPTANCE,
+      });
+    }
+    return Object.freeze({
+      caseId,
+      passed: true,
+      negativeExecuted: true,
+      transactionOutcome: 'COMMITTED',
+      acceptanceKind: B6_SQL_CASE_ACCEPTANCE,
+    });
+  });
+  const sqlPhase = Object.freeze({
+    ok: true,
+    acceptanceClass: 'SQL_PHASE_ACCEPTANCE',
+    attemptId,
+    sessionRef,
+    operationPlanSha256,
+    testOnly: false,
+    cloned: false,
+    forged: false,
+    synthetic: false,
+    cases: Object.freeze(cases),
+  });
+  const lifecycle = Object.freeze({
+    ok: true,
+    acceptanceKind: B6_LIFECYCLE_ACCEPTANCE,
+    source: 'LIFECYCLE_OWNER',
+    producer: 'BOUNDARY_OR_LIFECYCLE',
+    clientEndValidated: true,
+    stopValidated: true,
+    cleanupValidated: true,
+    attemptId,
+    sessionRef,
+    operationPlanSha256,
+    testOnly: false,
+    cloned: false,
+    forged: false,
+    synthetic: false,
+  });
+  producerLatch.add(sqlPhase);
+  producerLatch.add(lifecycle);
+  const aggregate = finalizeB6AuthenticAggregate(sqlPhase, lifecycle);
+  assert.equal(aggregate.ok, true);
+  assert.equal(aggregate.authenticLiveAcceptance, false);
+  assert.equal(aggregate.acceptanceClass, B6_ACCEPTANCE_STRUCTURAL);
+  assert.equal(aggregate.scenarioBudget, 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED');
+  assert.notEqual(aggregate.acceptanceClass, B6_ACCEPTANCE_AUTHENTIC);
+  assert.equal(isAuthenticLiveB6Acceptance(aggregate), false);
+  assert.equal(isAuthenticLiveB6Acceptance(aggregate.aggregate), false);
+}

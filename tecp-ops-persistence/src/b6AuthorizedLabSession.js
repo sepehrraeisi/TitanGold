@@ -39,6 +39,7 @@ export const B6_LAB_SESSION_DECISIONS = Object.freeze({
 const liveSessions = new WeakSet();
 const terminalSessions = new WeakSet();
 const sessionPriv = new WeakMap();
+const terminalEvidenceBySession = new WeakMap();
 const provenanceConsumedForSession = new WeakSet();
 const testOnlySessionBrand = new WeakSet();
 const nonAuthenticSeams = new WeakSet();
@@ -507,6 +508,55 @@ export function bindPersistedIdentifiersFromCanonicalDb(session, binding) {
 
 export function getB6SessionPersistedBindings() {
   return null;
+}
+
+function freezeTerminalEvidence(priv) {
+  const plan = priv.plan;
+  const identity = priv.identity && typeof priv.identity === 'object' ? priv.identity : null;
+  return Object.freeze({
+    kind: 'B6_TERMINAL_EVIDENCE_SNAPSHOT',
+    authorization: false,
+    authenticAuthority: false,
+    attemptId: plan && typeof plan.attemptId === 'string' ? plan.attemptId : null,
+    sessionRef: identity && typeof identity.jtiSha256 === 'string' ? identity.jtiSha256 : null,
+    operationPlanSha256: typeof priv.digest === 'string' ? priv.digest : null,
+    grantId: identity && typeof identity.capabilityId === 'string' ? identity.capabilityId : null,
+    suitePath: plan && typeof plan.suitePath === 'string' ? plan.suitePath : null,
+    principalId: plan && typeof plan.syntheticLabPrincipalId === 'string' ? plan.syntheticLabPrincipalId : null,
+    maxOperationCount: plan && Number.isSafeInteger(plan.maxOperationCount) ? plan.maxOperationCount : null,
+    governanceRevision: plan && typeof plan.governanceRevision === 'string' ? plan.governanceRevision : null,
+    venue: plan && typeof plan.venue === 'string' ? plan.venue : null,
+    expiry: identity && Number.isSafeInteger(identity.expiry)
+      ? identity.expiry
+      : (plan && Number.isSafeInteger(plan.exp) ? plan.exp : null),
+    trustClass: identity && typeof identity.trustClass === 'string' ? identity.trustClass : null,
+    purpose: identity && typeof identity.purpose === 'string' ? identity.purpose : null,
+    repository: identity && typeof identity.repository === 'string'
+      ? identity.repository
+      : (plan && typeof plan.repositoryId === 'string' ? plan.repositoryId : null),
+    canonicalMain: identity && typeof identity.canonicalMain === 'string'
+      ? identity.canonicalMain
+      : (plan && typeof plan.canonicalMainSha === 'string' ? plan.canonicalMainSha : null),
+  });
+}
+
+/**
+ * Evidence captured before invalidation. Not an authorization object.
+ * A terminal session returns the existing snapshot, or null if none was captured.
+ */
+export function captureB6TerminalEvidenceSnapshot(session) {
+  const existing = terminalEvidenceBySession.get(session) || null;
+  const priv = sessionPriv.get(session);
+  if (!priv) return existing;
+  if (priv.terminal === true || terminalSessions.has(session)) return existing;
+  if (existing) return existing;
+  const snap = freezeTerminalEvidence(priv);
+  terminalEvidenceBySession.set(session, snap);
+  return snap;
+}
+
+export function readB6TerminalEvidenceSnapshot(session) {
+  return terminalEvidenceBySession.get(session) || null;
 }
 
 export function getB6SessionIdentity(session) {

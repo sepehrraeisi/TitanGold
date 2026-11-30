@@ -17,6 +17,7 @@ import {
 } from './dbIssuedLeaseContext.js';
 import {
   assertB6SessionSecurityCheckpoint,
+  captureB6TerminalEvidenceSnapshot,
   getB6SessionIdentity,
   getB6SessionPlan,
   invalidateB6AuthorizedLabSession,
@@ -374,27 +375,45 @@ export async function enforceFinalPreCommitCheckpoint(session, registries, jti, 
   return { ok: true, now: stop.now };
 }
 
+function normalizeReleasedAt(value) {
+  if (value instanceof Date && !Number.isNaN(value.getTime())) return value.toISOString();
+  if (typeof value === 'string' && value.trim().length > 0 && Number.isFinite(Date.parse(value))) {
+    return value;
+  }
+  return null;
+}
+
+function emptyLeaseIdentity(state) {
+  return {
+    state,
+    identity: null,
+    fencingEpoch: null,
+    version: null,
+    status: null,
+    releasedAt: null,
+  };
+}
+
 async function readLeaseIdentity(client, leaseKey) {
   try {
     const res = await client.query(
-      'SELECT fencing_epoch, version FROM dlp_write_lease WHERE lease_key = $1',
+      'SELECT lease_key, fencing_epoch, version, status, released_at FROM dlp_write_lease WHERE lease_key = $1',
       [leaseKey],
     );
-    if (!res || !Number.isSafeInteger(res.rowCount)) {
-      return { state: 'UNAVAILABLE', identity: leaseKey, fencingEpoch: null, version: null };
-    }
-    if (res.rowCount === 0) {
-      return { state: 'ABSENT', identity: leaseKey, fencingEpoch: null, version: null };
-    }
+    if (!res || !Number.isSafeInteger(res.rowCount)) return emptyLeaseIdentity('UNAVAILABLE');
+    if (res.rowCount === 0) return emptyLeaseIdentity('ABSENT');
     const row = Array.isArray(res.rows) ? (res.rows[0] || {}) : {};
+    const identity = typeof row.lease_key === 'string' && row.lease_key.length > 0 ? row.lease_key : null;
     return {
       state: 'PRESENT',
-      identity: leaseKey,
+      identity,
       fencingEpoch: Number.isSafeInteger(row.fencing_epoch) ? row.fencing_epoch : null,
       version: Number.isSafeInteger(row.version) ? row.version : null,
+      status: typeof row.status === 'string' && row.status.length > 0 ? row.status : null,
+      releasedAt: normalizeReleasedAt(row.released_at),
     };
   } catch {
-    return { state: 'UNAVAILABLE', identity: leaseKey, fencingEpoch: null, version: null };
+    return emptyLeaseIdentity('UNAVAILABLE');
   }
 }
 
@@ -541,12 +560,36 @@ function classifyOperationSpecificReconciliation(observation) {
   if (observation.action === 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT') {
     const preLease = observation.prestate && observation.prestate.lease;
     const preVersion = Number.isSafeInteger(preLease?.version) ? preLease.version : null;
-    const leaseState = identityState(observation.observed.lease);
-    const released = leaseState === 'ABSENT'
-      || (leaseState === 'PRESENT' && preVersion != null && facts.version != null && facts.version !== preVersion);
+    const preEpoch = Number.isSafeInteger(preLease?.fencingEpoch) ? preLease.fencingEpoch : null;
+    const postLease = observation.observed.lease;
+    const leaseState = identityState(postLease);
     const auditOk = identityState(observation.observed.audit) === 'PRESENT'
       && identityState(observation.observed.evidence) === 'PRESENT';
     const prePresent = preLease != null && identityState(preLease) === 'PRESENT';
+    if (leaseState === 'UNAVAILABLE') {
+      return workCompleted
+        ? B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN
+        : B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED;
+    }
+    if (leaseState === 'ABSENT' || leaseState !== 'PRESENT') {
+      return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+    }
+    const status = typeof postLease?.status === 'string' ? postLease.status : null;
+    const releasedAt = normalizeReleasedAt(postLease?.releasedAt);
+    const versionChanged = preVersion != null && facts.version != null && facts.version !== preVersion;
+    const epochPreserved = facts.fencing != null && preEpoch != null && facts.fencing === preEpoch;
+    const identityExact = typeof facts.leaseKey === 'string'
+      && facts.leaseKey.length > 0
+      && typeof facts.leaseIdentity === 'string'
+      && facts.leaseKey === facts.leaseIdentity;
+    if (versionChanged && status !== 'RELEASED') {
+      return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+    }
+    const released = status === 'RELEASED'
+      && releasedAt != null
+      && versionChanged
+      && epochPreserved
+      && identityExact;
     if (released && auditOk && identityOk && prePresent && workCompleted && helperReturned) {
       return B6_COMMIT_OUTCOMES.COMMITTED;
     }
@@ -780,7 +823,8 @@ async function executeCanonicalMutationSequence(spec) {
       observed: poststate,
       identities: returnedIds || capturedIdentity || null,
     });
-    if (outcome !== B6_COMMIT_OUTCOMES.COMMITTED) {
+      if (outcome !== B6_COMMIT_OUTCOMES.COMMITTED) {
+      captureB6TerminalEvidenceSnapshot(session);
       invalidateB6AuthorizedLabSession(session, outcome);
       return deny(outcomeDecision(outcome), [outcome, 'NO_BLIND_RETRY'], { testOnly });
     }
@@ -816,6 +860,7 @@ async function executeCanonicalMutationSequence(spec) {
         result: Object.freeze({ binding, committed: true, testOnly, transactionOutcome: 'COMMITTED' }),
       });
     }
+    captureB6TerminalEvidenceSnapshot(session);
     invalidateB6AuthorizedLabSession(session, 'RELEASE_COMPLETE');
     return Object.freeze({
       ok: true,
@@ -871,6 +916,7 @@ async function executeCanonicalMutationSequence(spec) {
       || outcome === B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED
       || outcome === B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED
     ) {
+      captureB6TerminalEvidenceSnapshot(session);
       invalidateB6AuthorizedLabSession(session, outcome);
     }
     const decision = outcomeDecision(outcome);
@@ -1006,8 +1052,23 @@ function createInertNonAuthenticClient(profile = 'ALL_ABSENT') {
         if (profile === 'TASK_ONLY_PRESENT' && text.includes('FROM dlp_task WHERE task_id')) {
           return { rowCount: 1, rows: [{ present: 1 }] };
         }
+        if (profile === 'RELEASED_LEASE' && text.includes('FROM dlp_write_lease')) {
+          return {
+            rowCount: 1,
+            rows: [{
+              lease_key: 'inert-released-lease',
+              fencing_epoch: 4,
+              version: 5,
+              status: 'RELEASED',
+              released_at: '2026-01-01T00:00:00.000Z',
+            }],
+          };
+        }
         if (profile === 'IDENTITY_COLLISION' && text.includes('FROM dlp_write_lease')) {
-          return { rowCount: 1, rows: [{ fencing_epoch: 3, version: 3 }] };
+          return {
+            rowCount: 1,
+            rows: [{ lease_key: 'inert-collision-lease', fencing_epoch: 3, version: 3, status: 'HELD', released_at: null }],
+          };
         }
         if (profile === 'IDENTITY_COLLISION') {
           return { rowCount: 1, rows: [{ present: 1 }] };
