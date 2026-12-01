@@ -8,6 +8,9 @@ import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { OPS_PILOT_B6_LIVE_ELIGIBILITY, isB6HarnessInvocationContext } from './disposableOpsPilotDbHarness.js';
 import {
+  projectSanitizedOperationalEvidence,
+} from './sanitizedOperationalEvidence.js';
+import {
   captureB6TerminalEvidenceSnapshot,
   createNonAuthenticB6SessionSeam,
   getB6SessionIdentity,
@@ -1226,6 +1229,55 @@ export function validateB6AggregateEvidence(evidence) {
 
 export function isAuthenticLiveB6Acceptance(value) {
   return authenticLatch.has(value) === true;
+}
+
+/**
+ * Runtime-owned trusted projection. Authenticity requires exact authenticLatch
+ * membership of the provided aggregate object identity.
+ */
+export function projectTrustedLatchedAggregateEvidence(aggregate) {
+  if (aggregate === null || typeof aggregate !== 'object') {
+    return projectSanitizedOperationalEvidence({
+      ok: false,
+      decision: 'DENY',
+      authenticLiveAcceptance: false,
+      acceptanceClass: 'STRUCTURAL_CONTRACT_VALIDATION',
+    });
+  }
+  const latched = authenticLatch.has(aggregate) === true;
+  const bag = {
+    ok: aggregate.ok === true || aggregate.accepted === true,
+    decision: aggregate.decision,
+    reasons: aggregate.reasons,
+    accepted: aggregate.accepted === true,
+    acceptanceClass: aggregate.acceptanceClass,
+    authenticLiveAcceptance: aggregate.authenticLiveAcceptance === true,
+    scenarioBudget: aggregate.scenarioBudget,
+    cases: aggregate.cases,
+    observations: aggregate.observations,
+    sqlAttemptCount: aggregate.sqlAttemptCount,
+    sqlSuccessCount: aggregate.sqlSuccessCount,
+    sqlRollbackCount: aggregate.sqlRollbackCount,
+    liveExecuted: aggregate.liveExecuted === true,
+    sqlProven: aggregate.sqlProven === true,
+    testOnly: aggregate.testOnly === true,
+  };
+  const projected = projectSanitizedOperationalEvidence(bag);
+  if (latched !== true) {
+    return Object.freeze({
+      ...projected,
+      authenticLiveAcceptance: false,
+      acceptanceClass: projected.acceptanceClass === 'AUTHENTIC_LIVE_ACCEPTANCE'
+        ? 'STRUCTURAL_CONTRACT_VALIDATION'
+        : projected.acceptanceClass,
+    });
+  }
+  return Object.freeze({
+    ...projected,
+    authenticLiveAcceptance: true,
+    acceptanceClass: aggregate.acceptanceClass || 'AUTHENTIC_LIVE_ACCEPTANCE',
+    ok: true,
+  });
 }
 
 const lifecycleReceiptSlots = new WeakMap();

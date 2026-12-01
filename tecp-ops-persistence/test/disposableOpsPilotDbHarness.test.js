@@ -2937,7 +2937,7 @@ describe('S2 B6 R6 discriminating defects', () => {
     assert.equal(governance.ok, true);
     assert.equal(governance.blob, blob);
     assert.equal(governance.digest, digest);
-    assert.equal(governance.governanceRevision, 'OPS_PILOT_001_S2_B6_R9_GOVERNANCE_SYNC_20261130');
+    assert.equal(governance.governanceRevision, 'OPS_PILOT_001_S2_B6_R9_CORRECTIVE_SCOPE_GOVERNANCE_20261201');
     assert.equal(governance.effectiveLiveEligibility, false);
     assert.notEqual(governance.blob, '14af10516cf0eefd924a9c8d9ce917b88caf1afb');
     assert.notEqual(governance.blob, '8a9af8dd371148f7673710f14653149279495581');
@@ -3318,5 +3318,25 @@ describe('S2 B6 R7 structural denial discriminator', () => {
     assert.equal(releaseEvent.executed, true);
     assert.equal(releaseEvent.success, false);
     assert.equal(releaseEvent.positiveOperation, false);
+  });
+});
+
+describe('T-F02 Rule01 exact pins', () => {
+  it('accepts canonical bytes and rejects mutation/empty; binds corrective governance revision', async () => {
+    const { readFileSync } = await import('node:fs');
+    const verifier = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
+    const bytes = readFileSync(new URL('../../.cursor/rules/titangold-core-engineering-rules.mdc', import.meta.url));
+    const ok = verifier.assertRule01ExactPins(bytes);
+    assert.equal(ok.ok, true);
+    assert.equal(ok.digest, '2b353abaf96d562198cbf62c4d100400b00e4768b75019c5f946625a44d87f88');
+    assert.equal(ok.blob, 'cb1b4b600c66b616af7f747f6bf107987a5a90a8');
+    const mutated = Buffer.from(bytes);
+    mutated[Math.min(10, mutated.length - 1)] ^= 0x01;
+    const bad = verifier.assertRule01ExactPins(mutated);
+    assert.equal(bad.ok, false);
+    const empty = verifier.assertRule01ExactPins(Buffer.alloc(0));
+    assert.equal(empty.ok, false);
+    const gov = verifier.readActualB6Rule02Governance();
+    assert.equal(gov.governanceRevision, 'OPS_PILOT_001_S2_B6_R9_CORRECTIVE_SCOPE_GOVERNANCE_20261201');
   });
 });

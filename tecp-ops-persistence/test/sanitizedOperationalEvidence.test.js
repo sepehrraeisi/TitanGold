@@ -202,11 +202,55 @@ describe('S2 B6 R6 evidence identity retention', () => {
       observedLeaseVersion: 2,
       fencingEpochPresent: true,
     };
-    assert.equal(evidence.hasPrivateProducerEvidence(plain), false);
-    const projected = evidence.sanitizeRunnerSuccessResult(plain);
+        const projected = evidence.sanitizeRunnerSuccessResult(plain);
     assert.equal(projected.fencingEpoch, 4);
     assert.equal(projected.observedLeaseVersion, 2);
     assert.equal(projected.authenticLiveAcceptance, false);
     assert.equal(projected.acceptanceClass, 'STRUCTURAL_CONTRACT_VALIDATION');
+  });
+});
+
+describe('T-F01 generic authenticity scrub', () => {
+  it('forces authenticLiveAcceptance false at root and nested', async () => {
+    const evidence = await import('../src/sanitizedOperationalEvidence.js');
+    const projected = evidence.projectSanitizedOperationalEvidence({
+      authenticLiveAcceptance: true,
+      acceptanceClass: 'AUTHENTIC_LIVE_ACCEPTANCE',
+      aggregate: { authenticLiveAcceptance: true, acceptanceClass: 'AUTHENTIC_LIVE_ACCEPTANCE', accepted: true },
+      evidence: { authenticLiveAcceptance: true },
+    });
+    assert.equal(projected.authenticLiveAcceptance, false);
+    assert.notEqual(projected.acceptanceClass, 'AUTHENTIC_LIVE_ACCEPTANCE');
+    assert.equal(projected.aggregate?.authenticLiveAcceptance, false);
+    assert.notEqual(projected.aggregate?.acceptanceClass, 'AUTHENTIC_LIVE_ACCEPTANCE');
+  });
+
+  it('public marker APIs are absent', async () => {
+    const evidence = await import('../src/sanitizedOperationalEvidence.js');
+    assert.equal(typeof evidence.notePrivateProducerEvidence, 'undefined');
+    assert.equal(typeof evidence.hasPrivateProducerEvidence, 'undefined');
+  });
+
+  it('sanitizeCliTransportBoundary strips authentic injection', async () => {
+    const evidence = await import('../src/sanitizedOperationalEvidence.js');
+    const cli = evidence.sanitizeCliTransportBoundary({
+      authenticLiveAcceptance: true,
+      acceptanceClass: 'AUTHENTIC_LIVE_ACCEPTANCE',
+      ok: true,
+    });
+    assert.equal(cli.authenticLiveAcceptance, false);
+    assert.notEqual(cli.acceptanceClass, 'AUTHENTIC_LIVE_ACCEPTANCE');
+  });
+
+  it('sanitizeRunnerSuccessResult is generic-only', async () => {
+    const evidence = await import('../src/sanitizedOperationalEvidence.js');
+    const out = evidence.sanitizeRunnerSuccessResult({
+      ok: true,
+      authenticLiveAcceptance: true,
+      acceptanceClass: 'AUTHENTIC_LIVE_ACCEPTANCE',
+      testOnly: false,
+    });
+    assert.equal(out.authenticLiveAcceptance, false);
+    assert.notEqual(out.acceptanceClass, 'AUTHENTIC_LIVE_ACCEPTANCE');
   });
 });
