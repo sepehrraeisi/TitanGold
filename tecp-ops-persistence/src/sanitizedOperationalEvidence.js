@@ -22,6 +22,12 @@ const CODE = /^[A-Z0-9_.:-]{1,96}$/;
 const SLUG = /^[A-Za-z0-9_.:-]{1,120}$/;
 const IDENT = /^[A-Za-z][A-Za-z0-9_]{0,64}$/;
 const SECRET_WORD = /SECRET|PASSWORD|TOKEN|PRIVATE|CREDENTIAL|CANARY/;
+const RESERVED_AUTHENTIC_TOKEN = 'AUTHENTIC_LIVE_ACCEPTANCE';
+const NON_AUTHENTIC_ACCEPTANCE_CLASS = 'STRUCTURAL_CONTRACT_VALIDATION';
+
+function containsReservedAuthenticToken(value) {
+  return typeof value === 'string' && value.includes(RESERVED_AUTHENTIC_TOKEN);
+}
 const SHA256 = /^[0-9a-f]{64}$/;
 const SHA1 = /^[0-9a-f]{40}$/;
 const SUITE_PATH = /^tecp-ops-persistence\/test\/[A-Za-z0-9._-]+\.test\.js$/;
@@ -168,16 +174,6 @@ const FIELD_SCHEMA = Object.freeze({
   cleanupValidated: 'bool',
 });
 
-const privateProducerEvidence = new WeakSet();
-
-export function notePrivateProducerEvidence(value) {
-  if (value !== null && typeof value === 'object') privateProducerEvidence.add(value);
-  return value;
-}
-
-export function hasPrivateProducerEvidence(value) {
-  return privateProducerEvidence.has(value);
-}
 
 const MAX_DEPTH = 6;
 const MAX_ARRAY = 32;
@@ -187,19 +183,20 @@ function isPlainObject(value) {
 }
 
 function asCode(value) {
-  if (typeof value !== 'string' || !CODE.test(value)) return undefined;
+  if (typeof value !== 'string' || containsReservedAuthenticToken(value) || !CODE.test(value)) return undefined;
   if (SECRET_WORD.test(value)) return undefined;
   return value;
 }
 
 function asSlug(value) {
-  if (typeof value !== 'string' || !SLUG.test(value)) return undefined;
+  if (typeof value !== 'string' || containsReservedAuthenticToken(value) || !SLUG.test(value)) return undefined;
   if (SECRET_WORD.test(value)) return undefined;
   return value;
 }
 
 function asIdent(value) {
-  return typeof value === 'string' && IDENT.test(value) ? value : undefined;
+  if (typeof value !== 'string' || containsReservedAuthenticToken(value) || !IDENT.test(value)) return undefined;
+  return value;
 }
 
 function projectField(kind, value, depth) {
@@ -219,15 +216,15 @@ function projectField(kind, value, depth) {
     case 'ident':
       return asIdent(value);
     case 'sha256':
-      return typeof value === 'string' && SHA256.test(value) ? value : undefined;
+      return typeof value === 'string' && !containsReservedAuthenticToken(value) && SHA256.test(value) ? value : undefined;
     case 'sha1':
-      return typeof value === 'string' && SHA1.test(value) ? value : undefined;
+      return typeof value === 'string' && !containsReservedAuthenticToken(value) && SHA1.test(value) ? value : undefined;
     case 'suitePath':
-      return typeof value === 'string' && SUITE_PATH.test(value) ? value : undefined;
+      return typeof value === 'string' && !containsReservedAuthenticToken(value) && SUITE_PATH.test(value) ? value : undefined;
     case 'purpose':
-      return typeof value === 'string' && PURPOSE.test(value) ? value : undefined;
+      return typeof value === 'string' && !containsReservedAuthenticToken(value) && PURPOSE.test(value) ? value : undefined;
     case 'identPath':
-      return typeof value === 'string' && /^[A-Za-z0-9._/-]{1,80}$/.test(value) ? value : undefined;
+      return typeof value === 'string' && !containsReservedAuthenticToken(value) && /^[A-Za-z0-9._/-]{1,80}$/.test(value) ? value : undefined;
     case 'codeList':
       if (!Array.isArray(value)) return undefined;
       return Object.freeze(value.filter((item) => asCode(item) != null).slice(0, MAX_ARRAY));
@@ -256,18 +253,67 @@ function projectSchemaObject(value, depth) {
     }
     const kind = FIELD_SCHEMA[key];
     if (!kind) continue;
+    if (key === 'authenticLiveAcceptance') {
+      out[key] = false;
+      continue;
+    }
+    if (key === 'acceptanceClass' && containsReservedAuthenticToken(child)) {
+      out[key] = NON_AUTHENTIC_ACCEPTANCE_CLASS;
+      continue;
+    }
     const projected = projectField(kind, child, depth);
+    if (key === 'acceptanceClass' && containsReservedAuthenticToken(projected)) {
+      out[key] = NON_AUTHENTIC_ACCEPTANCE_CLASS;
+      continue;
+    }
     if (projected !== undefined) out[key] = projected;
+  }
+  if (Object.prototype.hasOwnProperty.call(out, 'authenticLiveAcceptance')) {
+    out.authenticLiveAcceptance = false;
+  }
+  if (containsReservedAuthenticToken(out.acceptanceClass)) {
+    out.acceptanceClass = NON_AUTHENTIC_ACCEPTANCE_CLASS;
   }
   return Object.freeze(out);
 }
 
+function stripReservedDeep(value) {
+  if (typeof value === 'string') return containsReservedAuthenticToken(value) ? undefined : value;
+  if (Array.isArray(value)) {
+    return value.map((item) => stripReservedDeep(item)).filter((item) => item !== undefined);
+  }
+  if (!isPlainObject(value)) return value;
+  const out = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (key === 'authenticLiveAcceptance') {
+      out[key] = false;
+      continue;
+    }
+    if (key === 'acceptanceClass' && containsReservedAuthenticToken(child)) {
+      out[key] = NON_AUTHENTIC_ACCEPTANCE_CLASS;
+      continue;
+    }
+    const next = stripReservedDeep(child);
+    if (next !== undefined) out[key] = next;
+  }
+  return out;
+}
+
+function sealGeneric(value) {
+  const encoded = JSON.stringify(value);
+  if (!encoded || !encoded.includes(RESERVED_AUTHENTIC_TOKEN)) return value;
+  return Object.freeze(stripReservedDeep(JSON.parse(encoded)));
+}
+
 function withRedactionStatus(projected) {
-  return Object.freeze({
+  const next = {
     ...projected,
     classification: 'SANITIZED_OPERATIONAL_EVIDENCE_V1',
     redactionFinding: 'S2_EVIDENCE_REDACTION_001_OPEN',
-  });
+  };
+  if (Object.prototype.hasOwnProperty.call(next, 'authenticLiveAcceptance')) next.authenticLiveAcceptance = false;
+  if (containsReservedAuthenticToken(next.acceptanceClass)) next.acceptanceClass = NON_AUTHENTIC_ACCEPTANCE_CLASS;
+  return sealGeneric(Object.freeze(next));
 }
 
 export function projectSanitizedOperationalEvidence(input) {
@@ -314,21 +360,16 @@ export function sanitizeRunnerSuccessResult(result) {
     sessionInvalidated: result?.sessionInvalidated === true,
     clientClosed: result?.clientClosed === true,
     operationPlanSha256: result?.operationPlanSha256,
-    liveEligibility: result?.liveEligibility === true,
-    authenticMutationAuthority: result?.authenticMutationAuthority === true,
-    authenticLiveAcceptance: hasPrivateProducerEvidence(result) === true
-      && result?.testOnly !== true
-      && result?.cloned !== true
-      && result?.forged !== true
-      && result?.authenticLiveAcceptance === true,
+    liveEligibility: false,
+    authenticMutationAuthority: false,
+    authenticLiveAcceptance: false,
     testOnly: result?.testOnly === true,
     standingAuthority: false,
     operational: false,
-    acceptanceClass: hasPrivateProducerEvidence(result) === true
-      ? result?.acceptanceClass
-      : (result?.acceptanceClass === 'AUTHENTIC_LIVE_ACCEPTANCE'
-        ? 'STRUCTURAL_CONTRACT_VALIDATION'
-        : result?.acceptanceClass),
+    reasons: Array.isArray(result?.reasons) ? result.reasons : undefined,
+    acceptanceClass: containsReservedAuthenticToken(result?.acceptanceClass)
+      ? NON_AUTHENTIC_ACCEPTANCE_CLASS
+      : result?.acceptanceClass,
     fencingEpoch: result?.fencingEpoch,
     observedLeaseVersion: result?.observedLeaseVersion,
     postgresActions: result?.postgresActions,
@@ -358,13 +399,16 @@ export function sanitizeRunnerFailureResult(result, err) {
 }
 
 export function sanitizeCliTransportBoundary(payload) {
-  const projected = projectSanitizedOperationalEvidence(isPlainObject(payload) ? payload : {});
-  return Object.freeze({
+  const source = isPlainObject(payload) ? payload : {};
+  const projected = projectSanitizedOperationalEvidence(source);
+  const transport = asCode(source.transportClassification) || 'OFFLINE_CLI';
+  return sealGeneric(Object.freeze({
     ...projected,
-    transportClassification: asCode(payload?.transportClassification) || 'OFFLINE_CLI',
-    observedSqlExecution: payload?.observedSqlExecution === true,
-    cliExitCode: Number.isSafeInteger(payload?.cliExitCode) ? payload.cliExitCode : null,
-  });
+    transportClassification: transport,
+    observedSqlExecution: source.observedSqlExecution === true,
+    cliExitCode: Number.isSafeInteger(source.cliExitCode) ? source.cliExitCode : null,
+    authenticLiveAcceptance: false,
+  }));
 }
 
 export function assertNoRawSecretCanaries(evidence, canaries) {

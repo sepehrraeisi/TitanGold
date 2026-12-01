@@ -21,6 +21,7 @@ import {
   validateB6OperationPlan,
 } from '../src/b6OperationPlan.js';
 import { sanitizeCliTransportBoundary } from '../src/sanitizedOperationalEvidence.js';
+import { parseRule02 } from '../../tecp/src/rule02Parser.js';
 
 import {
   OPS_PILOT_APPROVED_TEST_ACTIONS,
@@ -684,6 +685,21 @@ export function verifyS2Tier3OwnerCapabilityArtifact(token, expectation = {}, de
   }
   // Durable atomic consume only after the B6 chain above, or for legacy purposes.
   if (hasAtomicConsume) {
+    if (claims.purpose === S2_OWNER_CAPABILITY_PURPOSE_B6) {
+      const freshRule01 = readActualB6Rule01Governance();
+      if (!freshRule01.ok) {
+        return deny(
+          S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_LIVE_SPAWN_INELIGIBLE,
+          freshRule01.reasons || ['RULE01_UNREADABLE', 'ZERO_CONSUME'],
+          {
+            authorizesLifecycle: false,
+            authorizesSql: false,
+            consumed: false,
+            consumeAttempted: false,
+          },
+        );
+      }
+    }
     let claim;
     try {
       claim = replay.consumeAtomic(claims.jti, {
@@ -1063,7 +1079,12 @@ export function runS2Tier3OwnerCapabilityVerifierCli(argv = process.argv, deps =
 
 
 const B6_RULE02_ELIGIBILITY_NO = '**TECP_OPS_PILOT_001_S2_B6_LIVE_ELIGIBILITY = NO**';
-const B6_CANONICAL_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_R9_GOVERNANCE_SYNC_20261130';
+const B6_CANONICAL_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_R9_CONSOLIDATED_EIGHT_PATH_REMEDIATION_20261201';
+const B6_CANONICAL_GATE_PROGRAM_ID = 'TECP-OPS-PILOT-001-CONTROLLED-ONE-TO-FIVE-CURSOR';
+const B6_CANONICAL_REMEDIATION_CONTEXT = 'TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY';
+export const B6_GOVERNANCE_TEXT_EVALUATOR_AUTHORITATIVE = false;
+const EXPECTED_RULE01_GIT_BLOB = 'cb1b4b600c66b616af7f747f6bf107987a5a90a8';
+const EXPECTED_RULE01_SHA256 = '2b353abaf96d562198cbf62c4d100400b00e4768b75019c5f946625a44d87f88';
 const B6_RULE02_ELIGIBILITY_YES = '**TECP_OPS_PILOT_001_S2_B6_LIVE_ELIGIBILITY = YES**';
 
 function b6Rule02Path() {
@@ -1074,64 +1095,245 @@ function b6Rule01Path() {
   return resolve(dirname(VERIFIER_MODULE_PATH), '../../.cursor/rules/titangold-core-engineering-rules.mdc');
 }
 
+export function assertRule01ExactPins(bytes, expectedBlob = EXPECTED_RULE01_GIT_BLOB, expectedSha256 = EXPECTED_RULE01_SHA256) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 32) {
+    return Object.freeze({ ok: false, reasons: Object.freeze(['RULE01_UNREADABLE']), digest: null, blob: null });
+  }
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const header = Buffer.from(`blob ${bytes.length}\0`, 'utf8');
+  const blob = createHash('sha1').update(header).update(bytes).digest('hex');
+  const reasons = [];
+  if (digest !== expectedSha256) reasons.push('RULE01_DIGEST_MISMATCH');
+  if (blob !== expectedBlob) reasons.push('RULE01_BLOB_MISMATCH');
+  return Object.freeze({
+    ok: reasons.length === 0,
+    digest,
+    blob,
+    reasons: reasons.length ? Object.freeze(reasons) : undefined,
+    source: 'RULE01_EXACT_PIN_ASSERT',
+  });
+}
+
 function readActualB6Rule01Governance() {
   const filePath = b6Rule01Path();
   if (!existsSync(filePath)) {
     return Object.freeze({ ok: false, reasons: Object.freeze(['RULE01_UNREADABLE']) });
   }
-  let text;
+  let bytes;
   try {
-    text = readFsSync(filePath, 'utf8');
+    bytes = readFsSync(filePath); // raw bytes; ignore caller expected hashes
   } catch {
     return Object.freeze({ ok: false, reasons: Object.freeze(['RULE01_UNREADABLE']) });
   }
-  if (typeof text !== 'string' || text.length < 32) {
-    return Object.freeze({ ok: false, reasons: Object.freeze(['RULE01_UNREADABLE']) });
+  const pinned = assertRule01ExactPins(bytes, EXPECTED_RULE01_GIT_BLOB, EXPECTED_RULE01_SHA256);
+  if (!pinned.ok) {
+    return Object.freeze({
+      ok: false,
+      digest: pinned.digest,
+      blob: pinned.blob,
+      reasons: pinned.reasons || Object.freeze(['RULE01_DIGEST_MISMATCH']),
+      source: 'CANONICAL_RULE01_FILE',
+    });
   }
-  const digest = createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex');
   return Object.freeze({
     ok: true,
-    digest,
+    digest: pinned.digest,
+    blob: pinned.blob,
     source: 'CANONICAL_RULE01_FILE',
+  });
+}
+
+function primaryGovernanceToken(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  const cut = trimmed.indexOf(' / ');
+  return (cut === -1 ? trimmed : trimmed.slice(0, cut)).trim();
+}
+
+function extractActiveAwpBody(text) {
+  const lines = String(text).split(/\r?\n/);
+  let start = -1;
+  let inFence = false;
+  for (let index = 0; index < lines.length; index += 1) {
+    const trimmed = lines[index].trim();
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const heading = trimmed.match(/^(#{2,6})\s+(\S.*)$/);
+    if (!heading) continue;
+    const title = heading[2].trim();
+    const historical = /^Historical\b/.test(title);
+    const awp = title.includes('Active Work Package');
+    const superseded = title.includes('SUPERSEDED AS ACTIVE AUTHORITY');
+    const closeout = title.includes('CLOSEOUT');
+    const active = awp && !historical && !superseded && !closeout;
+    if (active) {
+      if (start !== -1) return { duplicateHeading: true, body: '' };
+      start = index + 1;
+      continue;
+    }
+    if (start !== -1) return { duplicateHeading: false, body: lines.slice(start, index).join('\n') };
+  }
+  if (start === -1) return { duplicateHeading: false, body: '' };
+  return { duplicateHeading: false, body: lines.slice(start).join('\n') };
+}
+
+function exactActiveRevisionAssignments(body) {
+  const found = [];
+  let inFence = false;
+  for (const raw of String(body).split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const match = trimmed.match(/^\*\*GOVERNANCE_REVISION\s*=\s*(.+?)\*\*$/);
+    if (match) found.push(match[1].trim());
+  }
+  return found;
+}
+
+function activeRemediationContext(body) {
+  let inFence = false;
+  for (const raw of String(body).split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const match = trimmed.match(/^\*\*TECP_OPS_PILOT_001_S2_B6_R9_REMEDIATION_SUB_SLICE_ID\s*=\s*(.+?)\*\*$/);
+    if (match) return match[1].trim();
+  }
+  return null;
+}
+
+function parserFailureReason(code) {
+  if (code === 'STALE_HISTORICAL_ONLY') return 'HISTORICAL_ONLY_GOVERNANCE';
+  if (code === 'DUPLICATE_ACTIVE_AUTHORITY') return 'DUPLICATE_ACTIVE_AWP';
+  if (code === 'CONTRADICTORY_AUTHORIZATION' || code === 'CONFLICTING_ACTIVE_GOVERNANCE_FACT') {
+    return 'CONTRADICTORY_ACTIVE_AUTHORITY';
+  }
+  return 'MALFORMED_ACTIVE_GOVERNANCE';
+}
+
+/**
+ * Non-authoritative active-governance evaluation for fixtures and the
+ * canonical reader. Pasted text is never production authority.
+ */
+export function evaluateB6ActiveGovernanceText(ruleText) {
+  const reasons = [];
+  let parsed = null;
+  try {
+    parsed = parseRule02(ruleText);
+  } catch (err) {
+    const code = err && err.code ? err.code : 'MALFORMED_ACTIVE_GOVERNANCE';
+    return Object.freeze({
+      ok: false,
+      authoritative: B6_GOVERNANCE_TEXT_EVALUATOR_AUTHORITATIVE,
+      governanceRevision: null,
+      gateProgramId: null,
+      remediationContext: null,
+      reasons: Object.freeze([parserFailureReason(code)]),
+      parserCode: code,
+    });
+  }
+  const awp = parsed.authority && parsed.authority.activeWorkPackage;
+  if (!awp) reasons.push('ACTIVE_AWP_REQUIRED');
+  const region = extractActiveAwpBody(ruleText);
+  if (region.duplicateHeading) reasons.push('DUPLICATE_ACTIVE_AWP');
+  const revisions = region.duplicateHeading ? [] : exactActiveRevisionAssignments(region.body);
+  if (!region.duplicateHeading && revisions.length === 0) reasons.push('HISTORICAL_ONLY_GOVERNANCE');
+  if (revisions.length > 1) reasons.push('REPEATED_ACTIVE_GOVERNANCE_REVISION');
+  const activeRevision = revisions.length === 1 ? revisions[0] : null;
+  const parsedRevision = parsed.authority ? parsed.authority.governanceRevision : null;
+  // Frozen parser must observe the active revision. Fenced-only markers are not authority.
+  if (!parsedRevision) {
+    reasons.push('PARSER_ACTIVE_REVISION_REQUIRED');
+  } else if (primaryGovernanceToken(parsedRevision) !== B6_CANONICAL_GOVERNANCE_REVISION) {
+    reasons.push('STALE_ACTIVE_GOVERNANCE_REVISION');
+  }
+  if (
+    activeRevision
+    && parsedRevision
+    && primaryGovernanceToken(parsedRevision) !== primaryGovernanceToken(activeRevision)
+  ) {
+    reasons.push('CONTRADICTORY_ACTIVE_AUTHORITY');
+  }
+  const revisionToken = primaryGovernanceToken(parsedRevision || activeRevision || '');
+  if (revisions.length === 0) {
+    // already recorded HISTORICAL_ONLY_GOVERNANCE
+  } else if (revisions.length === 1 && primaryGovernanceToken(activeRevision || '') !== B6_CANONICAL_GOVERNANCE_REVISION) {
+    reasons.push('STALE_ACTIVE_GOVERNANCE_REVISION');
+  } else if (!activeRevision && revisions.length <= 1 && !parsedRevision) {
+    reasons.push('STALE_ACTIVE_GOVERNANCE_REVISION');
+  }
+  const slice = primaryGovernanceToken(parsed.tecp && parsed.tecp.TECP_AUTHORIZED_SLICE);
+  const sliceId = primaryGovernanceToken(awp && awp.sliceId);
+  const official = primaryGovernanceToken(awp && awp.officialName);
+  if (
+    slice !== B6_CANONICAL_GATE_PROGRAM_ID
+    || sliceId !== B6_CANONICAL_GATE_PROGRAM_ID
+    || official !== B6_CANONICAL_GATE_PROGRAM_ID
+  ) {
+    reasons.push('WRONG_GATE_PROGRAM_IDENTITY');
+  }
+  const remediation = activeRemediationContext(region.body);
+  if (primaryGovernanceToken(remediation || '') !== B6_CANONICAL_REMEDIATION_CONTEXT) {
+    reasons.push('REMEDIATION_CONTEXT_MISMATCH');
+  }
+  const unique = Object.freeze([...new Set(reasons)]);
+  return Object.freeze({
+    ok: unique.length === 0,
+    authoritative: B6_GOVERNANCE_TEXT_EVALUATOR_AUTHORITATIVE,
+    governanceRevision: unique.length === 0 ? B6_CANONICAL_GOVERNANCE_REVISION : (revisionToken || null),
+    gateProgramId: sliceId || null,
+    remediationContext: remediation,
+    reasons: unique.length ? unique : undefined,
   });
 }
 
 /**
  * Read the canonical Rule02 file. Caller text, booleans, and expectation
- * objects are not governance facts.
+ * objects are not governance facts. Active revision comes from parseRule02
+ * plus the single active-AWP assignment, not a whole-document substring.
  */
 export function readActualB6Rule02Governance() {
   const filePath = b6Rule02Path();
   if (!existsSync(filePath)) {
     return Object.freeze({ ok: false, reasons: Object.freeze(['RULE02_UNREADABLE']) });
   }
-  let text;
+  let ruleText;
   try {
-    text = readFsSync(filePath, 'utf8');
+    ruleText = readFsSync(filePath, 'utf8');
   } catch {
     return Object.freeze({ ok: false, reasons: Object.freeze(['RULE02_UNREADABLE']) });
   }
-  const bytes = Buffer.from(text, 'utf8');
+  const bytes = Buffer.from(ruleText, 'utf8');
   const digest = createHash('sha256').update(bytes).digest('hex');
   const header = Buffer.from(`blob ${bytes.length}\0`, 'utf8');
   const blob = createHash('sha1').update(header).update(bytes).digest('hex');
-  const fileYes = text.includes(B6_RULE02_ELIGIBILITY_YES);
-  const fileNo = text.includes(B6_RULE02_ELIGIBILITY_NO);
+  const active = evaluateB6ActiveGovernanceText(ruleText);
+  const fileYes = ruleText.includes(B6_RULE02_ELIGIBILITY_YES);
+  const fileNo = ruleText.includes(B6_RULE02_ELIGIBILITY_NO);
   const constantOpen = OPS_PILOT_B6_LIVE_ELIGIBILITY === true;
   const effectiveLiveEligibility = constantOpen === true && fileYes === true && fileNo === false;
-  const revisionMarker = `**GOVERNANCE_REVISION = ${B6_CANONICAL_GOVERNANCE_REVISION}**`;
-  const governanceRevision = text.includes(revisionMarker) ? B6_CANONICAL_GOVERNANCE_REVISION : null;
   return Object.freeze({
-    ok: governanceRevision != null,
+    ok: active.ok === true,
     digest,
     blob,
     fileYes,
     fileNo,
     constantOpen,
     effectiveLiveEligibility,
-    governanceRevision,
+    governanceRevision: active.ok === true ? B6_CANONICAL_GOVERNANCE_REVISION : active.governanceRevision,
+    gateProgramId: active.gateProgramId,
+    remediationContext: active.remediationContext,
     source: 'CANONICAL_RULE02_FILE',
-    reasons: governanceRevision != null ? undefined : Object.freeze(['GOVERNANCE_REVISION_NOT_IN_RULE02']),
+    reasons: active.ok === true ? undefined : (active.reasons || Object.freeze(['GOVERNANCE_REVISION_NOT_IN_RULE02'])),
   });
 }
 
@@ -1183,7 +1385,7 @@ export function evaluateB6PreconsumptionChain(input = {}) {
     checks.push('CALLER_ELIGIBILITY_IGNORED');
   }
   const reasons = [];
-  if (isPlainObject(input.governance) || isPlainObject(input.callerGovernance) || expectation.governanceRevision != null || expectation.rule02Blob != null || expectation.rule02Digest != null) {
+  if (isPlainObject(input.governance) || isPlainObject(input.callerGovernance) || expectation.governanceRevision != null || expectation.rule02Blob != null || expectation.rule02Digest != null || expectation.rule01Blob != null || expectation.rule01Digest != null || expectation.expectedRule01Sha256 != null || expectation.expectedRule01GitBlob != null) {
     checks.push('CALLER_GOVERNANCE_IGNORED');
   }
   const validated = validateB6OperationPlan(expectation.b6OperationPlan, { nowMs: planNowMs });

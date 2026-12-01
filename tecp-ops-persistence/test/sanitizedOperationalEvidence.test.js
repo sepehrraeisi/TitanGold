@@ -202,11 +202,158 @@ describe('S2 B6 R6 evidence identity retention', () => {
       observedLeaseVersion: 2,
       fencingEpochPresent: true,
     };
-    assert.equal(evidence.hasPrivateProducerEvidence(plain), false);
-    const projected = evidence.sanitizeRunnerSuccessResult(plain);
+        const projected = evidence.sanitizeRunnerSuccessResult(plain);
     assert.equal(projected.fencingEpoch, 4);
     assert.equal(projected.observedLeaseVersion, 2);
     assert.equal(projected.authenticLiveAcceptance, false);
     assert.equal(projected.acceptanceClass, 'STRUCTURAL_CONTRACT_VALIDATION');
+  });
+});
+
+describe('T-F01 generic authenticity scrub', () => {
+  it('forces authenticLiveAcceptance false at root and nested', async () => {
+    const evidence = await import('../src/sanitizedOperationalEvidence.js');
+    const projected = evidence.projectSanitizedOperationalEvidence({
+      authenticLiveAcceptance: true,
+      acceptanceClass: 'AUTHENTIC_LIVE_ACCEPTANCE',
+      aggregate: { authenticLiveAcceptance: true, acceptanceClass: 'AUTHENTIC_LIVE_ACCEPTANCE', accepted: true },
+      evidence: { authenticLiveAcceptance: true },
+    });
+    assert.equal(projected.authenticLiveAcceptance, false);
+    assert.notEqual(projected.acceptanceClass, 'AUTHENTIC_LIVE_ACCEPTANCE');
+    assert.equal(projected.aggregate?.authenticLiveAcceptance, false);
+    assert.notEqual(projected.aggregate?.acceptanceClass, 'AUTHENTIC_LIVE_ACCEPTANCE');
+  });
+
+  it('public marker APIs are absent', async () => {
+    const evidence = await import('../src/sanitizedOperationalEvidence.js');
+    assert.equal(typeof evidence.notePrivateProducerEvidence, 'undefined');
+    assert.equal(typeof evidence.hasPrivateProducerEvidence, 'undefined');
+  });
+
+  it('sanitizeCliTransportBoundary strips authentic injection', async () => {
+    const evidence = await import('../src/sanitizedOperationalEvidence.js');
+    const cli = evidence.sanitizeCliTransportBoundary({
+      authenticLiveAcceptance: true,
+      acceptanceClass: 'AUTHENTIC_LIVE_ACCEPTANCE',
+      ok: true,
+    });
+    assert.equal(cli.authenticLiveAcceptance, false);
+    assert.notEqual(cli.acceptanceClass, 'AUTHENTIC_LIVE_ACCEPTANCE');
+  });
+
+  it('sanitizeRunnerSuccessResult is generic-only', async () => {
+    const evidence = await import('../src/sanitizedOperationalEvidence.js');
+    const out = evidence.sanitizeRunnerSuccessResult({
+      ok: true,
+      authenticLiveAcceptance: true,
+      acceptanceClass: 'AUTHENTIC_LIVE_ACCEPTANCE',
+      testOnly: false,
+    });
+    assert.equal(out.authenticLiveAcceptance, false);
+    assert.notEqual(out.acceptanceClass, 'AUTHENTIC_LIVE_ACCEPTANCE');
+  });
+});
+
+const RESERVED = 'AUTHENTIC_LIVE_ACCEPTANCE';
+
+function reservedInjection() {
+  return {
+    ok: true,
+    authenticLiveAcceptance: true,
+    decision: RESERVED,
+    reason: RESERVED,
+    reasons: [RESERVED, 'DENY_CLOSED'],
+    classification: RESERVED,
+    provenanceClass: RESERVED,
+    acceptanceClass: RESERVED,
+    transportClassification: RESERVED,
+    purpose: RESERVED,
+    errorClass: RESERVED,
+    errorCode: RESERVED,
+    proofName: RESERVED,
+    catalogKey: RESERVED,
+    provenance: RESERVED,
+    kid: RESERVED,
+    attemptId: RESERVED,
+    governanceRevision: RESERVED,
+    diagnosticsSafe: RESERVED,
+    status: RESERVED,
+    outcome: RESERVED,
+    caseId: RESERVED,
+    rejectDecision: RESERVED,
+    projectDecision: RESERVED,
+    aggregate: {
+      authenticLiveAcceptance: true,
+      acceptanceClass: RESERVED,
+      decision: RESERVED,
+      reasons: [RESERVED],
+      nested: {
+        provenanceClass: RESERVED,
+        authenticLiveAcceptance: true,
+      },
+    },
+    cases: [{ acceptanceClass: RESERVED, caseId: RESERVED, proofName: RESERVED, authenticLiveAcceptance: true }],
+    observations: [{ classification: RESERVED, reasons: [RESERVED, 'OBSERVED'] }],
+    evidence: { decision: RESERVED, authenticLiveAcceptance: true, acceptanceClass: RESERVED },
+    summary: { transportClassification: RESERVED, decision: 'ALLOW' },
+  };
+}
+
+function assertReservedAbsent(value, label) {
+  const encoded = JSON.stringify(value);
+  assert.equal(encoded.includes(RESERVED), false, label);
+  assert.notEqual(value && value.authenticLiveAcceptance, true, label);
+}
+
+describe('T-F01-A reserved token scrub across generic boundaries', () => {
+  it('removes the reserved token from every permitted string field and nested container', () => {
+    const injected = reservedInjection();
+    const projected = projectSanitizedOperationalEvidence(injected);
+    assertReservedAbsent(projected, 'project');
+    assert.equal(projected.authenticLiveAcceptance, false);
+    assert.equal(projected.acceptanceClass, 'STRUCTURAL_CONTRACT_VALIDATION');
+    assert.equal(projected.aggregate.acceptanceClass, 'STRUCTURAL_CONTRACT_VALIDATION');
+    assert.equal(projected.aggregate.authenticLiveAcceptance, false);
+    assert.equal(projected.decision, undefined);
+    assert.ok(projected.reasons.includes('DENY_CLOSED'));
+    assert.equal(projected.reasons.includes(RESERVED), false);
+    assert.equal(projected.summary.decision, 'ALLOW');
+    assert.equal(projected.cases[0].authenticLiveAcceptance, false);
+    assert.equal(projected.observations[0].reasons.includes('OBSERVED'), true);
+  });
+
+  it('scrubs all five generic entry points including transport reconstruction', () => {
+    const injected = reservedInjection();
+    const outputs = [
+      projectSanitizedOperationalEvidence(injected),
+      projectLegacyRunnerEvidenceEnvelope({
+        authorization: injected,
+        start: { decision: 'ALLOW', ok: true },
+        stop: injected.aggregate,
+        cleanup: { reasons: [RESERVED, 'CLEAN'] },
+        failure: { decision: RESERVED, acceptanceClass: RESERVED, authenticLiveAcceptance: true },
+        suite: { purpose: RESERVED, suitePath: 'tecp-ops-persistence/test/example.test.js' },
+      }),
+      sanitizeRunnerSuccessResult(injected),
+      sanitizeRunnerFailureResult(injected, new Error(RESERVED)),
+      sanitizeCliTransportBoundary({
+        ...injected,
+        transportClassification: RESERVED,
+        observedSqlExecution: false,
+        cliExitCode: 1,
+      }),
+    ];
+    for (const output of outputs) assertReservedAbsent(output, 'boundary');
+    const legacy = outputs[1];
+    assert.equal(legacy.authorization.authenticLiveAcceptance, false);
+    assert.equal(legacy.start.decision, 'ALLOW');
+    assert.equal(legacy.start.ok, true);
+    assert.equal(legacy.cleanup.reasons.includes('CLEAN'), true);
+    assert.equal(Object.prototype.hasOwnProperty.call(legacy, 'suite'), true);
+    const cli = outputs[4];
+    assert.equal(cli.transportClassification, 'OFFLINE_CLI');
+    assert.equal(cli.cliExitCode, 1);
+    assert.equal(cli.authenticLiveAcceptance, false);
   });
 });

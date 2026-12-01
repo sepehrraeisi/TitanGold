@@ -63,6 +63,10 @@ import {
   sanitizeRunnerSuccessResult,
 } from '../src/sanitizedOperationalEvidence.js';
 import {
+  isAuthenticLiveB6Acceptance,
+  projectTrustedLatchedAggregateEvidence,
+} from '../src/b6OwnerAuthorizedDisposableMutationRuntime.js';
+import {
   applyDisposableOpsPilotSchemaBootstrap,
 } from '../src/disposableOpsPilotSchemaBootstrap.js';
 import {
@@ -504,6 +508,52 @@ function evidenceEnvelope(parts = {}) {
   });
 }
 
+function routeInnerAggregate(route) {
+  if (!isPlainObject(route) || !isPlainObject(route.aggregate)) return null;
+  return isPlainObject(route.aggregate.aggregate) ? route.aggregate.aggregate : null;
+}
+
+/**
+ * Keep trusted evidence from the harness route itself.
+ * Request evidence, detached sidecars, and caller authenticLiveAcceptance are not inputs.
+ */
+export function retainTrustedB6RouteEvidence(b6Route) {
+  const route = isPlainObject(b6Route) ? b6Route : {};
+  const inner = routeInnerAggregate(route);
+  const binding = {
+    attemptId: typeof route.attemptId === 'string' ? route.attemptId : '',
+    sessionRef: typeof route.sessionRef === 'string' ? route.sessionRef : '',
+    operationPlanSha256: typeof route.operationPlanSha256 === 'string' ? route.operationPlanSha256 : '',
+  };
+  // Incomplete route binding cannot restore authenticity (missing expected is not a match).
+  const bindingComplete = Boolean(
+    binding.attemptId && binding.sessionRef && binding.operationPlanSha256,
+  );
+  const trusted = bindingComplete
+    ? projectTrustedLatchedAggregateEvidence(inner, binding)
+    : projectTrustedLatchedAggregateEvidence(null);
+  const generic = sanitizeRunnerSuccessResult(isPlainObject(route.sanitized) ? route.sanitized : {
+    ok: false,
+    decision: route.decision || 'DENY',
+    reasons: route.reasons,
+    acceptanceClass: route.acceptanceClass,
+    authenticLiveAcceptance: false,
+  });
+  const authentic = trusted.authenticLiveAcceptance === true && isAuthenticLiveB6Acceptance(inner) === true;
+  return Object.freeze({
+    sanitized: authentic ? trusted : generic,
+    authenticLiveAcceptance: authentic,
+    acceptanceClass: authentic
+      ? trusted.acceptanceClass
+      : (generic.acceptanceClass || 'STRUCTURAL_CONTRACT_VALIDATION'),
+    attemptId: authentic ? trusted.attemptId : null,
+    sessionRef: authentic ? trusted.sessionRef : null,
+    operationPlanSha256: authentic ? trusted.operationPlanSha256 : null,
+    liveExecuted: authentic ? trusted.liveExecuted === true : false,
+    sqlProven: authentic ? trusted.sqlProven === true : false,
+  });
+}
+
 /**
  * Import-time side-effect attestation for offline QA.
  * Must remain all-zero unless this module is executed as a CLI entrypoint.
@@ -701,13 +751,21 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
       provenance: getAttachedGenuineB6Provenance(preStartAuth.capabilityVerified),
       plan: request.plan || request.b6OperationPlan || null,
       verifiedCapability: preStartAuth.capabilityVerified,
-      attemptId: request.attemptId || null,
     });
+    const retained = retainTrustedB6RouteEvidence(b6Route);
     return {
       ok: b6Route.ok === true,
       allowed: b6Route.ok === true,
       decision: b6Route.decision,
       reasons: b6Route.reasons || [],
+      authenticLiveAcceptance: retained.authenticLiveAcceptance === true,
+      acceptanceClass: retained.acceptanceClass,
+      sanitized: retained.sanitized,
+      attemptId: retained.attemptId,
+      sessionRef: retained.sessionRef,
+      operationPlanSha256: retained.operationPlanSha256,
+      liveExecuted: retained.liveExecuted === true,
+      sqlProven: retained.sqlProven === true,
       evidence: evidenceEnvelope({
         failure: b6Route.ok === true ? null : {
           decision: b6Route.decision || 'DENY',

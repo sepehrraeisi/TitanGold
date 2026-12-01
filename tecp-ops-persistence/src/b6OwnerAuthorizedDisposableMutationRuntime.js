@@ -8,6 +8,9 @@ import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { OPS_PILOT_B6_LIVE_ELIGIBILITY, isB6HarnessInvocationContext } from './disposableOpsPilotDbHarness.js';
 import {
+  projectSanitizedOperationalEvidence,
+} from './sanitizedOperationalEvidence.js';
+import {
   captureB6TerminalEvidenceSnapshot,
   createNonAuthenticB6SessionSeam,
   getB6SessionIdentity,
@@ -61,6 +64,7 @@ const REQUIRED_CASES = Object.freeze([
 ]);
 
 const authenticLatch = new WeakSet();
+const executionBindingByAggregate = new WeakMap();
 let positiveExecutorEntries = 0;
 
 function isPlainObject(value) {
@@ -969,6 +973,11 @@ export function finalizeB6AuthenticAggregate(sqlPhase, lifecycle) {
     liveExecuted: false,
     sqlProven: false,
   });
+  executionBindingByAggregate.set(aggregate, Object.freeze({
+    attemptId: sqlPhase.attemptId,
+    sessionRef: sqlPhase.sessionRef,
+    operationPlanSha256: sqlPhase.operationPlanSha256,
+  }));
   authenticLatch.add(aggregate);
   return Object.freeze({
     ok: true,
@@ -1226,6 +1235,119 @@ export function validateB6AggregateEvidence(evidence) {
 
 export function isAuthenticLiveB6Acceptance(value) {
   return authenticLatch.has(value) === true;
+}
+
+/**
+ * Runtime-owned trusted projection. Authenticity requires exact authenticLatch
+ * membership of the provided aggregate object identity.
+ */
+function readExpectedExecutionBinding(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const attemptId = typeof value.attemptId === 'string' ? value.attemptId : '';
+  const sessionRef = typeof value.sessionRef === 'string' ? value.sessionRef : '';
+  const operationPlanSha256 = typeof value.operationPlanSha256 === 'string' ? value.operationPlanSha256 : '';
+  if (!attemptId && !sessionRef && !operationPlanSha256) return undefined;
+  return { attemptId, sessionRef, operationPlanSha256 };
+}
+
+function executionBindingsMatch(stored, expected) {
+  return stored.attemptId === expected.attemptId
+    && stored.sessionRef === expected.sessionRef
+    && stored.operationPlanSha256 === expected.operationPlanSha256;
+}
+
+function boundedNonAuthenticEvidence(generic) {
+  return Object.freeze({
+    classification: generic.classification,
+    redactionFinding: generic.redactionFinding,
+    ok: false,
+    decision: generic.decision || 'DENY',
+    reasons: generic.reasons,
+    accepted: false,
+    acceptanceClass: generic.acceptanceClass || 'STRUCTURAL_CONTRACT_VALIDATION',
+    authenticLiveAcceptance: false,
+    scenarioBudget: generic.scenarioBudget,
+    sqlAttemptCount: generic.sqlAttemptCount,
+    sqlSuccessCount: generic.sqlSuccessCount,
+    sqlRollbackCount: generic.sqlRollbackCount,
+    cases: generic.cases,
+    observations: generic.observations,
+    liveExecuted: false,
+    sqlProven: false,
+    testOnly: generic.testOnly === true,
+  });
+}
+
+/**
+ * Runtime-owned trusted projection.
+ * Generic scrub stays non-authentic. Authenticity is restored only when the
+ * exact latched aggregate identity carries the producer execution binding.
+ * expectedBinding, when supplied, must match that private binding. Caller
+ * booleans, clones, wrappers, and detached sidecars are not evidence.
+ */
+export function projectTrustedLatchedAggregateEvidence(aggregate, expectedBinding) {
+  const source = aggregate !== null && typeof aggregate === 'object' ? aggregate : {};
+  const generic = projectSanitizedOperationalEvidence({
+    ok: false,
+    decision: source.decision,
+    reasons: source.reasons,
+    accepted: false,
+    acceptanceClass: source.acceptanceClass,
+    authenticLiveAcceptance: false,
+    scenarioBudget: source.scenarioBudget,
+    cases: source.cases,
+    observations: source.observations,
+    sqlAttemptCount: source.sqlAttemptCount,
+    sqlSuccessCount: source.sqlSuccessCount,
+    sqlRollbackCount: source.sqlRollbackCount,
+    liveExecuted: false,
+    sqlProven: false,
+    testOnly: source.testOnly === true,
+  });
+  const latched = aggregate !== null && typeof aggregate === 'object' && authenticLatch.has(aggregate) === true;
+  const stored = latched ? executionBindingByAggregate.get(aggregate) : undefined;
+  const tainted = source.testOnly === true
+    || source.cloned === true
+    || source.forged === true
+    || source.synthetic === true
+    || source.forgedLiveResult === true;
+  const expectedProvided = arguments.length >= 2 && expectedBinding !== undefined;
+  const expected = readExpectedExecutionBinding(expectedBinding);
+  const bindingOk = stored
+    && typeof stored.attemptId === 'string'
+    && stored.attemptId.length > 0
+    && typeof stored.sessionRef === 'string'
+    && stored.sessionRef.length > 0
+    && typeof stored.operationPlanSha256 === 'string'
+    && stored.operationPlanSha256.length > 0
+    && (
+      expectedProvided
+        ? (expected !== undefined && executionBindingsMatch(stored, expected))
+        : true
+    );
+  if (!latched || tainted || !bindingOk) return boundedNonAuthenticEvidence(generic);
+  return Object.freeze({
+    classification: 'TRUSTED_RUNTIME_LATCHED_EVIDENCE_V1',
+    redactionFinding: generic.redactionFinding,
+    ok: true,
+    decision: generic.decision || 'ALLOW_FINAL_AUTHENTIC',
+    reasons: generic.reasons,
+    accepted: true,
+    acceptanceClass: 'AUTHENTIC_LIVE_ACCEPTANCE',
+    authenticLiveAcceptance: true,
+    scenarioBudget: generic.scenarioBudget,
+    sqlAttemptCount: generic.sqlAttemptCount,
+    sqlSuccessCount: generic.sqlSuccessCount,
+    sqlRollbackCount: generic.sqlRollbackCount,
+    cases: generic.cases,
+    observations: generic.observations,
+    liveExecuted: source.liveExecuted === true,
+    sqlProven: source.sqlProven === true,
+    testOnly: false,
+    attemptId: stored.attemptId,
+    sessionRef: stored.sessionRef,
+    operationPlanSha256: stored.operationPlanSha256,
+  });
 }
 
 const lifecycleReceiptSlots = new WeakMap();

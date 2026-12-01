@@ -4097,37 +4097,44 @@ async function executeB6OwnedLifecycle(input, mode) {
     : (followUp && followUp.pendingSqlPhase);
   if (pendingSqlPhase && followUp && followUp.harnessCtx) {
     const suite = await import('./b6OwnerAuthorizedDisposableMutationRuntime.js');
-    const evidenceMod = await import('./sanitizedOperationalEvidence.js');
+    const producerBinding = {
+      attemptId: String(followUp.attemptId || pendingSqlPhase.attemptId || ''),
+      sessionRef: String(followUp.sessionRef || pendingSqlPhase.sessionRef || ''),
+      operationPlanSha256: String(followUp.operationPlanSha256 || pendingSqlPhase.operationPlanSha256 || ''),
+    };
     const receipt = suite.issueOwnedLifecycleReceipt({
       source: 'LIFECYCLE_OWNER',
       clientEndValidated,
       stopValidated,
       cleanupValidated,
-      attemptId: String(followUp.attemptId || ''),
-      sessionRef: String(followUp.sessionRef || ''),
-      operationPlanSha256: String(followUp.operationPlanSha256 || ''),
+      attemptId: producerBinding.attemptId,
+      sessionRef: producerBinding.sessionRef,
+      operationPlanSha256: producerBinding.operationPlanSha256,
     }, followUp.harnessCtx);
     const lifecycle = suite.consumePrivateLifecycleReceipt(receipt);
-    const aggregate = suite.finalizeB6AuthenticAggregate(pendingSqlPhase, lifecycle);
-    const sanitized = evidenceMod.sanitizeRunnerSuccessResult({
-      ok: aggregate?.authenticLiveAcceptance === true,
-      decision: aggregate?.decision || 'DENY',
-      acceptanceClass: aggregate?.acceptanceClass,
-      authenticLiveAcceptance: aggregate?.authenticLiveAcceptance === true,
-      testOnly: false,
-    });
+    const finalized = suite.finalizeB6AuthenticAggregate(pendingSqlPhase, lifecycle);
+    const inner = finalized?.aggregate;
+    const sanitized = suite.projectTrustedLatchedAggregateEvidence(inner, producerBinding);
     const rest = { ...(outcome || {}) };
     delete rest.pendingSqlPhase;
+    const authentic = sanitized?.authenticLiveAcceptance === true
+      && suite.isAuthenticLiveB6Acceptance(inner) === true
+      && suite.isAuthenticLiveB6Acceptance(finalized) !== true;
     outcome = {
       ...rest,
-      reasons: Object.freeze(aggregate?.reasons || rest.reasons || ['LIVE_GRAPH_DENIED']),
-      authenticLiveAcceptance: aggregate?.authenticLiveAcceptance === true,
-      acceptanceClass: aggregate?.authenticLiveAcceptance === true
-        ? 'AUTHENTIC_LIVE_ACCEPTANCE'
-        : (aggregate?.acceptanceClass || 'STRUCTURAL_CONTRACT_VALIDATION'),
-      aggregate,
+      reasons: Object.freeze(finalized?.reasons || rest.reasons || ['LIVE_GRAPH_DENIED']),
+      authenticLiveAcceptance: authentic,
+      acceptanceClass: authentic
+        ? (sanitized?.acceptanceClass || 'AUTHENTIC_LIVE_ACCEPTANCE')
+        : (sanitized?.acceptanceClass || finalized?.acceptanceClass || 'STRUCTURAL_CONTRACT_VALIDATION'),
+      aggregate: finalized,
       sanitized,
-      ok: aggregate?.authenticLiveAcceptance === true,
+      attemptId: producerBinding.attemptId,
+      sessionRef: producerBinding.sessionRef,
+      operationPlanSha256: producerBinding.operationPlanSha256,
+      liveExecuted: authentic ? sanitized.liveExecuted === true : false,
+      sqlProven: authentic ? sanitized.sqlProven === true : false,
+      ok: authentic,
     };
   } else if (outcome && Object.prototype.hasOwnProperty.call(outcome, 'pendingSqlPhase')) {
     const rest = { ...outcome };
