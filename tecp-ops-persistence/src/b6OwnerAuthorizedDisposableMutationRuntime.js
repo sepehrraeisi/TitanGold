@@ -903,6 +903,35 @@ function scenarioBudgetClass(sqlPhase) {
   return 'VERIFIED_WITHIN_AUTHORIZED_SCENARIO';
 }
 
+
+function deriveAuthenticLiveProofFlags(sqlPhase, lifecycle) {
+  const budget = scenarioBudgetClass(sqlPhase);
+  if (!requiredSqlCasesPresent(sqlPhase) || budget !== 'VERIFIED_WITHIN_AUTHORIZED_SCENARIO') {
+    return Object.freeze({ liveExecuted: false, sqlProven: false });
+  }
+  const cases = Array.isArray(sqlPhase.cases) ? sqlPhase.cases : [];
+  let sqlProven = cases.length > 0;
+  for (const entry of cases) {
+    if (!caseCountsTruthful(entry)) {
+      sqlProven = false;
+      break;
+    }
+  }
+  const liveExecuted = lifecycle.clientEndValidated === true
+    && lifecycle.stopValidated === true
+    && lifecycle.cleanupValidated === true
+    && sqlProven === true
+    && cases.some((entry) => entry
+      && (entry.caseId === 'AUTHORIZED_BIND_COMMITTED' || entry.caseId === 'FRESH_CONTEXT_RELEASE')
+      && entry.transactionOutcome === 'COMMITTED'
+      && entry.passed === true
+      && Number.isSafeInteger(entry.sqlAttempted)
+      && entry.sqlAttempted >= 1
+      && Number.isSafeInteger(entry.sqlObservedSuccess)
+      && entry.sqlObservedSuccess >= 1);
+  return Object.freeze({ liveExecuted: liveExecuted === true, sqlProven: sqlProven === true });
+}
+
 export function finalizeB6AuthenticAggregate(sqlPhase, lifecycle) {
   if (!lifecycle || lifecycle.acceptanceKind !== B6_LIFECYCLE_ACCEPTANCE || lifecycle.ok !== true) {
     return deny('DENY_LIFECYCLE', ['TEARDOWN_REQUIRED_BEFORE_FINAL']);
@@ -964,14 +993,15 @@ export function finalizeB6AuthenticAggregate(sqlPhase, lifecycle) {
       sqlProven: false,
     });
   }
+  const proofFlags = deriveAuthenticLiveProofFlags(sqlPhase, lifecycle);
   const aggregate = Object.freeze({
     accepted: true,
     authenticLiveAcceptance: true,
     acceptanceClass: B6_ACCEPTANCE_AUTHENTIC,
     cases: sqlPhase.cases,
     scenarioBudget: 'VERIFIED_WITHIN_AUTHORIZED_SCENARIO',
-    liveExecuted: false,
-    sqlProven: false,
+    liveExecuted: proofFlags.liveExecuted,
+    sqlProven: proofFlags.sqlProven,
   });
   executionBindingByAggregate.set(aggregate, Object.freeze({
     attemptId: sqlPhase.attemptId,
@@ -986,8 +1016,8 @@ export function finalizeB6AuthenticAggregate(sqlPhase, lifecycle) {
     aggregate,
     acceptanceClass: B6_ACCEPTANCE_AUTHENTIC,
     authenticLiveAcceptance: true,
-    liveExecuted: false,
-    sqlProven: false,
+    liveExecuted: proofFlags.liveExecuted,
+    sqlProven: proofFlags.sqlProven,
   });
 }
 

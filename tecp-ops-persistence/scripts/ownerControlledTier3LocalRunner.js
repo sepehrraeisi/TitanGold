@@ -738,16 +738,44 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
         liveEligibility: false,
       };
     }
-    const { getAttachedGenuineB6Provenance } = await import('./s2Tier3OwnerCapabilityVerifier.js');
+    const {
+      getAttachedGenuineB6Provenance,
+      deriveB6ExecutionBindingFromConsumedProvenance,
+    } = await import('./s2Tier3OwnerCapabilityVerifier.js');
+    const { validateB6OperationPlan } = await import('../src/b6OperationPlan.js');
     const admittedProvenance = getAttachedGenuineB6Provenance(preStartAuth.capabilityVerified);
     const admittedPlan = request.plan || request.b6OperationPlan || null;
-    const expectedCurrentExecutionBinding = {
-      attemptId: admittedPlan && typeof admittedPlan.attemptId === 'string' ? admittedPlan.attemptId : '',
-      sessionRef: admittedProvenance && typeof admittedProvenance.jtiSha256 === 'string' ? admittedProvenance.jtiSha256 : '',
-      operationPlanSha256: admittedProvenance && typeof admittedProvenance.operationPlanSha256 === 'string'
-        ? admittedProvenance.operationPlanSha256
-        : '',
-    };
+    const validatedPlan = admittedPlan
+      ? validateB6OperationPlan(admittedPlan, { nowMs: Date.now() })
+      : null;
+    const expectedCurrentExecutionBinding = deriveB6ExecutionBindingFromConsumedProvenance(
+      admittedProvenance,
+      validatedPlan,
+    );
+    if (!expectedCurrentExecutionBinding) {
+      return {
+        ok: false,
+        allowed: false,
+        decision: OWNER_RUNNER_DECISIONS.DENY_LIVE_DB_GATE_CLOSED,
+        reasons: ['INCOMPLETE_B6_EXECUTION_BINDING'],
+        evidence: evidenceEnvelope({
+          failure: {
+            decision: OWNER_RUNNER_DECISIONS.DENY_LIVE_DB_GATE_CLOSED,
+            liveEligibility: false,
+          },
+          suite: {
+            suitePath: suiteCheck.suitePath,
+            purpose: 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1',
+          },
+        }),
+        postgresActions: 0,
+        dbActions: 0,
+        prepareInvocationCount: 0,
+        startInvocationCount: 0,
+        clientInvocationCount: 0,
+        liveEligibility: false,
+      };
+    }
     const b6Route = await runB6HarnessOwnedRoute({
       suitePath: suiteCheck.suitePath,
       purpose: b6PurposeHint || S2_OWNER_CAPABILITY_PURPOSE_B6,

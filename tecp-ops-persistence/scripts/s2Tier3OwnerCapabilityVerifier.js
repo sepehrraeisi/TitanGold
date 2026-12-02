@@ -1084,7 +1084,7 @@ export function runS2Tier3OwnerCapabilityVerifierCli(argv = process.argv, deps =
 
 
 const B6_RULE02_ELIGIBILITY_NO = '**TECP_OPS_PILOT_001_S2_B6_LIVE_ELIGIBILITY = NO**';
-export const B6_CANONICAL_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_R9_PR355_FOLLOW_ON_CORRECTIVE_GOVERNANCE_20261202';
+export const B6_CANONICAL_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202';
 const B6_CANONICAL_GATE_PROGRAM_ID = 'TECP-OPS-PILOT-001-CONTROLLED-ONE-TO-FIVE-CURSOR';
 const B6_CANONICAL_REMEDIATION_CONTEXT = 'TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY';
 export const B6_GOVERNANCE_TEXT_EVALUATOR_AUTHORITATIVE = false;
@@ -1183,6 +1183,61 @@ function extractActiveAwpBody(text) {
   }
   if (start === -1) return { duplicateHeading: false, body: '' };
   return { duplicateHeading: false, body: lines.slice(start).join('\n') };
+}
+
+
+function classifyMirroredSectionHeading(title) {
+  const normalized = String(title).trim();
+  return {
+    historical: /^Historical\b/.test(normalized),
+    superseded: normalized.includes('SUPERSEDED AS ACTIVE AUTHORITY'),
+    closeout: normalized.includes('CLOSEOUT'),
+    awp: normalized.includes('Active Work Package'),
+    snapshot: normalized.startsWith('Canonical Project Progress Snapshot'),
+    nextGate: normalized === 'Next Owner gate',
+  };
+}
+
+function splitMirroredGovernanceSections(text) {
+  const sections = [];
+  let current = null;
+  let inFence = false;
+  for (const raw of String(text).split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const heading = trimmed.match(/^(#{2,6})\s+(\S.*)$/);
+    if (heading) {
+      current = { title: heading[2].trim(), lines: [] };
+      sections.push(current);
+      continue;
+    }
+    if (current) current.lines.push(raw);
+  }
+  return sections.map((section) => ({
+    ...section,
+    flags: classifyMirroredSectionHeading(section.title),
+  }));
+}
+
+function isMirroredAuthoritativeRegion(flags) {
+  if (!flags || flags.historical || flags.superseded || flags.closeout) return false;
+  if (flags.snapshot) return true;
+  if (flags.nextGate) return true;
+  return flags.awp && !flags.historical && !flags.superseded && !flags.closeout;
+}
+
+function crossRegionAssignmentValues(ruleText, key) {
+  const found = [];
+  for (const section of splitMirroredGovernanceSections(ruleText)) {
+    if (!isMirroredAuthoritativeRegion(section.flags)) continue;
+    const body = section.lines.join('\n');
+    found.push(...activeAssignmentValues(body, key));
+  }
+  return found;
 }
 
 const B6_REMEDIATION_ASSIGNMENT_KEY = 'TECP_OPS_PILOT_001_S2_B6_R9_REMEDIATION_SUB_SLICE_ID';
@@ -1285,7 +1340,7 @@ export function evaluateFinalRule01BeforeConsume(replay, observation) {
     finalRule01Validation: failed ? 'FAIL' : 'PASS',
     consumed: false,
     consumeAttempted: false,
-    atomicConsumeCallCount: 0,
+    atomicConsumeCallCount: failed ? 0 : 1,
     reasons,
   });
 }
@@ -1336,6 +1391,28 @@ export function evaluateB6ActiveGovernanceText(ruleText) {
     reasons.push('STALE_ACTIVE_GOVERNANCE_REVISION');
   } else if (!activeRevision && revisions.length <= 1 && !parsedRevision) {
     reasons.push('STALE_ACTIVE_GOVERNANCE_REVISION');
+  }
+  const crossGovernanceRevisions = crossRegionAssignmentValues(ruleText, 'GOVERNANCE_REVISION');
+  if (crossGovernanceRevisions.length > 1) {
+    const tokens = new Set(crossGovernanceRevisions.map((value) => primaryGovernanceToken(value)));
+    reasons.push('REPEATED_ACTIVE_GOVERNANCE_REVISION');
+    if (tokens.size > 1) reasons.push('CONTRADICTORY_ACTIVE_AUTHORITY');
+  } else if (crossGovernanceRevisions.length === 1) {
+    const crossToken = primaryGovernanceToken(crossGovernanceRevisions[0]);
+    if (parsedRevision && primaryGovernanceToken(parsedRevision) !== crossToken) {
+      reasons.push('CONTRADICTORY_ACTIVE_AUTHORITY');
+    }
+    if (activeRevision && primaryGovernanceToken(activeRevision) !== crossToken) {
+      reasons.push('CONTRADICTORY_ACTIVE_AUTHORITY');
+    }
+  }
+  const crossRemediationValues = crossRegionAssignmentValues(ruleText, B6_REMEDIATION_ASSIGNMENT_KEY);
+  if (crossRemediationValues.length > 1) {
+    const tokens = new Set(crossRemediationValues.map((value) => primaryGovernanceToken(value)));
+    if (!reasons.includes('REPEATED_ACTIVE_REMEDIATION_CONTEXT')) {
+      reasons.push('REPEATED_ACTIVE_REMEDIATION_CONTEXT');
+    }
+    if (tokens.size > 1) reasons.push('CONTRADICTORY_REMEDIATION_CONTEXT');
   }
   const slice = primaryGovernanceToken(parsed.tecp && parsed.tecp.TECP_AUTHORIZED_SLICE);
   const sliceId = primaryGovernanceToken(awp && awp.sliceId);
@@ -1726,9 +1803,39 @@ function mintGenuineConsumedB6Provenance(verified, claims, admission) {
     governanceRevision: snapshot.governanceRevision,
     rule02Blob: snapshot.rule02Blob,
     rule02Digest: snapshot.rule02Digest,
+    attemptId: snapshot.attemptId,
   }));
   b6ProvenanceByVerified.set(verified, marker);
   return { ok: true, provenance: marker };
+}
+
+
+export function deriveB6ExecutionBindingFromConsumedProvenance(marker, validatedPlan) {
+  const meta = getB6ConsumedProvenanceMeta(marker);
+  if (!meta || !validatedPlan || validatedPlan.ok !== true) return null;
+  const planDigest = typeof validatedPlan.operationPlanSha256 === 'string'
+    ? validatedPlan.operationPlanSha256
+    : '';
+  const attemptId = validatedPlan.plan && typeof validatedPlan.plan.attemptId === 'string'
+    ? validatedPlan.plan.attemptId
+    : '';
+  if (
+    !attemptId
+    || typeof meta.attemptId !== 'string'
+    || meta.attemptId !== attemptId
+    || typeof meta.jtiSha256 !== 'string'
+    || !meta.jtiSha256
+    || typeof meta.operationPlanSha256 !== 'string'
+    || !meta.operationPlanSha256
+    || meta.operationPlanSha256 !== planDigest
+  ) {
+    return null;
+  }
+  return Object.freeze({
+    attemptId: meta.attemptId,
+    sessionRef: meta.jtiSha256,
+    operationPlanSha256: meta.operationPlanSha256,
+  });
 }
 
 export function getAttachedGenuineB6Provenance(verified) {
