@@ -4108,26 +4108,24 @@ async function executeB6OwnedLifecycle(input, mode) {
       operationPlanSha256: String(followUp.operationPlanSha256 || ''),
     }, followUp.harnessCtx);
     const lifecycle = suite.consumePrivateLifecycleReceipt(receipt);
-    const aggregate = suite.finalizeB6AuthenticAggregate(pendingSqlPhase, lifecycle);
-    const sanitized = evidenceMod.sanitizeRunnerSuccessResult({
-      ok: aggregate?.authenticLiveAcceptance === true,
-      decision: aggregate?.decision || 'DENY',
-      acceptanceClass: aggregate?.acceptanceClass,
-      authenticLiveAcceptance: aggregate?.authenticLiveAcceptance === true,
-      testOnly: false,
-    });
+    const finalized = suite.finalizeB6AuthenticAggregate(pendingSqlPhase, lifecycle);
+    const inner = finalized?.aggregate;
+    // Trusted authenticity derives only from Runtime latch membership of the exact inner aggregate.
+    const sanitized = suite.projectTrustedLatchedAggregateEvidence(inner);
     const rest = { ...(outcome || {}) };
     delete rest.pendingSqlPhase;
+    const authentic = sanitized?.authenticLiveAcceptance === true
+      && suite.isAuthenticLiveB6Acceptance(inner) === true;
     outcome = {
       ...rest,
-      reasons: Object.freeze(aggregate?.reasons || rest.reasons || ['LIVE_GRAPH_DENIED']),
-      authenticLiveAcceptance: aggregate?.authenticLiveAcceptance === true,
-      acceptanceClass: aggregate?.authenticLiveAcceptance === true
-        ? 'AUTHENTIC_LIVE_ACCEPTANCE'
-        : (aggregate?.acceptanceClass || 'STRUCTURAL_CONTRACT_VALIDATION'),
-      aggregate,
+      reasons: Object.freeze(finalized?.reasons || rest.reasons || ['LIVE_GRAPH_DENIED']),
+      authenticLiveAcceptance: authentic,
+      acceptanceClass: authentic
+        ? (sanitized?.acceptanceClass || 'AUTHENTIC_LIVE_ACCEPTANCE')
+        : (sanitized?.acceptanceClass || finalized?.acceptanceClass || 'STRUCTURAL_CONTRACT_VALIDATION'),
+      aggregate: finalized,
       sanitized,
-      ok: aggregate?.authenticLiveAcceptance === true,
+      ok: authentic,
     };
   } else if (outcome && Object.prototype.hasOwnProperty.call(outcome, 'pendingSqlPhase')) {
     const rest = { ...outcome };

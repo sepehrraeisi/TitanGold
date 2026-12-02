@@ -613,3 +613,31 @@ describe('S2 B6 R9 REQA security corrections', () => {
 });
 
 export { assertB6R8OfflineDiscriminators } from '../src/b6OwnerAuthorizedDisposableMutationRuntime.js';
+
+describe('T-F01 runtime trusted projector', () => {
+  it('denies arbitrary/cloned/TEST_ONLY objects and offline structural aggregates', async () => {
+    const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
+    assert.equal(typeof runtime.projectTrustedLatchedAggregateEvidence, 'function');
+    const arbitrary = runtime.projectTrustedLatchedAggregateEvidence({ authenticLiveAcceptance: true, acceptanceClass: 'AUTHENTIC_LIVE_ACCEPTANCE' });
+    assert.equal(arbitrary.authenticLiveAcceptance, false);
+    const lookalike = { authenticLiveAcceptance: true, acceptanceClass: 'AUTHENTIC_LIVE_ACCEPTANCE', accepted: true };
+    const cloned = runtime.projectTrustedLatchedAggregateEvidence(Object.assign({}, lookalike));
+    assert.equal(cloned.authenticLiveAcceptance, false);
+    const testOnly = runtime.projectTrustedLatchedAggregateEvidence({ ...lookalike, testOnly: true });
+    assert.equal(testOnly.authenticLiveAcceptance, false);
+    const structural = runtime.finalizeB6AuthenticAggregate(
+      { acceptanceClass: 'SQL_PHASE_ACCEPTANCE', ok: true, cases: {}, testOnly: true },
+      { acceptanceKind: 'LIFECYCLE_ACCEPTANCE', ok: true, clientEndValidated: true, stopValidated: true, cleanupValidated: true, source: 'LIFECYCLE_OWNER' },
+    );
+    const projected = runtime.projectTrustedLatchedAggregateEvidence(structural?.aggregate);
+    assert.equal(projected.authenticLiveAcceptance, false);
+    assert.equal(runtime.isAuthenticLiveB6Acceptance(structural), false);
+    assert.equal(runtime.isAuthenticLiveB6Acceptance(structural?.aggregate), false);
+  });
+
+  it('sanitizer does not import runtime (acyclic)', async () => {
+    const fs = await import('node:fs');
+    const text = fs.readFileSync(new URL('../src/sanitizedOperationalEvidence.js', import.meta.url), 'utf8');
+    assert.equal(/b6OwnerAuthorizedDisposableMutationRuntime/.test(text), false);
+  });
+});

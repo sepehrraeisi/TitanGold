@@ -168,16 +168,6 @@ const FIELD_SCHEMA = Object.freeze({
   cleanupValidated: 'bool',
 });
 
-const privateProducerEvidence = new WeakSet();
-
-export function notePrivateProducerEvidence(value) {
-  if (value !== null && typeof value === 'object') privateProducerEvidence.add(value);
-  return value;
-}
-
-export function hasPrivateProducerEvidence(value) {
-  return privateProducerEvidence.has(value);
-}
 
 const MAX_DEPTH = 6;
 const MAX_ARRAY = 32;
@@ -256,8 +246,18 @@ function projectSchemaObject(value, depth) {
     }
     const kind = FIELD_SCHEMA[key];
     if (!kind) continue;
-    const projected = projectField(kind, child, depth);
+    let projected = projectField(kind, child, depth);
+    if (key === 'authenticLiveAcceptance') projected = false;
+    if (key === 'acceptanceClass' && projected === 'AUTHENTIC_LIVE_ACCEPTANCE') {
+      projected = 'STRUCTURAL_CONTRACT_VALIDATION';
+    }
     if (projected !== undefined) out[key] = projected;
+  }
+  if (Object.prototype.hasOwnProperty.call(out, 'authenticLiveAcceptance')) {
+    out.authenticLiveAcceptance = false;
+  }
+  if (out.acceptanceClass === 'AUTHENTIC_LIVE_ACCEPTANCE') {
+    out.acceptanceClass = 'STRUCTURAL_CONTRACT_VALIDATION';
   }
   return Object.freeze(out);
 }
@@ -314,21 +314,15 @@ export function sanitizeRunnerSuccessResult(result) {
     sessionInvalidated: result?.sessionInvalidated === true,
     clientClosed: result?.clientClosed === true,
     operationPlanSha256: result?.operationPlanSha256,
-    liveEligibility: result?.liveEligibility === true,
-    authenticMutationAuthority: result?.authenticMutationAuthority === true,
-    authenticLiveAcceptance: hasPrivateProducerEvidence(result) === true
-      && result?.testOnly !== true
-      && result?.cloned !== true
-      && result?.forged !== true
-      && result?.authenticLiveAcceptance === true,
+    liveEligibility: false,
+    authenticMutationAuthority: false,
+    authenticLiveAcceptance: false,
     testOnly: result?.testOnly === true,
     standingAuthority: false,
     operational: false,
-    acceptanceClass: hasPrivateProducerEvidence(result) === true
-      ? result?.acceptanceClass
-      : (result?.acceptanceClass === 'AUTHENTIC_LIVE_ACCEPTANCE'
-        ? 'STRUCTURAL_CONTRACT_VALIDATION'
-        : result?.acceptanceClass),
+    acceptanceClass: result?.acceptanceClass === 'AUTHENTIC_LIVE_ACCEPTANCE'
+      ? 'STRUCTURAL_CONTRACT_VALIDATION'
+      : result?.acceptanceClass,
     fencingEpoch: result?.fencingEpoch,
     observedLeaseVersion: result?.observedLeaseVersion,
     postgresActions: result?.postgresActions,

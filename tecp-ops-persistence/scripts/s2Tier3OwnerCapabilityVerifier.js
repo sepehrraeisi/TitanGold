@@ -684,6 +684,21 @@ export function verifyS2Tier3OwnerCapabilityArtifact(token, expectation = {}, de
   }
   // Durable atomic consume only after the B6 chain above, or for legacy purposes.
   if (hasAtomicConsume) {
+    if (claims.purpose === S2_OWNER_CAPABILITY_PURPOSE_B6) {
+      const freshRule01 = readActualB6Rule01Governance();
+      if (!freshRule01.ok) {
+        return deny(
+          S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_LIVE_SPAWN_INELIGIBLE,
+          freshRule01.reasons || ['RULE01_UNREADABLE', 'ZERO_CONSUME'],
+          {
+            authorizesLifecycle: false,
+            authorizesSql: false,
+            consumed: false,
+            consumeAttempted: false,
+          },
+        );
+      }
+    }
     let claim;
     try {
       claim = replay.consumeAtomic(claims.jti, {
@@ -1063,7 +1078,9 @@ export function runS2Tier3OwnerCapabilityVerifierCli(argv = process.argv, deps =
 
 
 const B6_RULE02_ELIGIBILITY_NO = '**TECP_OPS_PILOT_001_S2_B6_LIVE_ELIGIBILITY = NO**';
-const B6_CANONICAL_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_R9_GOVERNANCE_SYNC_20261130';
+const B6_CANONICAL_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_R9_CORRECTIVE_SCOPE_GOVERNANCE_20261201';
+const EXPECTED_RULE01_GIT_BLOB = 'cb1b4b600c66b616af7f747f6bf107987a5a90a8';
+const EXPECTED_RULE01_SHA256 = '2b353abaf96d562198cbf62c4d100400b00e4768b75019c5f946625a44d87f88';
 const B6_RULE02_ELIGIBILITY_YES = '**TECP_OPS_PILOT_001_S2_B6_LIVE_ELIGIBILITY = YES**';
 
 function b6Rule02Path() {
@@ -1074,24 +1091,50 @@ function b6Rule01Path() {
   return resolve(dirname(VERIFIER_MODULE_PATH), '../../.cursor/rules/titangold-core-engineering-rules.mdc');
 }
 
+export function assertRule01ExactPins(bytes, expectedBlob = EXPECTED_RULE01_GIT_BLOB, expectedSha256 = EXPECTED_RULE01_SHA256) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 32) {
+    return Object.freeze({ ok: false, reasons: Object.freeze(['RULE01_UNREADABLE']), digest: null, blob: null });
+  }
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const header = Buffer.from(`blob ${bytes.length}\0`, 'utf8');
+  const blob = createHash('sha1').update(header).update(bytes).digest('hex');
+  const reasons = [];
+  if (digest !== expectedSha256) reasons.push('RULE01_DIGEST_MISMATCH');
+  if (blob !== expectedBlob) reasons.push('RULE01_BLOB_MISMATCH');
+  return Object.freeze({
+    ok: reasons.length === 0,
+    digest,
+    blob,
+    reasons: reasons.length ? Object.freeze(reasons) : undefined,
+    source: 'RULE01_EXACT_PIN_ASSERT',
+  });
+}
+
 function readActualB6Rule01Governance() {
   const filePath = b6Rule01Path();
   if (!existsSync(filePath)) {
     return Object.freeze({ ok: false, reasons: Object.freeze(['RULE01_UNREADABLE']) });
   }
-  let text;
+  let bytes;
   try {
-    text = readFsSync(filePath, 'utf8');
+    bytes = readFsSync(filePath); // raw bytes; ignore caller expected hashes
   } catch {
     return Object.freeze({ ok: false, reasons: Object.freeze(['RULE01_UNREADABLE']) });
   }
-  if (typeof text !== 'string' || text.length < 32) {
-    return Object.freeze({ ok: false, reasons: Object.freeze(['RULE01_UNREADABLE']) });
+  const pinned = assertRule01ExactPins(bytes, EXPECTED_RULE01_GIT_BLOB, EXPECTED_RULE01_SHA256);
+  if (!pinned.ok) {
+    return Object.freeze({
+      ok: false,
+      digest: pinned.digest,
+      blob: pinned.blob,
+      reasons: pinned.reasons || Object.freeze(['RULE01_DIGEST_MISMATCH']),
+      source: 'CANONICAL_RULE01_FILE',
+    });
   }
-  const digest = createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex');
   return Object.freeze({
     ok: true,
-    digest,
+    digest: pinned.digest,
+    blob: pinned.blob,
     source: 'CANONICAL_RULE01_FILE',
   });
 }
@@ -1183,7 +1226,7 @@ export function evaluateB6PreconsumptionChain(input = {}) {
     checks.push('CALLER_ELIGIBILITY_IGNORED');
   }
   const reasons = [];
-  if (isPlainObject(input.governance) || isPlainObject(input.callerGovernance) || expectation.governanceRevision != null || expectation.rule02Blob != null || expectation.rule02Digest != null) {
+  if (isPlainObject(input.governance) || isPlainObject(input.callerGovernance) || expectation.governanceRevision != null || expectation.rule02Blob != null || expectation.rule02Digest != null || expectation.rule01Blob != null || expectation.rule01Digest != null || expectation.expectedRule01Sha256 != null || expectation.expectedRule01GitBlob != null) {
     checks.push('CALLER_GOVERNANCE_IGNORED');
   }
   const validated = validateB6OperationPlan(expectation.b6OperationPlan, { nowMs: planNowMs });
