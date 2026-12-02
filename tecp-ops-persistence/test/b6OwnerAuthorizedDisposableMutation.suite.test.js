@@ -694,3 +694,41 @@ describe('T-F01-B trusted evidence binding', () => {
     }).authenticLiveAcceptance, false);
   });
 });
+
+describe('PR355 independent execution binding negatives', () => {
+  it('denies missing, mismatched, copied, and test-only bindings without granting authenticity', async () => {
+    const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
+    const sha = 'ef'.repeat(32);
+    const previous = { attemptId: 'ATTEMPT_PREV', sessionRef: sha, operationPlanSha256: 'ab'.repeat(32) };
+    const different = { attemptId: 'ATTEMPT_NEXT', sessionRef: sha, operationPlanSha256: 'ab'.repeat(32) };
+    const wrongSession = { ...previous, sessionRef: 'cd'.repeat(32) };
+    const wrongPlan = { ...previous, operationPlanSha256: '12'.repeat(32) };
+    assert.equal(runtime.EXECUTION_BINDING_COMPARATOR_AUTHORITATIVE, false);
+    assert.equal(runtime.compareIndependentExecutionBinding(previous, different).decision, 'MISMATCH');
+    assert.equal(runtime.compareIndependentExecutionBinding(previous, wrongSession).decision, 'MISMATCH');
+    assert.equal(runtime.compareIndependentExecutionBinding(previous, wrongPlan).decision, 'MISMATCH');
+    assert.equal(runtime.compareIndependentExecutionBinding(previous, previous).authenticLiveAcceptance, false);
+    assert.equal(runtime.compareIndependentExecutionBinding(previous, previous).grantsAuthenticity, false);
+    const unlatched = {
+      authenticLiveAcceptance: true,
+      acceptanceClass: 'AUTHENTIC_LIVE_ACCEPTANCE',
+      liveExecuted: true,
+      sqlProven: true,
+      attemptId: previous.attemptId,
+      sessionRef: previous.sessionRef,
+      operationPlanSha256: previous.operationPlanSha256,
+    };
+    assert.equal(runtime.projectTrustedLatchedAggregateEvidence(unlatched).authenticLiveAcceptance, false);
+    assert.equal(runtime.projectTrustedLatchedAggregateEvidence(unlatched, { attemptId: 'ONLY' }).authenticLiveAcceptance, false);
+    assert.equal(runtime.projectTrustedLatchedAggregateEvidence(unlatched, previous).authenticLiveAcceptance, false);
+    assert.equal(runtime.projectTrustedLatchedAggregateEvidence({ ...unlatched }, previous).authenticLiveAcceptance, false);
+    assert.equal(runtime.projectTrustedLatchedAggregateEvidence({ ...unlatched, testOnly: true }, previous).authenticLiveAcceptance, false);
+    assert.equal(runtime.projectTrustedLatchedAggregateEvidence({ evidence: unlatched }, previous).authenticLiveAcceptance, false);
+    const serialized = runtime.serializeTrustedLatchedAggregateEvidence(unlatched, previous);
+    assert.equal(serialized.includes('"authenticLiveAcceptance":false'), true);
+    assert.equal(serialized.includes('"liveExecuted":false'), true);
+    assert.equal(serialized.includes('"sqlProven":false'), true);
+    assert.equal(serialized.includes('"acceptanceClass":"NOT_EXECUTED"'), true);
+    assert.equal(serialized.includes('AUTHENTIC_LIVE_ACCEPTANCE'), false);
+  });
+});

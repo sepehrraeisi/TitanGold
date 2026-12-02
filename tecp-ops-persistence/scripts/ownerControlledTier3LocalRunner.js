@@ -65,6 +65,7 @@ import {
 import {
   isAuthenticLiveB6Acceptance,
   projectTrustedLatchedAggregateEvidence,
+  serializeTrustedLatchedAggregateEvidence,
 } from '../src/b6OwnerAuthorizedDisposableMutationRuntime.js';
 import {
   applyDisposableOpsPilotSchemaBootstrap,
@@ -517,21 +518,12 @@ function routeInnerAggregate(route) {
  * Keep trusted evidence from the harness route itself.
  * Request evidence, detached sidecars, and caller authenticLiveAcceptance are not inputs.
  */
-export function retainTrustedB6RouteEvidence(b6Route) {
+export function retainTrustedB6RouteEvidence(b6Route, expectedCurrentExecutionBinding) {
   const route = isPlainObject(b6Route) ? b6Route : {};
   const inner = routeInnerAggregate(route);
-  const binding = {
-    attemptId: typeof route.attemptId === 'string' ? route.attemptId : '',
-    sessionRef: typeof route.sessionRef === 'string' ? route.sessionRef : '',
-    operationPlanSha256: typeof route.operationPlanSha256 === 'string' ? route.operationPlanSha256 : '',
-  };
-  // Incomplete route binding cannot restore authenticity (missing expected is not a match).
-  const bindingComplete = Boolean(
-    binding.attemptId && binding.sessionRef && binding.operationPlanSha256,
-  );
-  const trusted = bindingComplete
-    ? projectTrustedLatchedAggregateEvidence(inner, binding)
-    : projectTrustedLatchedAggregateEvidence(null);
+  // Independent invoke control-flow binding only. Route fields are not authority.
+  const trusted = projectTrustedLatchedAggregateEvidence(inner, expectedCurrentExecutionBinding);
+  const trustedSerialization = serializeTrustedLatchedAggregateEvidence(inner, expectedCurrentExecutionBinding);
   const generic = sanitizeRunnerSuccessResult(isPlainObject(route.sanitized) ? route.sanitized : {
     ok: false,
     decision: route.decision || 'DENY',
@@ -551,6 +543,8 @@ export function retainTrustedB6RouteEvidence(b6Route) {
     operationPlanSha256: authentic ? trusted.operationPlanSha256 : null,
     liveExecuted: authentic ? trusted.liveExecuted === true : false,
     sqlProven: authentic ? trusted.sqlProven === true : false,
+    trustedSerialization,
+    trustedSerializationAuthoritative: false,
   });
 }
 
@@ -745,14 +739,23 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
       };
     }
     const { getAttachedGenuineB6Provenance } = await import('./s2Tier3OwnerCapabilityVerifier.js');
+    const admittedProvenance = getAttachedGenuineB6Provenance(preStartAuth.capabilityVerified);
+    const admittedPlan = request.plan || request.b6OperationPlan || null;
+    const expectedCurrentExecutionBinding = {
+      attemptId: admittedPlan && typeof admittedPlan.attemptId === 'string' ? admittedPlan.attemptId : '',
+      sessionRef: admittedProvenance && typeof admittedProvenance.jtiSha256 === 'string' ? admittedProvenance.jtiSha256 : '',
+      operationPlanSha256: admittedProvenance && typeof admittedProvenance.operationPlanSha256 === 'string'
+        ? admittedProvenance.operationPlanSha256
+        : '',
+    };
     const b6Route = await runB6HarnessOwnedRoute({
       suitePath: suiteCheck.suitePath,
       purpose: b6PurposeHint || S2_OWNER_CAPABILITY_PURPOSE_B6,
-      provenance: getAttachedGenuineB6Provenance(preStartAuth.capabilityVerified),
-      plan: request.plan || request.b6OperationPlan || null,
+      provenance: admittedProvenance,
+      plan: admittedPlan,
       verifiedCapability: preStartAuth.capabilityVerified,
     });
-    const retained = retainTrustedB6RouteEvidence(b6Route);
+    const retained = retainTrustedB6RouteEvidence(b6Route, expectedCurrentExecutionBinding);
     return {
       ok: b6Route.ok === true,
       allowed: b6Route.ok === true,
@@ -766,6 +769,8 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
       operationPlanSha256: retained.operationPlanSha256,
       liveExecuted: retained.liveExecuted === true,
       sqlProven: retained.sqlProven === true,
+      trustedSerialization: retained.trustedSerialization,
+      trustedSerializationAuthoritative: false,
       evidence: evidenceEnvelope({
         failure: b6Route.ok === true ? null : {
           decision: b6Route.decision || 'DENY',

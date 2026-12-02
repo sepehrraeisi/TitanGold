@@ -1241,19 +1241,38 @@ export function isAuthenticLiveB6Acceptance(value) {
  * Runtime-owned trusted projection. Authenticity requires exact authenticLatch
  * membership of the provided aggregate object identity.
  */
-function readExpectedExecutionBinding(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+export const EXECUTION_BINDING_COMPARATOR_AUTHORITATIVE = false;
+
+function completeExecutionBinding(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const attemptId = typeof value.attemptId === 'string' ? value.attemptId : '';
   const sessionRef = typeof value.sessionRef === 'string' ? value.sessionRef : '';
   const operationPlanSha256 = typeof value.operationPlanSha256 === 'string' ? value.operationPlanSha256 : '';
-  if (!attemptId && !sessionRef && !operationPlanSha256) return undefined;
-  return { attemptId, sessionRef, operationPlanSha256 };
+  if (!attemptId || !sessionRef || !operationPlanSha256) return null;
+  return Object.freeze({ attemptId, sessionRef, operationPlanSha256 });
 }
 
-function executionBindingsMatch(stored, expected) {
-  return stored.attemptId === expected.attemptId
-    && stored.sessionRef === expected.sessionRef
-    && stored.operationPlanSha256 === expected.operationPlanSha256;
+/**
+ * Non-authoritative field comparison. MATCH_NON_AUTHORITATIVE does not grant
+ * authenticity, latch membership, or live proof.
+ */
+export function compareIndependentExecutionBinding(previous, current) {
+  const left = completeExecutionBinding(previous);
+  const right = completeExecutionBinding(current);
+  let decision = 'INCOMPLETE';
+  if (left && right) {
+    decision = (
+      left.attemptId === right.attemptId
+      && left.sessionRef === right.sessionRef
+      && left.operationPlanSha256 === right.operationPlanSha256
+    ) ? 'MATCH_NON_AUTHORITATIVE' : 'MISMATCH';
+  }
+  return Object.freeze({
+    authoritative: EXECUTION_BINDING_COMPARATOR_AUTHORITATIVE,
+    grantsAuthenticity: false,
+    authenticLiveAcceptance: false,
+    decision,
+  });
 }
 
 function boundedNonAuthenticEvidence(generic) {
@@ -1282,8 +1301,9 @@ function boundedNonAuthenticEvidence(generic) {
  * Runtime-owned trusted projection.
  * Generic scrub stays non-authentic. Authenticity is restored only when the
  * exact latched aggregate identity carries the producer execution binding.
- * expectedBinding, when supplied, must match that private binding. Caller
- * booleans, clones, wrappers, and detached sidecars are not evidence.
+ * A complete independent expectedBinding is required. Omission is non-authentic.
+ * Comparator success does not grant authenticity. Caller booleans, clones,
+ * wrappers, and detached sidecars are not evidence.
  */
 export function projectTrustedLatchedAggregateEvidence(aggregate, expectedBinding) {
   const source = aggregate !== null && typeof aggregate === 'object' ? aggregate : {};
@@ -1311,20 +1331,10 @@ export function projectTrustedLatchedAggregateEvidence(aggregate, expectedBindin
     || source.forged === true
     || source.synthetic === true
     || source.forgedLiveResult === true;
-  const expectedProvided = arguments.length >= 2 && expectedBinding !== undefined;
-  const expected = readExpectedExecutionBinding(expectedBinding);
-  const bindingOk = stored
-    && typeof stored.attemptId === 'string'
-    && stored.attemptId.length > 0
-    && typeof stored.sessionRef === 'string'
-    && stored.sessionRef.length > 0
-    && typeof stored.operationPlanSha256 === 'string'
-    && stored.operationPlanSha256.length > 0
-    && (
-      expectedProvided
-        ? (expected !== undefined && executionBindingsMatch(stored, expected))
-        : true
-    );
+  const storedComplete = completeExecutionBinding(stored);
+  const comparison = compareIndependentExecutionBinding(storedComplete, expectedBinding);
+  // Omitted or incomplete expectedBinding is never a match, including when a latch exists.
+  const bindingOk = storedComplete !== null && comparison.decision === 'MATCH_NON_AUTHORITATIVE';
   if (!latched || tainted || !bindingOk) return boundedNonAuthenticEvidence(generic);
   return Object.freeze({
     classification: 'TRUSTED_RUNTIME_LATCHED_EVIDENCE_V1',
@@ -1348,6 +1358,43 @@ export function projectTrustedLatchedAggregateEvidence(aggregate, expectedBindin
     sessionRef: stored.sessionRef,
     operationPlanSha256: stored.operationPlanSha256,
   });
+}
+
+
+/**
+ * Bounded serialization of a trusted projection.
+ * Requires latched identity plus an independent expected binding.
+ * The returned JSON string is not independently authoritative.
+ * Offline delivery keeps liveExecuted, sqlProven, and authenticLiveAcceptance
+ * false and classifies acceptance as NOT_EXECUTED.
+ */
+export function serializeTrustedLatchedAggregateEvidence(aggregate, expectedBinding) {
+  const projected = projectTrustedLatchedAggregateEvidence(aggregate, expectedBinding);
+  const authentic = projected.authenticLiveAcceptance === true
+    && isAuthenticLiveB6Acceptance(aggregate) === true;
+  const body = {
+    schema: 'TRUSTED_BOUNDED_EVIDENCE_V1',
+    authoritative: false,
+    grantsAuthenticity: false,
+    serializedFormAuthoritative: false,
+    authenticLiveAcceptance: authentic,
+    acceptanceClass: authentic ? projected.acceptanceClass : 'NOT_EXECUTED',
+    liveExecuted: authentic ? projected.liveExecuted === true : false,
+    sqlProven: authentic ? projected.sqlProven === true : false,
+    scenarioBudget: typeof projected.scenarioBudget === 'string' ? projected.scenarioBudget : null,
+    sqlAttemptCount: Number.isSafeInteger(projected.sqlAttemptCount) ? projected.sqlAttemptCount : 0,
+    sqlSuccessCount: Number.isSafeInteger(projected.sqlSuccessCount) ? projected.sqlSuccessCount : 0,
+    sqlRollbackCount: Number.isSafeInteger(projected.sqlRollbackCount) ? projected.sqlRollbackCount : 0,
+    cases: Array.isArray(projected.cases) ? projected.cases : [],
+    observations: Array.isArray(projected.observations) ? projected.observations : [],
+    attemptId: authentic ? projected.attemptId : null,
+    sessionRef: authentic ? projected.sessionRef : null,
+    operationPlanSha256: authentic ? projected.operationPlanSha256 : null,
+    redactionFinding: typeof projected.redactionFinding === 'string'
+      ? projected.redactionFinding
+      : 'S2_EVIDENCE_REDACTION_001_OPEN',
+  };
+  return JSON.stringify(body);
 }
 
 const lifecycleReceiptSlots = new WeakMap();

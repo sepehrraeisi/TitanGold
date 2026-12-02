@@ -2661,7 +2661,9 @@ describe('S2 B6 R5 executable contract discriminators', () => {
     const verifier = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
     const planMod = await import('../src/b6OperationPlan.js');
     const governance = verifier.readActualB6Rule02Governance();
-    assert.equal(governance.ok, true);
+    // Worktree Rule02 is the pre-follow-on revision. Live authority fail-closes.
+    assert.equal(governance.ok, false);
+    assert.ok(governance.reasons.includes('STALE_ACTIVE_GOVERNANCE_REVISION'));
     assert.equal(governance.effectiveLiveEligibility, false);
     assert.equal(governance.fileNo, true);
     const validated = planMod.validateB6OperationPlan({
@@ -2934,7 +2936,8 @@ describe('S2 B6 R6 discriminating defects', () => {
     const digest = createHash('sha256').update(bytes).digest('hex');
     const header = Buffer.from(`blob ${bytes.length}\0`, 'utf8');
     const blob = createHash('sha1').update(header).update(bytes).digest('hex');
-    assert.equal(governance.ok, true);
+    assert.equal(governance.ok, false);
+    assert.ok(governance.reasons.includes('STALE_ACTIVE_GOVERNANCE_REVISION'));
     assert.equal(governance.blob, blob);
     assert.equal(governance.digest, digest);
     assert.equal(governance.governanceRevision, 'OPS_PILOT_001_S2_B6_R9_CONSOLIDATED_EIGHT_PATH_REMEDIATION_20261201');
@@ -3166,7 +3169,8 @@ describe('S2 B6 R7 connected graph and fresh plan expiry', () => {
     const verifier = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
     const planMod = await import('../src/b6OperationPlan.js');
     const governance = verifier.readActualB6Rule02Governance();
-    assert.equal(governance.ok, true);
+    assert.equal(governance.ok, false);
+    assert.ok(governance.reasons.includes('STALE_ACTIVE_GOVERNANCE_REVISION'));
     const nowMs = Date.now();
     const validated = planMod.validateB6OperationPlan({
       schemaVersion: 'B6_OPERATION_PLAN_V1',
@@ -3337,6 +3341,8 @@ describe('T-F02 Rule01 exact pins', () => {
     const empty = verifier.assertRule01ExactPins(Buffer.alloc(0));
     assert.equal(empty.ok, false);
     const gov = verifier.readActualB6Rule02Governance();
+    assert.equal(gov.ok, false);
+    assert.ok(gov.reasons.includes('STALE_ACTIVE_GOVERNANCE_REVISION'));
     assert.equal(gov.governanceRevision, 'OPS_PILOT_001_S2_B6_R9_CONSOLIDATED_EIGHT_PATH_REMEDIATION_20261201');
   });
 });
@@ -3404,17 +3410,23 @@ describe('T-F01-B runner retention and T-F02 active governance', () => {
     const { readFileSync } = await import('node:fs');
     const { createHash } = await import('node:crypto');
     const verifier = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
-    const canonical = readFileSync(new URL('../../.cursor/rules/titangold-current-active-work.mdc', import.meta.url), 'utf8');
-    const activeLine = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_R9_CONSOLIDATED_EIGHT_PATH_REMEDIATION_20261201**';
+    // Context separation: production readActualB6Rule02Governance reads this
+    // worktree Rule02, which still carries the pre-follow-on revision.
+    // Follow-on pin checks use trusted canonical text in memory only.
+    const localRule = readFileSync(new URL('../../.cursor/rules/titangold-current-active-work.mdc', import.meta.url), 'utf8');
+    assert.equal(localRule.includes('**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_R9_CONSOLIDATED_EIGHT_PATH_REMEDIATION_20261201**'), true);
+    const canonical = readFileSync('/home/titanlab/workspaces/TitanGold/.cursor/rules/titangold-current-active-work.mdc', 'utf8');
+    const activeLine = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_R9_PR355_FOLLOW_ON_CORRECTIVE_GOVERNANCE_20261202**';
     assert.equal(canonical.includes(activeLine), true);
     assert.equal(verifier.B6_GOVERNANCE_TEXT_EVALUATOR_AUTHORITATIVE, false);
     const helper = verifier.evaluateB6ActiveGovernanceText(canonical);
     assert.equal(helper.authoritative, false);
     assert.equal(helper.ok, true);
-    assert.equal(helper.governanceRevision, 'OPS_PILOT_001_S2_B6_R9_CONSOLIDATED_EIGHT_PATH_REMEDIATION_20261201');
+    assert.equal(helper.governanceRevision, 'OPS_PILOT_001_S2_B6_R9_PR355_FOLLOW_ON_CORRECTIVE_GOVERNANCE_20261202');
     const governance = verifier.readActualB6Rule02Governance();
-    assert.equal(governance.ok, true);
+    assert.equal(governance.ok, false);
     assert.equal(governance.source, 'CANONICAL_RULE02_FILE');
+    assert.ok(governance.reasons.includes('STALE_ACTIVE_GOVERNANCE_REVISION'));
     assert.equal(governance.governanceRevision, 'OPS_PILOT_001_S2_B6_R9_CONSOLIDATED_EIGHT_PATH_REMEDIATION_20261201');
     assert.equal(governance.gateProgramId, 'TECP-OPS-PILOT-001-CONTROLLED-ONE-TO-FIVE-CURSOR');
     assert.equal(governance.remediationContext, 'TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY');
@@ -3506,5 +3518,258 @@ describe('T-F01-B runner retention and T-F02 active governance', () => {
     assert.equal(source.slice(freshAt, consumeAt).includes('consumeAttempted: false'), true);
     assert.equal(source.includes('text.includes(revisionMarker)'), false);
     assert.equal(source.includes('parseRule02'), true);
+  });
+});
+
+describe('PR355 follow-on corrective discriminators', () => {
+  const TRUSTED_RULE02 = '/home/titanlab/workspaces/TitanGold/.cursor/rules/titangold-current-active-work.mdc';
+  const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_R9_PR355_FOLLOW_ON_CORRECTIVE_GOVERNANCE_20261202**';
+  const REVISION = 'OPS_PILOT_001_S2_B6_R9_PR355_FOLLOW_ON_CORRECTIVE_GOVERNANCE_20261202';
+  const REM_LINE = '**TECP_OPS_PILOT_001_S2_B6_R9_REMEDIATION_SUB_SLICE_ID = TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY**';
+  const REM_VALUE = 'TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY';
+
+  async function load() {
+    const { readFileSync } = await import('node:fs');
+    const verifier = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
+    const canonical = readFileSync(TRUSTED_RULE02, 'utf8');
+    return { readFileSync, verifier, canonical };
+  }
+
+  it('counts parser-equivalent active revision and remediation cardinality', async () => {
+    const { verifier, canonical } = await load();
+    const allow = verifier.evaluateB6ActiveGovernanceText(canonical);
+    assert.equal(allow.ok, true);
+    assert.equal(allow.authoritative, false);
+    assert.equal(allow.governanceRevision, REVISION);
+
+    const forms = [
+      ['plain', `GOVERNANCE_REVISION = ${REVISION}`],
+      ['dash', `- GOVERNANCE_REVISION = ${REVISION}`],
+      ['asterisk', `* GOVERNANCE_REVISION = ${REVISION}`],
+      ['label', `**GOVERNANCE_REVISION (canonical) = ${REVISION}**`],
+      ['bold', ACTIVE_LINE],
+    ];
+    for (const [name, line] of forms) {
+      const repeated = verifier.evaluateB6ActiveGovernanceText(canonical.replace(ACTIVE_LINE, `${ACTIVE_LINE}\n${line}`));
+      assert.equal(repeated.ok, false, name);
+      assert.ok(repeated.reasons.includes('REPEATED_ACTIVE_GOVERNANCE_REVISION'), name);
+    }
+
+    const contradictory = verifier.evaluateB6ActiveGovernanceText(canonical.replace(
+      ACTIVE_LINE,
+      `${ACTIVE_LINE}\nGOVERNANCE_REVISION = OTHER_REVISION_VALUE`,
+    ));
+    assert.equal(contradictory.ok, false);
+    assert.ok(contradictory.reasons.includes('CONTRADICTORY_ACTIVE_AUTHORITY'));
+
+    const missing = verifier.evaluateB6ActiveGovernanceText(canonical.replace(ACTIVE_LINE, '**STATUS = HISTORICAL_MARKER_ONLY**'));
+    assert.equal(missing.ok, false);
+    assert.ok(missing.reasons.includes('HISTORICAL_ONLY_GOVERNANCE'));
+
+    const stale = verifier.evaluateB6ActiveGovernanceText(canonical.replace(
+      ACTIVE_LINE,
+      '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_R9_CONSOLIDATED_EIGHT_PATH_REMEDIATION_20261201**',
+    ));
+    assert.equal(stale.ok, false);
+    assert.ok(stale.reasons.includes('STALE_ACTIVE_GOVERNANCE_REVISION'));
+
+    const fenced = verifier.evaluateB6ActiveGovernanceText(canonical.replace(
+      ACTIVE_LINE,
+      `${ACTIVE_LINE}\n\`\`\`\n**GOVERNANCE_REVISION = FENCED_DECOY**\n\`\`\`\n`,
+    ));
+    assert.equal(fenced.ok, true);
+    assert.equal(fenced.governanceRevision, REVISION);
+
+    const historical = verifier.evaluateB6ActiveGovernanceText(`${canonical}\n### Historical — decoy revision\n**GOVERNANCE_REVISION = NOT_ACTIVE_DECOY**\n`);
+    assert.equal(historical.ok, true);
+    assert.equal(historical.governanceRevision, REVISION);
+
+    const second = verifier.evaluateB6ActiveGovernanceText(`${canonical}\n### Active Work Package — SECOND\n**SLICE_ID = TECP-OPS-PILOT-001-CONTROLLED-ONE-TO-FIVE-CURSOR**\n`);
+    assert.equal(second.ok, false);
+    assert.ok(second.reasons.includes('DUPLICATE_ACTIVE_AWP'));
+
+    const remDup = verifier.evaluateB6ActiveGovernanceText(canonical.replace(REM_LINE, `${REM_LINE}\n${REM_LINE}`));
+    assert.equal(remDup.ok, false);
+    assert.ok(remDup.reasons.includes('REPEATED_ACTIVE_REMEDIATION_CONTEXT'));
+
+    const remPlain = verifier.evaluateB6ActiveGovernanceText(canonical.replace(
+      REM_LINE,
+      `${REM_LINE}\nTECP_OPS_PILOT_001_S2_B6_R9_REMEDIATION_SUB_SLICE_ID = ${REM_VALUE}`,
+    ));
+    assert.equal(remPlain.ok, false);
+    assert.ok(remPlain.reasons.includes('REPEATED_ACTIVE_REMEDIATION_CONTEXT'));
+
+    const remContra = verifier.evaluateB6ActiveGovernanceText(canonical.replace(
+      REM_LINE,
+      `${REM_LINE}\nTECP_OPS_PILOT_001_S2_B6_R9_REMEDIATION_SUB_SLICE_ID = TECP-OPS-PILOT-001-OTHER`,
+    ));
+    assert.equal(remContra.ok, false);
+    assert.ok(remContra.reasons.includes('CONTRADICTORY_REMEDIATION_CONTEXT'));
+
+    const remMissing = verifier.evaluateB6ActiveGovernanceText(canonical.replace(REM_LINE, '**STATUS = NO_REMEDIATION_ASSIGNMENT**'));
+    assert.equal(remMissing.ok, false);
+    assert.ok(remMissing.reasons.includes('REMEDIATION_CONTEXT_MISMATCH'));
+  });
+
+  it('requires an independent execution binding and serializes only the bounded schema', async () => {
+    const { readFileSync } = await import('node:fs');
+    const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
+    const runner = await import('../scripts/ownerControlledTier3LocalRunner.js');
+    const harnessSrc = readFileSync(new URL('../src/disposableOpsPilotDbHarness.js', import.meta.url), 'utf8');
+    const runnerSrc = readFileSync(new URL('../scripts/ownerControlledTier3LocalRunner.js', import.meta.url), 'utf8');
+    const runtimeSrc = readFileSync(new URL('../src/b6OwnerAuthorizedDisposableMutationRuntime.js', import.meta.url), 'utf8');
+    const sha = 'ab'.repeat(32);
+    const previous = { attemptId: 'ATTEMPT_A', sessionRef: sha, operationPlanSha256: 'cd'.repeat(32) };
+    const current = { attemptId: 'ATTEMPT_B', sessionRef: sha, operationPlanSha256: 'cd'.repeat(32) };
+    const mismatch = runtime.compareIndependentExecutionBinding(previous, current);
+    assert.equal(mismatch.decision, 'MISMATCH');
+    assert.equal(mismatch.authoritative, false);
+    assert.equal(mismatch.grantsAuthenticity, false);
+    assert.equal(mismatch.authenticLiveAcceptance, false);
+    const matched = runtime.compareIndependentExecutionBinding(previous, { ...previous, authenticLiveAcceptance: true });
+    assert.equal(matched.decision, 'MATCH_NON_AUTHORITATIVE');
+    assert.equal(matched.grantsAuthenticity, false);
+    assert.equal(matched.authenticLiveAcceptance, false);
+    const incomplete = runtime.compareIndependentExecutionBinding(previous, { attemptId: 'ATTEMPT_A' });
+    assert.equal(incomplete.decision, 'INCOMPLETE');
+    assert.equal(incomplete.grantsAuthenticity, false);
+
+    const hostile = {
+      authenticLiveAcceptance: true,
+      acceptanceClass: 'AUTHENTIC_LIVE_ACCEPTANCE',
+      liveExecuted: true,
+      sqlProven: true,
+      testOnly: true,
+      secret: 'CANARY_SECRET_SHOULD_NOT_APPEAR',
+      extraCallerField: 'INJECTED_CALLER_FIELD',
+      cases: [{ caseId: 'LEASE_FENCING_OWNERSHIP', passed: true, rawDump: 'RAW_AGGREGATE_DUMP' }],
+      observations: [{ caseId: 'PRODUCER_OBS', rawDump: 'RAW_AGGREGATE_DUMP' }],
+    };
+    for (const expected of [undefined, { attemptId: 'ATTEMPT_A' }, previous, current]) {
+      const projected = runtime.projectTrustedLatchedAggregateEvidence(hostile, expected);
+      assert.equal(projected.authenticLiveAcceptance, false);
+      assert.equal(projected.liveExecuted, false);
+      assert.equal(projected.sqlProven, false);
+    }
+    const structuralCopy = runtime.projectTrustedLatchedAggregateEvidence({ ...hostile }, previous);
+    assert.equal(structuralCopy.authenticLiveAcceptance, false);
+    const foreign = runtime.projectTrustedLatchedAggregateEvidence({ aggregate: hostile }, previous);
+    assert.equal(foreign.authenticLiveAcceptance, false);
+
+    const encoded = runtime.serializeTrustedLatchedAggregateEvidence(hostile, previous);
+    const expectedBytes = '{"schema":"TRUSTED_BOUNDED_EVIDENCE_V1","authoritative":false,"grantsAuthenticity":false,"serializedFormAuthoritative":false,"authenticLiveAcceptance":false,"acceptanceClass":"NOT_EXECUTED","liveExecuted":false,"sqlProven":false,"scenarioBudget":null,"sqlAttemptCount":0,"sqlSuccessCount":0,"sqlRollbackCount":0,"cases":[{"caseId":"LEASE_FENCING_OWNERSHIP","passed":true}],"observations":[{"caseId":"PRODUCER_OBS"}],"attemptId":null,"sessionRef":null,"operationPlanSha256":null,"redactionFinding":"S2_EVIDENCE_REDACTION_001_OPEN"}';
+    assert.equal(encoded, expectedBytes);
+    assert.equal(encoded.includes('CANARY_SECRET_SHOULD_NOT_APPEAR'), false);
+    assert.equal(encoded.includes('INJECTED_CALLER_FIELD'), false);
+    assert.equal(encoded.includes('RAW_AGGREGATE_DUMP'), false);
+    assert.equal(encoded.includes('AUTHENTIC_LIVE_ACCEPTANCE'), false);
+    const missingBinding = runtime.serializeTrustedLatchedAggregateEvidence(hostile);
+    assert.equal(missingBinding, expectedBytes);
+
+    const route = {
+      aggregate: { aggregate: hostile, authenticLiveAcceptance: true },
+      attemptId: 'COPIED_ROUTE_ATTEMPT',
+      sessionRef: sha,
+      operationPlanSha256: 'cd'.repeat(32),
+      authenticLiveAcceptance: true,
+    };
+    const copied = runner.retainTrustedB6RouteEvidence(route, {
+      attemptId: route.attemptId,
+      sessionRef: route.sessionRef,
+      operationPlanSha256: route.operationPlanSha256,
+    });
+    assert.equal(copied.authenticLiveAcceptance, false);
+    assert.equal(copied.trustedSerializationAuthoritative, false);
+    assert.equal(copied.trustedSerialization, runtime.serializeTrustedLatchedAggregateEvidence(hostile, {
+      attemptId: route.attemptId,
+      sessionRef: route.sessionRef,
+      operationPlanSha256: route.operationPlanSha256,
+    }));
+    const omitted = runner.retainTrustedB6RouteEvidence(route);
+    assert.equal(omitted.authenticLiveAcceptance, false);
+    assert.equal(omitted.liveExecuted, false);
+    assert.equal(omitted.sqlProven, false);
+
+    const retainStart = runnerSrc.indexOf('export function retainTrustedB6RouteEvidence');
+    const retainEnd = runnerSrc.indexOf('export function getRunnerImportSideEffectsReport');
+    const retainBody = runnerSrc.slice(retainStart, retainEnd);
+    assert.equal(retainBody.includes('route.attemptId'), false);
+    assert.equal(retainBody.includes('route.sessionRef'), false);
+    assert.equal(retainBody.includes('route.operationPlanSha256'), false);
+    assert.equal(retainBody.includes('expectedCurrentExecutionBinding'), true);
+    assert.equal(retainBody.includes('serializeTrustedLatchedAggregateEvidence'), true);
+    const invokeAt = runnerSrc.indexOf('const expectedCurrentExecutionBinding = {');
+    const routeAt = runnerSrc.indexOf('runB6HarnessOwnedRoute(', invokeAt);
+    assert.ok(invokeAt > 0 && routeAt > invokeAt);
+
+    const producerAt = harnessSrc.indexOf('const producerBinding = {');
+    const producer = harnessSrc.slice(producerAt, producerAt + 400);
+    assert.equal(producer.includes('pendingSqlPhase.attemptId'), false);
+    assert.equal(producer.includes('pendingSqlPhase.sessionRef'), false);
+    assert.equal(producer.includes('pendingSqlPhase.operationPlanSha256'), false);
+    assert.equal(harnessSrc.includes('b6LiveGraphFollowUp.set(spec.controller'), true);
+
+    const projectorAt = runtimeSrc.indexOf('export function projectTrustedLatchedAggregateEvidence');
+    const projector = runtimeSrc.slice(projectorAt, runtimeSrc.indexOf('export function serializeTrustedLatchedAggregateEvidence'));
+    assert.equal(projector.includes('MATCH_NON_AUTHORITATIVE'), true);
+    assert.equal(projector.includes('expectedProvided'), false);
+    assert.equal(projector.includes('arguments.length >= 2'), false);
+    // Positive latched restoration remains a separate live proof. Offline tests do not mint authenticLatch.
+  });
+
+  it('proves final Rule01 failure does not call atomic consume', async () => {
+    const { readFileSync } = await import('node:fs');
+    const verifier = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
+    let calls = 0;
+    const replay = {
+      consumeAtomic() {
+        calls += 1;
+        return { ok: true, outcome: 'CLAIM_CONSUMED_SUCCESSFULLY' };
+      },
+    };
+    const mismatch = verifier.assertRule01ExactPins(Buffer.from('fixture-rule01-bytes-not-canonical!!'));
+    assert.equal(mismatch.ok, false);
+    const refused = verifier.evaluateFinalRule01BeforeConsume(replay, mismatch);
+    assert.equal(refused.finalRule01Validation, 'FAIL');
+    assert.equal(refused.consumed, false);
+    assert.equal(refused.consumeAttempted, false);
+    assert.equal(refused.atomicConsumeCallCount, 0);
+    assert.equal(refused.grantsConsumeAuthority, false);
+    assert.equal(calls, 0);
+    const unread = verifier.evaluateFinalRule01BeforeConsume(replay, { ok: false, reasons: ['RULE01_UNREADABLE'] });
+    assert.equal(unread.finalRule01Validation, 'FAIL');
+    assert.ok(unread.reasons.includes('RULE01_UNREADABLE'));
+    assert.equal(unread.consumed, false);
+    assert.equal(unread.consumeAttempted, false);
+    assert.equal(unread.atomicConsumeCallCount, 0);
+    assert.equal(calls, 0);
+    const attackerHashes = verifier.evaluateFinalRule01BeforeConsume(replay, {
+      ok: true,
+      expectedSha256: 'ab'.repeat(32),
+      expectedGitBlob: 'a'.repeat(40),
+    });
+    assert.equal(attackerHashes.finalRule01Validation, 'PASS');
+    assert.equal(attackerHashes.grantsConsumeAuthority, false);
+    assert.equal(attackerHashes.atomicConsumeCallCount, 0);
+    assert.equal(attackerHashes.consumed, false);
+    assert.equal(calls, 0);
+
+    const source = readFileSync(new URL('../scripts/s2Tier3OwnerCapabilityVerifier.js', import.meta.url), 'utf8');
+    const freshAt = source.indexOf('const freshRule01 = readActualB6Rule01Governance();');
+    const consumeAt = source.indexOf('replay.consumeAtomic', freshAt);
+    const between = source.slice(freshAt, consumeAt);
+    assert.ok(freshAt > 0 && consumeAt > freshAt);
+    assert.equal(between.includes('evaluateFinalRule01BeforeConsume(replay, freshRule01)'), true);
+    assert.equal(between.includes('consumed: false'), true);
+    assert.equal(between.includes('consumeAttempted: false'), true);
+    assert.equal(between.includes('atomicConsumeCallCount: 0'), true);
+    assert.equal(between.includes('expectedSha'), false);
+    const gate = source.slice(
+      source.indexOf('export function evaluateFinalRule01BeforeConsume'),
+      source.indexOf('export function evaluateB6ActiveGovernanceText'),
+    );
+    assert.equal(gate.includes('consumeAtomic'), false);
+    assert.equal(gate.includes('grantsConsumeAuthority: false'), true);
+    // Remaining TOCTOU: Rule01 can change after readActualB6Rule01Governance and before consumeAtomic.
   });
 });

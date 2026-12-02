@@ -4098,9 +4098,9 @@ async function executeB6OwnedLifecycle(input, mode) {
   if (pendingSqlPhase && followUp && followUp.harnessCtx) {
     const suite = await import('./b6OwnerAuthorizedDisposableMutationRuntime.js');
     const producerBinding = {
-      attemptId: String(followUp.attemptId || pendingSqlPhase.attemptId || ''),
-      sessionRef: String(followUp.sessionRef || pendingSqlPhase.sessionRef || ''),
-      operationPlanSha256: String(followUp.operationPlanSha256 || pendingSqlPhase.operationPlanSha256 || ''),
+      attemptId: typeof followUp.attemptId === 'string' ? followUp.attemptId : '',
+      sessionRef: typeof followUp.sessionRef === 'string' ? followUp.sessionRef : '',
+      operationPlanSha256: typeof followUp.operationPlanSha256 === 'string' ? followUp.operationPlanSha256 : '',
     };
     const receipt = suite.issueOwnedLifecycleReceipt({
       source: 'LIFECYCLE_OWNER',
@@ -4213,7 +4213,9 @@ async function buildInertStructuralPlan(headSha) {
   const verifierMod = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
   const planMod = await import('./b6OperationPlan.js');
   const governance = verifierMod.readActualB6Rule02Governance();
-  if (!governance.ok) {
+  // Inert structural plans bind observed file facts. A stale follow-on pin
+  // denies live preconsumption and does not authorize this structural plan.
+  if (!governance.digest || !governance.blob || typeof governance.governanceRevision !== 'string' || governance.governanceRevision.length === 0) {
     return { ok: false, reasons: governance.reasons || ['RULE02_UNREADABLE'] };
   }
   return planMod.validateB6OperationPlan({
@@ -4428,6 +4430,14 @@ async function evaluateB6ConnectedLiveGraph(spec) {
     const attemptId = String(plan.attemptId || sessionResult.observation?.attemptId || '');
     const sessionRef = String(sessionResult.observation?.jtiSha256 || '');
     const operationPlanSha256 = String(sessionResult.observation?.operationPlanSha256 || '');
+    if (spec.controller) {
+      b6LiveGraphFollowUp.set(spec.controller, {
+        attemptId,
+        sessionRef,
+        operationPlanSha256,
+        harnessCtx: spec.harnessInvocationContext,
+      });
+    }
     const suitePath = String(spec.admitted?.suitePath || suite.B6_SUITE_PATH);
     const grantId = String(
       sessionResult.observation?.grantId
@@ -4506,12 +4516,15 @@ async function evaluateB6ConnectedLiveGraph(spec) {
     }
     const pendingSqlPhase = sqlPhase && sqlPhase.ok === true ? sqlPhase : null;
     if (pendingSqlPhase && spec.controller) {
+      const admitted = b6LiveGraphFollowUp.get(spec.controller) || {};
       b6LiveGraphFollowUp.set(spec.controller, {
         pendingSqlPhase,
-        attemptId,
-        sessionRef,
-        operationPlanSha256,
-        harnessCtx: spec.harnessInvocationContext,
+        attemptId: typeof admitted.attemptId === 'string' ? admitted.attemptId : attemptId,
+        sessionRef: typeof admitted.sessionRef === 'string' ? admitted.sessionRef : sessionRef,
+        operationPlanSha256: typeof admitted.operationPlanSha256 === 'string'
+          ? admitted.operationPlanSha256
+          : operationPlanSha256,
+        harnessCtx: admitted.harnessCtx || spec.harnessInvocationContext,
       });
     }
     return closedGraphResult(spec, {
