@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
@@ -2948,7 +2949,7 @@ describe('S2 B6 R6 discriminating defects', () => {
     if (governance.ok === true) {
       assert.equal(
         governance.governanceRevision,
-        'OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202',
+        'OPS_PILOT_001_S2_B6_R9_PR355_MINIMUM_TWO_PATH_PROOF_CORRECTION_GOVERNANCE_20261202',
       );
     } else {
       assert.equal(
@@ -3363,7 +3364,7 @@ describe('T-F02 Rule01 exact pins', () => {
     assert.equal(
       gov.governanceRevision,
       gov.ok === true
-        ? 'OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202'
+        ? 'OPS_PILOT_001_S2_B6_R9_PR355_MINIMUM_TWO_PATH_PROOF_CORRECTION_GOVERNANCE_20261202'
         : 'OPS_PILOT_001_S2_B6_R9_CONSOLIDATED_EIGHT_PATH_REMEDIATION_20261201',
     );
   });
@@ -3438,24 +3439,40 @@ describe('T-F01-B runner retention and T-F02 active governance', () => {
     const localRule = readFileSync(new URL('../../.cursor/rules/titangold-current-active-work.mdc', import.meta.url), 'utf8');
     const localHasConsolidated = localRule.includes('**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_R9_CONSOLIDATED_EIGHT_PATH_REMEDIATION_20261201**');
     const localHasExactFour = localRule.includes('**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202**');
-    assert.equal(localHasConsolidated || localHasExactFour, true);
+    const localHasMinimumTwoPath = localRule.includes('**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_R9_PR355_MINIMUM_TWO_PATH_PROOF_CORRECTION_GOVERNANCE_20261202**');
+    assert.equal(localHasConsolidated || localHasExactFour || localHasMinimumTwoPath, true);
     const { execFileSync } = await import('node:child_process');
     const { existsSync } = await import('node:fs');
     const canonical = resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync);
-    const activeLine = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202**';
+    const activeLine = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_R9_PR355_MINIMUM_TWO_PATH_PROOF_CORRECTION_GOVERNANCE_20261202**';
+    const EXPECTED_CANONICAL_RULE02_RAW_SHA256 = '203177fc37693a752c1a9b78839298991f721f2c8424771ef747087a5baadcbd';
+    const EXPECTED_CANONICAL_RULE02_GIT_BLOB = 'aca92769d632e473df1094679ae0ab9d5567a6e4';
+    const canonRaw = createHash('sha256').update(canonical, 'utf8').digest('hex');
+    const canonBlob = gitBlobSha40FromText(canonical);
+    assert.equal(canonRaw, EXPECTED_CANONICAL_RULE02_RAW_SHA256);
+    assert.equal(canonBlob, EXPECTED_CANONICAL_RULE02_GIT_BLOB);
     assert.equal(canonical.includes(activeLine), true);
     assert.equal(verifier.B6_GOVERNANCE_TEXT_EVALUATOR_AUTHORITATIVE, false);
+    // VERIFIED_NEW_CANONICAL_RULE02 fixture: independent digest pins above; expect positive eval.
     const helper = verifier.evaluateB6ActiveGovernanceText(canonical);
     assert.equal(helper.authoritative, false);
     assert.equal(helper.ok, true);
-    assert.equal(helper.governanceRevision, 'OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202');
+    assert.equal(helper.governanceRevision, 'OPS_PILOT_001_S2_B6_R9_PR355_MINIMUM_TWO_PATH_PROOF_CORRECTION_GOVERNANCE_20261202');
+    // Context expectations from independently validated LOCAL Rule02 bytes (not evaluator circularity).
     const governance = verifier.readActualB6Rule02Governance();
-  if (governance.ok !== true) {
-    assert.ok(governance.reasons && governance.reasons.includes('STALE_ACTIVE_GOVERNANCE_REVISION'));
-    assert.equal(governance.governanceRevision, 'OPS_PILOT_001_S2_B6_R9_CONSOLIDATED_EIGHT_PATH_REMEDIATION_20261201');
-  } else {
-    assert.equal(governance.governanceRevision, 'OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202');
-  }
+    const BRANCH_RAW = '7d27bddd575facb51ff0f553c08df82047b1ffe13f8603a3487b17829faa8fad';
+    const BRANCH_BLOB = '20592c539fdca9d0114fed22495e12e8241e389e';
+    const BRANCH_REV = 'OPS_PILOT_001_S2_B6_R9_CONSOLIDATED_EIGHT_PATH_REMEDIATION_20261201';
+    if (governance.digest === BRANCH_RAW && governance.blob === BRANCH_BLOB) {
+      assert.equal(governance.ok, false);
+      assert.ok(governance.reasons && governance.reasons.includes('STALE_ACTIVE_GOVERNANCE_REVISION'));
+      assert.equal(governance.governanceRevision, BRANCH_REV);
+    } else if (governance.digest === EXPECTED_CANONICAL_RULE02_RAW_SHA256 && governance.blob === EXPECTED_CANONICAL_RULE02_GIT_BLOB) {
+      assert.equal(governance.ok, true);
+      assert.equal(governance.governanceRevision, 'OPS_PILOT_001_S2_B6_R9_PR355_MINIMUM_TWO_PATH_PROOF_CORRECTION_GOVERNANCE_20261202');
+    } else {
+      assert.fail(`UNKNOWN_OR_MODIFIED_LOCAL_RULE02 digest=${governance.digest} blob=${governance.blob}`);
+    }
     assert.equal(governance.source, 'CANONICAL_RULE02_FILE');
     assert.equal(governance.gateProgramId, 'TECP-OPS-PILOT-001-CONTROLLED-ONE-TO-FIVE-CURSOR');
     assert.equal(governance.remediationContext, 'TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY');
@@ -3541,24 +3558,50 @@ describe('T-F01-B runner retention and T-F02 active governance', () => {
     assert.equal(/function readActualB6Rule01Governance\(/.test(reader), true);
     assert.equal(reader.includes('expectation'), false);
     const freshAt = source.indexOf('const freshRule01 = readActualB6Rule01Governance();');
-    const consumeAt = source.indexOf('replay.consumeAtomic', freshAt);
-    assert.ok(freshAt > 0 && consumeAt > freshAt);
-    assert.equal(source.slice(freshAt, consumeAt).includes('consumed: false'), true);
-    assert.equal(source.slice(freshAt, consumeAt).includes('consumeAttempted: false'), true);
+    const sharedAt = source.indexOf('runFinalRule01GuardAndContinuation(freshRule01', freshAt);
+    assert.ok(freshAt > 0 && sharedAt > freshAt);
+    const afterFresh = source.slice(freshAt, sharedAt + 1400);
+    assert.equal(afterFresh.includes('runFinalRule01GuardAndContinuation(freshRule01'), true);
+    assert.equal(afterFresh.includes('replay.consumeAtomic'), true);
+    assert.equal(afterFresh.includes('consumed: false'), true);
+    assert.equal(afterFresh.includes('consumeAttempted: false'), true);
     assert.equal(source.includes('text.includes(revisionMarker)'), false);
     assert.equal(source.includes('parseRule02'), true);
   });
 });
 
 
+function gitBlobSha40FromText(text) {
+  const body = Buffer.from(String(text), 'utf8');
+  const header = Buffer.from(`blob ${body.length}\0`, 'utf8');
+  return createHash('sha1').update(header).update(body).digest('hex');
+}
+
+function assertCanonicalRule02FixtureBytes(text) {
+  if (typeof text !== 'string') {
+    throw new Error('TRUSTED_RULE02_FIXTURE_REJECTED_NON_STRING');
+  }
+  const raw = createHash('sha256').update(text, 'utf8').digest('hex');
+  const blob = gitBlobSha40FromText(text);
+  if (raw !== '203177fc37693a752c1a9b78839298991f721f2c8424771ef747087a5baadcbd' || blob !== 'aca92769d632e473df1094679ae0ab9d5567a6e4') {
+    const err = new Error('TRUSTED_RULE02_FIXTURE_DIGEST_MISMATCH');
+    err.code = 'TRUSTED_RULE02_FIXTURE_DIGEST_MISMATCH';
+    err.rawSha256 = raw;
+    err.gitBlob = blob;
+    throw err;
+  }
+  return text;
+}
+
 function resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync) {
+  const candidates = [];
   const envPath = process.env.TITANGOLD_TRUSTED_RULE02;
   if (typeof envPath === 'string' && envPath.length > 0 && existsSync(envPath)) {
-    return readFileSync(envPath, 'utf8');
+    candidates.push(readFileSync(envPath, 'utf8'));
   }
   const trustedRefs = [
-    'e364cba703cf274ca58f6e867db0b5d9391a1252',
-    'e364cba7',
+    '4f5035859557c996adb8fcdd3b0898ed962b963b',
+    '4f503585',
   ];
   for (const ref of trustedRefs) {
     try {
@@ -3567,15 +3610,11 @@ function resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync)
         ['show', `${ref}:.cursor/rules/titangold-current-active-work.mdc`],
         { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
       );
-      if (typeof text === 'string' && text.includes('EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE')) {
-        return text;
-      }
+      if (typeof text === 'string') candidates.push(text);
     } catch {
       // try next ref
     }
   }
-  // No machine-specific absolute Lab path. Prefer env, then git object, then
-  // sibling relative file when present in a verified diagnostic tree.
   const relativeCandidates = [
     new URL('../../.cursor/rules/titangold-current-active-work.mdc', import.meta.url),
   ];
@@ -3583,23 +3622,26 @@ function resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync)
     try {
       const candidatePath = u.pathname;
       if (existsSync(candidatePath)) {
-        const text = readFileSync(candidatePath, 'utf8');
-        if (text.includes('EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE')
-          || text.includes('PR355_FOLLOW_ON_CORRECTIVE_GOVERNANCE')
-          || text.includes('CONSOLIDATED_EIGHT_PATH_REMEDIATION')) {
-          return text;
-        }
+        candidates.push(readFileSync(candidatePath, 'utf8'));
       }
     } catch {
       // continue
     }
   }
+  for (const text of candidates) {
+    try {
+      return assertCanonicalRule02FixtureBytes(text);
+    } catch {
+      // reject non-canonical bytes even if revision substring remains
+    }
+  }
   throw new Error('TRUSTED_RULE02_FIXTURE_UNAVAILABLE');
 }
 
-describe('PR355 exact four-path terminal corrective discriminators', () => {
-  const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202**';
-  const REVISION = 'OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202';
+
+describe('PR355 minimum two-path proof-correction discriminators', () => {
+  const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_R9_PR355_MINIMUM_TWO_PATH_PROOF_CORRECTION_GOVERNANCE_20261202**';
+  const REVISION = 'OPS_PILOT_001_S2_B6_R9_PR355_MINIMUM_TWO_PATH_PROOF_CORRECTION_GOVERNANCE_20261202';
   const REM_LINE = '**TECP_OPS_PILOT_001_S2_B6_R9_REMEDIATION_SUB_SLICE_ID = TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY**';
   const REM_VALUE = 'TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY';
 
@@ -3632,7 +3674,7 @@ describe('PR355 exact four-path terminal corrective discriminators', () => {
     const allow = verifier.evaluateB6ActiveGovernanceText(canonical);
     assert.equal(allow.ok, true);
     assert.equal(allow.authoritative, false);
-    assert.equal(allow.governanceRevision, REVISION);
+    assert.equal(allow.governanceRevision, REVISION); // F-synced OPS_PILOT_001_S2_B6_R9_PR355_MINIMUM_TWO_PATH_PROOF_CORRECTION_GOVERNANCE_20261202
 
     const forms = [
       ['plain', `GOVERNANCE_REVISION = ${REVISION}`],
@@ -3828,59 +3870,165 @@ describe('PR355 exact four-path terminal corrective discriminators', () => {
     // Positive latched restoration remains a separate live proof. Offline tests do not mint authenticLatch.
   });
 
-  it('proves final Rule01 failure does not call atomic consume', async () => {
+  it('proves shared Rule01 guard inert FAIL=0 PASS=1 and Snapshot qualifier denials', async () => {
     const { readFileSync } = await import('node:fs');
+    const { execFileSync } = await import('node:child_process');
+    const { existsSync } = await import('node:fs');
     const verifier = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
-    let calls = 0;
+    let realConsumeCalls = 0;
     const replay = {
       consumeAtomic() {
-        calls += 1;
+        realConsumeCalls += 1;
         return { ok: true, outcome: 'CLAIM_CONSUMED_SUCCESSFULLY' };
       },
     };
     const mismatch = verifier.assertRule01ExactPins(Buffer.from('fixture-rule01-bytes-not-canonical!!'));
     assert.equal(mismatch.ok, false);
-    const refused = verifier.evaluateFinalRule01BeforeConsume(replay, mismatch);
+    let failProbe = 0;
+    const refused = verifier.evaluateFinalRule01BeforeConsume(replay, mismatch, () => { failProbe += 1; });
     assert.equal(refused.finalRule01Validation, 'FAIL');
     assert.equal(refused.consumed, false);
     assert.equal(refused.consumeAttempted, false);
     assert.equal(refused.atomicConsumeCallCount, 0);
+    assert.equal(refused.actualInertContinuationCalls, 0);
+    assert.equal(failProbe, 0);
     assert.equal(refused.grantsConsumeAuthority, false);
-    assert.equal(calls, 0);
-    const unread = verifier.evaluateFinalRule01BeforeConsume(replay, { ok: false, reasons: ['RULE01_UNREADABLE'] });
+    assert.equal(realConsumeCalls, 0);
+
+    const unread = verifier.evaluateFinalRule01BeforeConsume(replay, { ok: false, reasons: ['RULE01_UNREADABLE'] }, () => { failProbe += 1; });
     assert.equal(unread.finalRule01Validation, 'FAIL');
-    assert.ok(unread.reasons.includes('RULE01_UNREADABLE'));
-    assert.equal(unread.consumed, false);
-    assert.equal(unread.consumeAttempted, false);
-    assert.equal(unread.atomicConsumeCallCount, 0);
-    assert.equal(calls, 0);
+    assert.equal(unread.actualInertContinuationCalls, 0);
+    assert.equal(failProbe, 0);
+    assert.equal(realConsumeCalls, 0);
+
+    let passProbe = 0;
     const attackerHashes = verifier.evaluateFinalRule01BeforeConsume(replay, {
       ok: true,
       expectedSha256: 'ab'.repeat(32),
       expectedGitBlob: 'a'.repeat(40),
-    });
+    }, () => { passProbe += 1; });
     assert.equal(attackerHashes.finalRule01Validation, 'PASS');
     assert.equal(attackerHashes.grantsConsumeAuthority, false);
     assert.equal(attackerHashes.atomicConsumeCallCount, 1);
+    assert.equal(attackerHashes.actualInertContinuationCalls, 1);
+    assert.equal(passProbe, 1);
     assert.equal(attackerHashes.consumed, false);
-    assert.equal(calls, 0);
+    assert.equal(attackerHashes.consumeAttempted, false);
+    assert.equal(realConsumeCalls, 0);
 
     const source = readFileSync(new URL('../scripts/s2Tier3OwnerCapabilityVerifier.js', import.meta.url), 'utf8');
+    assert.equal(source.includes('function runFinalRule01GuardAndContinuation'), true);
+    assert.equal(source.includes('atomicConsumeCallCount: failed ? 0 : 1'), false);
     const freshAt = source.indexOf('const freshRule01 = readActualB6Rule01Governance();');
-    const consumeAt = source.indexOf('replay.consumeAtomic', freshAt);
-    const between = source.slice(freshAt, consumeAt);
-    assert.ok(freshAt > 0 && consumeAt > freshAt);
-    assert.equal(between.includes('evaluateFinalRule01BeforeConsume(replay, freshRule01)'), true);
-    assert.equal(between.includes('consumed: false'), true);
-    assert.equal(between.includes('consumeAttempted: false'), true);
-    assert.equal(between.includes('atomicConsumeCallCount: 0'), true);
-    assert.equal(between.includes('expectedSha'), false);
+    const sharedAt = source.indexOf('runFinalRule01GuardAndContinuation(freshRule01', freshAt);
+    assert.ok(freshAt > 0 && sharedAt > freshAt);
+    const between = source.slice(freshAt, sharedAt + 160);
+    assert.equal(between.includes('runFinalRule01GuardAndContinuation(freshRule01'), true);
+    assert.equal(between.includes('replay.consumeAtomic'), true);
     const gate = source.slice(
       source.indexOf('export function evaluateFinalRule01BeforeConsume'),
       source.indexOf('export function evaluateB6ActiveGovernanceText'),
     );
     assert.equal(gate.includes('consumeAtomic'), false);
+    assert.equal(gate.includes('runFinalRule01GuardAndContinuation'), true);
     assert.equal(gate.includes('grantsConsumeAuthority: false'), true);
-    // Remaining TOCTOU: Rule01 can change after readActualB6Rule01Governance and before consumeAtomic.
+    assert.equal(gate.includes('actualInertContinuationCalls'), true);
+
+    // Finding E fixture rejection discriminators
+    const canonical = resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync);
+    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), '203177fc37693a752c1a9b78839298991f721f2c8424771ef747087a5baadcbd');
+    assert.equal(gitBlobSha40FromText(canonical), 'aca92769d632e473df1094679ae0ab9d5567a6e4');
+    const oneByte = `${canonical}x`;
+    let rejected = false;
+    try {
+      assertCanonicalRule02FixtureBytes(oneByte);
+    } catch {
+      rejected = true;
+    }
+    assert.equal(rejected, true);
+    const revisionMarker = 'OPS_PILOT_001_S2_B6_R9_PR355_MINIMUM_TWO_PATH_PROOF_CORRECTION_GOVERNANCE_20261202';
+    assert.equal(canonical.includes(revisionMarker), true);
+    // Keep revision substring; alter one leading byte so digest/blob diverge.
+    const altered = `X${canonical.slice(1)}`;
+    assert.equal(altered.includes(revisionMarker), true);
+    let rejected2 = false;
+    try {
+      assertCanonicalRule02FixtureBytes(altered);
+    } catch {
+      rejected2 = true;
+    }
+    assert.equal(rejected2, true);
+    // Old governance bytes must not pass as canonical positive fixture.
+    let rejectedOld = false;
+    try {
+      assertCanonicalRule02FixtureBytes(canonical.replace('OPS_PILOT_001_S2_B6_R9_PR355_MINIMUM_TWO_PATH_PROOF_CORRECTION_GOVERNANCE_20261202', 'OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202'));
+    } catch {
+      rejectedOld = true;
+    }
+    assert.equal(rejectedOld, true);
+
+    // Finding A: Snapshot CLOSEOUT/SUPERSEDED qualifiers must not escape cardinality checks
+    const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_R9_PR355_MINIMUM_TWO_PATH_PROOF_CORRECTION_GOVERNANCE_20261202**';
+    const REVISION = 'OPS_PILOT_001_S2_B6_R9_PR355_MINIMUM_TWO_PATH_PROOF_CORRECTION_GOVERNANCE_20261202';
+    function withSnapshotTitle(src, title) {
+      return src.replace(/^## Canonical Project Progress Snapshot.*$/m, `## ${title}`);
+    }
+    function insertAfterHeading(src, headingRegex, insertLine) {
+      const lines = src.split(/\r?\n/);
+      let idx = -1;
+      for (let i = 0; i < lines.length; i += 1) {
+        if (headingRegex.test(lines[i])) { idx = i; break; }
+      }
+      if (idx < 0) throw new Error('HEADING_NOT_FOUND');
+      let at = idx + 1;
+      while (at < lines.length && lines[at].trim() === '') at += 1;
+      lines.splice(at, 0, insertLine);
+      return lines.join('\n');
+    }
+    const closeoutDupRev = insertAfterHeading(
+      withSnapshotTitle(canonical, 'Canonical Project Progress Snapshot — CLOSEOUT'),
+      /^## Canonical Project Progress Snapshot — CLOSEOUT/,
+      `GOVERNANCE_REVISION = ${REVISION}`,
+    );
+    const closeoutDupRevResult = verifier.evaluateB6ActiveGovernanceText(closeoutDupRev);
+    assert.equal(closeoutDupRevResult.ok, false, 'SNAPSHOT_CLOSEOUT_QUALIFIER_WITH_DUPLICATE_REVISION');
+    assert.ok(
+      closeoutDupRevResult.reasons.includes('REPEATED_ACTIVE_GOVERNANCE_REVISION')
+      || closeoutDupRevResult.reasons.includes('CONTRADICTORY_ACTIVE_AUTHORITY'),
+    );
+
+    const supersededDupRev = insertAfterHeading(
+      withSnapshotTitle(canonical, 'Canonical Project Progress Snapshot — SUPERSEDED AS ACTIVE AUTHORITY'),
+      /^## Canonical Project Progress Snapshot — SUPERSEDED AS ACTIVE AUTHORITY/,
+      `GOVERNANCE_REVISION = ${REVISION}`,
+    );
+    assert.equal(
+      verifier.evaluateB6ActiveGovernanceText(supersededDupRev).ok,
+      false,
+      'SNAPSHOT_SUPERSEDED_QUALIFIER_WITH_DUPLICATE_REVISION',
+    );
+
+    const closeoutDupRem = insertAfterHeading(
+      withSnapshotTitle(canonical, 'Canonical Project Progress Snapshot — CLOSEOUT'),
+      /^## Canonical Project Progress Snapshot — CLOSEOUT/,
+      'TECP_OPS_PILOT_001_S2_B6_R9_REMEDIATION_SUB_SLICE_ID = TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY',
+    );
+    assert.equal(
+      verifier.evaluateB6ActiveGovernanceText(closeoutDupRem).ok,
+      false,
+      'SNAPSHOT_CLOSEOUT_QUALIFIER_WITH_DUPLICATE_REMEDIATION',
+    );
+
+    const supersededDupRem = insertAfterHeading(
+      withSnapshotTitle(canonical, 'Canonical Project Progress Snapshot — SUPERSEDED AS ACTIVE AUTHORITY'),
+      /^## Canonical Project Progress Snapshot — SUPERSEDED AS ACTIVE AUTHORITY/,
+      'TECP_OPS_PILOT_001_S2_B6_R9_REMEDIATION_SUB_SLICE_ID = TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY',
+    );
+    assert.equal(
+      verifier.evaluateB6ActiveGovernanceText(supersededDupRem).ok,
+      false,
+      'SNAPSHOT_SUPERSEDED_QUALIFIER_WITH_DUPLICATE_REMEDIATION',
+    );
   });
+
 });

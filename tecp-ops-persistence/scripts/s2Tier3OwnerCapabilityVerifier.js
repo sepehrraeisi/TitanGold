@@ -685,12 +685,32 @@ export function verifyS2Tier3OwnerCapabilityArtifact(token, expectation = {}, de
   }
   // Durable atomic consume only after the B6 chain above, or for legacy purposes.
   if (hasAtomicConsume) {
+    let claim;
     if (claims.purpose === S2_OWNER_CAPABILITY_PURPOSE_B6) {
       const freshRule01 = readActualB6Rule01Governance();
-      const rule01Gate = evaluateFinalRule01BeforeConsume(replay, freshRule01);
-      // Remaining TOCTOU: Rule01 can change after this read and before consumeAtomic.
+      // Remaining TOCTOU: Rule01 can change after this read and before the shared-guard continuation consumeAtomic.
       // This guard does not accept caller hashes or a reader override.
-      if (rule01Gate.finalRule01Validation !== 'PASS' || freshRule01.ok !== true || rule01Gate.grantsConsumeAuthority !== false) {
+      let rule01Gate;
+      try {
+        rule01Gate = runFinalRule01GuardAndContinuation(freshRule01, () => replay.consumeAtomic(claims.jti, {
+          suitePath: claims.suitePath,
+          repositoryId: claims.repositoryId,
+          pinnedMainSha: claims.pinnedMainSha,
+          kid: claims.kid,
+          purpose: claims.purpose,
+        }));
+      } catch (err) {
+        return deny(S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_REPLAY_STORAGE, [
+          publicJtiReason(claims.jti),
+          'DURABLE_ATOMIC_CLAIM_THREW',
+        ]);
+      }
+      if (
+        rule01Gate.failed
+        || rule01Gate.finalRule01Validation !== 'PASS'
+        || freshRule01.ok !== true
+        || rule01Gate.continuationInvocations !== 1
+      ) {
         return deny(
           S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_LIVE_SPAWN_INELIGIBLE,
           rule01Gate.reasons || freshRule01.reasons || ['RULE01_UNREADABLE', 'ZERO_CONSUME'],
@@ -699,26 +719,27 @@ export function verifyS2Tier3OwnerCapabilityArtifact(token, expectation = {}, de
             authorizesSql: false,
             consumed: false,
             consumeAttempted: false,
-            atomicConsumeCallCount: 0,
+            atomicConsumeCallCount: rule01Gate.continuationInvocations || 0,
             finalRule01Validation: 'FAIL',
           },
         );
       }
-    }
-    let claim;
-    try {
-      claim = replay.consumeAtomic(claims.jti, {
-        suitePath: claims.suitePath,
-        repositoryId: claims.repositoryId,
-        pinnedMainSha: claims.pinnedMainSha,
-        kid: claims.kid,
-        purpose: claims.purpose,
-      });
-    } catch (err) {
-      return deny(S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_REPLAY_STORAGE, [
-        publicJtiReason(claims.jti),
-        'DURABLE_ATOMIC_CLAIM_THREW',
-      ]);
+      claim = rule01Gate.continuationResult;
+    } else {
+      try {
+        claim = replay.consumeAtomic(claims.jti, {
+          suitePath: claims.suitePath,
+          repositoryId: claims.repositoryId,
+          pinnedMainSha: claims.pinnedMainSha,
+          kid: claims.kid,
+          purpose: claims.purpose,
+        });
+      } catch (err) {
+        return deny(S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_REPLAY_STORAGE, [
+          publicJtiReason(claims.jti),
+          'DURABLE_ATOMIC_CLAIM_THREW',
+        ]);
+      }
     }
     if (!claim || typeof claim !== 'object') {
       return deny(S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_REPLAY_STORAGE, [
@@ -1084,7 +1105,7 @@ export function runS2Tier3OwnerCapabilityVerifierCli(argv = process.argv, deps =
 
 
 const B6_RULE02_ELIGIBILITY_NO = '**TECP_OPS_PILOT_001_S2_B6_LIVE_ELIGIBILITY = NO**';
-export const B6_CANONICAL_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202';
+export const B6_CANONICAL_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_R9_PR355_MINIMUM_TWO_PATH_PROOF_CORRECTION_GOVERNANCE_20261202';
 const B6_CANONICAL_GATE_PROGRAM_ID = 'TECP-OPS-PILOT-001-CONTROLLED-ONE-TO-FIVE-CURSOR';
 const B6_CANONICAL_REMEDIATION_CONTEXT = 'TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY';
 export const B6_GOVERNANCE_TEXT_EVALUATOR_AUTHORITATIVE = false;
@@ -1224,9 +1245,11 @@ function splitMirroredGovernanceSections(text) {
 }
 
 function isMirroredAuthoritativeRegion(flags) {
-  if (!flags || flags.historical || flags.superseded || flags.closeout) return false;
+  if (!flags || flags.historical) return false;
+  // Parser-authoritative Snapshot remains selected by flags.snapshot even with CLOSEOUT/SUPERSEDED.
   if (flags.snapshot) return true;
   if (flags.nextGate) return true;
+  // AWP matches frozen isActiveAwp: closeout/superseded remain excluded.
   return flags.awp && !flags.historical && !flags.superseded && !flags.closeout;
 }
 
@@ -1324,8 +1347,7 @@ function parserFailureReason(code) {
  * Caller-supplied expected hashes on the observation are ignored.
  * Remaining TOCTOU is the window between that read and consumeAtomic.
  */
-export function evaluateFinalRule01BeforeConsume(replay, observation) {
-  void replay;
+function runFinalRule01GuardAndContinuation(observation, continuation) {
   const failed = !observation || observation.ok !== true;
   const reasons = failed
     ? Object.freeze([
@@ -1334,16 +1356,53 @@ export function evaluateFinalRule01BeforeConsume(replay, observation) {
         : ['RULE01_UNREADABLE']),
     ])
     : undefined;
+  if (failed) {
+    return Object.freeze({
+      failed: true,
+      finalRule01Validation: 'FAIL',
+      reasons,
+      continuationInvocations: 0,
+      continuationResult: undefined,
+    });
+  }
+  if (typeof continuation !== 'function') {
+    throw new TypeError('FINAL_RULE01_CONTINUATION_REQUIRED');
+  }
+  const continuationResult = continuation();
+  return Object.freeze({
+    failed: false,
+    finalRule01Validation: 'PASS',
+    reasons: undefined,
+    continuationInvocations: 1,
+    continuationResult,
+  });
+}
+
+export function evaluateFinalRule01BeforeConsume(replay, observation, inertProbe) {
+  void replay;
+  let actualInertContinuationCalls = 0;
+  const flow = runFinalRule01GuardAndContinuation(observation, () => {
+    actualInertContinuationCalls += 1;
+    if (typeof inertProbe === 'function') {
+      inertProbe({ kind: 'INERT_FINAL_RULE01_CONTINUATION' });
+    }
+    return Object.freeze({ diagnosticInert: true });
+  });
+  if (flow.continuationInvocations !== actualInertContinuationCalls) {
+    throw new Error('INERT_CONTINUATION_COUNTER_MISMATCH');
+  }
   return Object.freeze({
     authoritative: false,
     grantsConsumeAuthority: false,
-    finalRule01Validation: failed ? 'FAIL' : 'PASS',
+    finalRule01Validation: flow.finalRule01Validation,
     consumed: false,
     consumeAttempted: false,
-    atomicConsumeCallCount: failed ? 0 : 1,
-    reasons,
+    atomicConsumeCallCount: actualInertContinuationCalls,
+    actualInertContinuationCalls,
+    reasons: flow.reasons,
   });
 }
+
 
 export function evaluateB6ActiveGovernanceText(ruleText) {
   const reasons = [];
