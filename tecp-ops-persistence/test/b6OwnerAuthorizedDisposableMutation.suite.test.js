@@ -613,3 +613,122 @@ describe('S2 B6 R9 REQA security corrections', () => {
 });
 
 export { assertB6R8OfflineDiscriminators } from '../src/b6OwnerAuthorizedDisposableMutationRuntime.js';
+
+describe('T-F01 runtime trusted projector', () => {
+  it('denies arbitrary/cloned/TEST_ONLY objects and offline structural aggregates', async () => {
+    const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
+    assert.equal(typeof runtime.projectTrustedLatchedAggregateEvidence, 'function');
+    const arbitrary = runtime.projectTrustedLatchedAggregateEvidence({ authenticLiveAcceptance: true, acceptanceClass: 'AUTHENTIC_LIVE_ACCEPTANCE' });
+    assert.equal(arbitrary.authenticLiveAcceptance, false);
+    const lookalike = { authenticLiveAcceptance: true, acceptanceClass: 'AUTHENTIC_LIVE_ACCEPTANCE', accepted: true };
+    const cloned = runtime.projectTrustedLatchedAggregateEvidence(Object.assign({}, lookalike));
+    assert.equal(cloned.authenticLiveAcceptance, false);
+    const testOnly = runtime.projectTrustedLatchedAggregateEvidence({ ...lookalike, testOnly: true });
+    assert.equal(testOnly.authenticLiveAcceptance, false);
+    const structural = runtime.finalizeB6AuthenticAggregate(
+      { acceptanceClass: 'SQL_PHASE_ACCEPTANCE', ok: true, cases: {}, testOnly: true },
+      { acceptanceKind: 'LIFECYCLE_ACCEPTANCE', ok: true, clientEndValidated: true, stopValidated: true, cleanupValidated: true, source: 'LIFECYCLE_OWNER' },
+    );
+    const projected = runtime.projectTrustedLatchedAggregateEvidence(structural?.aggregate);
+    assert.equal(projected.authenticLiveAcceptance, false);
+    assert.equal(runtime.isAuthenticLiveB6Acceptance(structural), false);
+    assert.equal(runtime.isAuthenticLiveB6Acceptance(structural?.aggregate), false);
+  });
+
+  it('sanitizer does not import runtime (acyclic)', async () => {
+    const fs = await import('node:fs');
+    const text = fs.readFileSync(new URL('../src/sanitizedOperationalEvidence.js', import.meta.url), 'utf8');
+    assert.equal(/b6OwnerAuthorizedDisposableMutationRuntime/.test(text), false);
+  });
+});
+
+describe('T-F01-B trusted evidence binding', () => {
+  it('rejects caller booleans, clones, wrappers, sidecars, and mismatched bindings', async () => {
+    const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
+    const harness = await import('../src/disposableOpsPilotDbHarness.js');
+    assert.equal(harness.OPS_PILOT_B6_LIVE_ELIGIBILITY, false);
+    assert.equal(typeof runtime.notePrivateProducerEvidence, 'undefined');
+    const sha = 'ab'.repeat(32);
+    const lookalike = {
+      accepted: true,
+      authenticLiveAcceptance: true,
+      acceptanceClass: 'AUTHENTIC_LIVE_ACCEPTANCE',
+      liveExecuted: true,
+      sqlProven: true,
+      testOnly: false,
+    };
+    const caller = runtime.projectTrustedLatchedAggregateEvidence(lookalike, {
+      attemptId: 'attempt-a',
+      sessionRef: 'session-a',
+      operationPlanSha256: sha,
+      authenticLiveAcceptance: true,
+    });
+    assert.equal(caller.authenticLiveAcceptance, false);
+    assert.equal(caller.liveExecuted, false);
+    assert.equal(caller.sqlProven, false);
+    assert.equal(JSON.stringify(caller).includes('AUTHENTIC_LIVE_ACCEPTANCE'), false);
+    const cloned = runtime.projectTrustedLatchedAggregateEvidence({ ...lookalike });
+    assert.equal(cloned.authenticLiveAcceptance, false);
+    const wrapper = { aggregate: lookalike, authenticLiveAcceptance: true };
+    assert.equal(runtime.projectTrustedLatchedAggregateEvidence(wrapper).authenticLiveAcceptance, false);
+    assert.equal(runtime.isAuthenticLiveB6Acceptance(wrapper), false);
+    const sidecar = {
+      evidence: lookalike,
+      binding: { attemptId: 'attempt-a', sessionRef: 'session-a', operationPlanSha256: sha },
+      authenticLiveAcceptance: true,
+    };
+    assert.equal(runtime.projectTrustedLatchedAggregateEvidence(sidecar, sidecar.binding).authenticLiveAcceptance, false);
+    const testOnly = runtime.projectTrustedLatchedAggregateEvidence({ ...lookalike, testOnly: true });
+    assert.equal(testOnly.authenticLiveAcceptance, false);
+    assert.equal(testOnly.testOnly, true);
+    const structural = runtime.finalizeB6AuthenticAggregate(
+      { acceptanceClass: 'SQL_PHASE_ACCEPTANCE', ok: true, cases: {}, testOnly: true, attemptId: 'a', sessionRef: 'b', operationPlanSha256: sha },
+      { acceptanceKind: 'LIFECYCLE_ACCEPTANCE', ok: true, clientEndValidated: true, stopValidated: true, cleanupValidated: true, source: 'LIFECYCLE_OWNER', attemptId: 'a', sessionRef: 'b', operationPlanSha256: sha },
+    );
+    assert.equal(runtime.isAuthenticLiveB6Acceptance(structural), false);
+    assert.equal(runtime.isAuthenticLiveB6Acceptance(structural && structural.aggregate), false);
+    assert.equal(runtime.projectTrustedLatchedAggregateEvidence(structural && structural.aggregate, {
+      attemptId: 'transplant',
+      sessionRef: 'other',
+      operationPlanSha256: 'cd'.repeat(32),
+    }).authenticLiveAcceptance, false);
+  });
+});
+
+describe('PR355 independent execution binding negatives', () => {
+  it('denies missing, mismatched, copied, and test-only bindings without granting authenticity', async () => {
+    const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
+    const sha = 'ef'.repeat(32);
+    const previous = { attemptId: 'ATTEMPT_PREV', sessionRef: sha, operationPlanSha256: 'ab'.repeat(32) };
+    const different = { attemptId: 'ATTEMPT_NEXT', sessionRef: sha, operationPlanSha256: 'ab'.repeat(32) };
+    const wrongSession = { ...previous, sessionRef: 'cd'.repeat(32) };
+    const wrongPlan = { ...previous, operationPlanSha256: '12'.repeat(32) };
+    assert.equal(runtime.EXECUTION_BINDING_COMPARATOR_AUTHORITATIVE, false);
+    assert.equal(runtime.compareIndependentExecutionBinding(previous, different).decision, 'MISMATCH');
+    assert.equal(runtime.compareIndependentExecutionBinding(previous, wrongSession).decision, 'MISMATCH');
+    assert.equal(runtime.compareIndependentExecutionBinding(previous, wrongPlan).decision, 'MISMATCH');
+    assert.equal(runtime.compareIndependentExecutionBinding(previous, previous).authenticLiveAcceptance, false);
+    assert.equal(runtime.compareIndependentExecutionBinding(previous, previous).grantsAuthenticity, false);
+    const unlatched = {
+      authenticLiveAcceptance: true,
+      acceptanceClass: 'AUTHENTIC_LIVE_ACCEPTANCE',
+      liveExecuted: true,
+      sqlProven: true,
+      attemptId: previous.attemptId,
+      sessionRef: previous.sessionRef,
+      operationPlanSha256: previous.operationPlanSha256,
+    };
+    assert.equal(runtime.projectTrustedLatchedAggregateEvidence(unlatched).authenticLiveAcceptance, false);
+    assert.equal(runtime.projectTrustedLatchedAggregateEvidence(unlatched, { attemptId: 'ONLY' }).authenticLiveAcceptance, false);
+    assert.equal(runtime.projectTrustedLatchedAggregateEvidence(unlatched, previous).authenticLiveAcceptance, false);
+    assert.equal(runtime.projectTrustedLatchedAggregateEvidence({ ...unlatched }, previous).authenticLiveAcceptance, false);
+    assert.equal(runtime.projectTrustedLatchedAggregateEvidence({ ...unlatched, testOnly: true }, previous).authenticLiveAcceptance, false);
+    assert.equal(runtime.projectTrustedLatchedAggregateEvidence({ evidence: unlatched }, previous).authenticLiveAcceptance, false);
+    const serialized = runtime.serializeTrustedLatchedAggregateEvidence(unlatched, previous);
+    assert.equal(serialized.includes('"authenticLiveAcceptance":false'), true);
+    assert.equal(serialized.includes('"liveExecuted":false'), true);
+    assert.equal(serialized.includes('"sqlProven":false'), true);
+    assert.equal(serialized.includes('"acceptanceClass":"NOT_EXECUTED"'), true);
+    assert.equal(serialized.includes('AUTHENTIC_LIVE_ACCEPTANCE'), false);
+  });
+});

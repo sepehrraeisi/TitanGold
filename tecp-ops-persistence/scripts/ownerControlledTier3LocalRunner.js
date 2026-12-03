@@ -63,6 +63,11 @@ import {
   sanitizeRunnerSuccessResult,
 } from '../src/sanitizedOperationalEvidence.js';
 import {
+  isAuthenticLiveB6Acceptance,
+  projectTrustedLatchedAggregateEvidence,
+  serializeTrustedLatchedAggregateEvidence,
+} from '../src/b6OwnerAuthorizedDisposableMutationRuntime.js';
+import {
   applyDisposableOpsPilotSchemaBootstrap,
 } from '../src/disposableOpsPilotSchemaBootstrap.js';
 import {
@@ -504,6 +509,45 @@ function evidenceEnvelope(parts = {}) {
   });
 }
 
+function routeInnerAggregate(route) {
+  if (!isPlainObject(route) || !isPlainObject(route.aggregate)) return null;
+  return isPlainObject(route.aggregate.aggregate) ? route.aggregate.aggregate : null;
+}
+
+/**
+ * Keep trusted evidence from the harness route itself.
+ * Request evidence, detached sidecars, and caller authenticLiveAcceptance are not inputs.
+ */
+export function retainTrustedB6RouteEvidence(b6Route, expectedCurrentExecutionBinding) {
+  const route = isPlainObject(b6Route) ? b6Route : {};
+  const inner = routeInnerAggregate(route);
+  // Independent invoke control-flow binding only. Route fields are not authority.
+  const trusted = projectTrustedLatchedAggregateEvidence(inner, expectedCurrentExecutionBinding);
+  const trustedSerialization = serializeTrustedLatchedAggregateEvidence(inner, expectedCurrentExecutionBinding);
+  const generic = sanitizeRunnerSuccessResult(isPlainObject(route.sanitized) ? route.sanitized : {
+    ok: false,
+    decision: route.decision || 'DENY',
+    reasons: route.reasons,
+    acceptanceClass: route.acceptanceClass,
+    authenticLiveAcceptance: false,
+  });
+  const authentic = trusted.authenticLiveAcceptance === true && isAuthenticLiveB6Acceptance(inner) === true;
+  return Object.freeze({
+    sanitized: authentic ? trusted : generic,
+    authenticLiveAcceptance: authentic,
+    acceptanceClass: authentic
+      ? trusted.acceptanceClass
+      : (generic.acceptanceClass || 'STRUCTURAL_CONTRACT_VALIDATION'),
+    attemptId: authentic ? trusted.attemptId : null,
+    sessionRef: authentic ? trusted.sessionRef : null,
+    operationPlanSha256: authentic ? trusted.operationPlanSha256 : null,
+    liveExecuted: authentic ? trusted.liveExecuted === true : false,
+    sqlProven: authentic ? trusted.sqlProven === true : false,
+    trustedSerialization,
+    trustedSerializationAuthoritative: false,
+  });
+}
+
 /**
  * Import-time side-effect attestation for offline QA.
  * Must remain all-zero unless this module is executed as a CLI entrypoint.
@@ -694,20 +738,67 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
         liveEligibility: false,
       };
     }
-    const { getAttachedGenuineB6Provenance } = await import('./s2Tier3OwnerCapabilityVerifier.js');
+    const {
+      getAttachedGenuineB6Provenance,
+      deriveB6ExecutionBindingFromConsumedProvenance,
+    } = await import('./s2Tier3OwnerCapabilityVerifier.js');
+    const { validateB6OperationPlan } = await import('../src/b6OperationPlan.js');
+    const admittedProvenance = getAttachedGenuineB6Provenance(preStartAuth.capabilityVerified);
+    const admittedPlan = request.plan || request.b6OperationPlan || null;
+    const validatedPlan = admittedPlan
+      ? validateB6OperationPlan(admittedPlan, { nowMs: Date.now() })
+      : null;
+    const expectedCurrentExecutionBinding = deriveB6ExecutionBindingFromConsumedProvenance(
+      admittedProvenance,
+      validatedPlan,
+    );
+    if (!expectedCurrentExecutionBinding) {
+      return {
+        ok: false,
+        allowed: false,
+        decision: OWNER_RUNNER_DECISIONS.DENY_LIVE_DB_GATE_CLOSED,
+        reasons: ['INCOMPLETE_B6_EXECUTION_BINDING'],
+        evidence: evidenceEnvelope({
+          failure: {
+            decision: OWNER_RUNNER_DECISIONS.DENY_LIVE_DB_GATE_CLOSED,
+            liveEligibility: false,
+          },
+          suite: {
+            suitePath: suiteCheck.suitePath,
+            purpose: 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1',
+          },
+        }),
+        postgresActions: 0,
+        dbActions: 0,
+        prepareInvocationCount: 0,
+        startInvocationCount: 0,
+        clientInvocationCount: 0,
+        liveEligibility: false,
+      };
+    }
     const b6Route = await runB6HarnessOwnedRoute({
       suitePath: suiteCheck.suitePath,
       purpose: b6PurposeHint || S2_OWNER_CAPABILITY_PURPOSE_B6,
-      provenance: getAttachedGenuineB6Provenance(preStartAuth.capabilityVerified),
-      plan: request.plan || request.b6OperationPlan || null,
+      provenance: admittedProvenance,
+      plan: admittedPlan,
       verifiedCapability: preStartAuth.capabilityVerified,
-      attemptId: request.attemptId || null,
     });
+    const retained = retainTrustedB6RouteEvidence(b6Route, expectedCurrentExecutionBinding);
     return {
       ok: b6Route.ok === true,
       allowed: b6Route.ok === true,
       decision: b6Route.decision,
       reasons: b6Route.reasons || [],
+      authenticLiveAcceptance: retained.authenticLiveAcceptance === true,
+      acceptanceClass: retained.acceptanceClass,
+      sanitized: retained.sanitized,
+      attemptId: retained.attemptId,
+      sessionRef: retained.sessionRef,
+      operationPlanSha256: retained.operationPlanSha256,
+      liveExecuted: retained.liveExecuted === true,
+      sqlProven: retained.sqlProven === true,
+      trustedSerialization: retained.trustedSerialization,
+      trustedSerializationAuthoritative: false,
       evidence: evidenceEnvelope({
         failure: b6Route.ok === true ? null : {
           decision: b6Route.decision || 'DENY',
