@@ -16,9 +16,11 @@ import {
   captureB6TerminalEvidenceSnapshot,
   getB6SessionIdentity,
   getB6SessionPlan,
+  getCommittedOperationalReplaySeedRecord,
   invalidateB6AuthorizedLabSession,
   isLiveB6AuthorizedLabSession,
   isNonAuthenticB6SessionSeam,
+  retainCommittedOperationalReplaySeedRecord,
   triggerB6SessionEmergencyStop,
   withB6AdmittedInFlight,
 } from './b6AuthorizedLabSession.js';
@@ -1147,6 +1149,340 @@ export async function releaseTaskClaimLeaseWithLifecycleTicket(session, request,
   return runLivePhase(session, request, 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT', ticket);
 }
 
+const REPLAY_TARGET_RULE = 'PROBE_TARGETS_IMMEDIATELY_PRECEDING_IN_SESSION_SEED';
+
+function callerReplayTarget(input) {
+  if (!isPlainObject(input)) return 'INPUT_REQUIRED';
+  const keys = [
+    'presentationId', 'presentationBinding', 'presentationIdCommitment',
+    'presentationBindingCommitment', 'replayTarget', 'seedRecord',
+    'seedPresentationId', 'commitment', 'replayTargetPresentationCommitment',
+    'observationDigest', 'contentSha256', 'sealHash', 'revokeKey', 'jtiSha256',
+    'capabilityId',
+  ];
+  for (const key of keys) {
+    if (input[key] != null) return `CALLER_${key.toUpperCase()}`;
+  }
+  return null;
+}
+
+function publicSeedCommitments(presentationId, binding) {
+  return Object.freeze({
+    presentationIdCommitment: sha256(presentationId),
+    presentationBindingCommitment: sha256(JSON.stringify(binding)),
+  });
+}
+
+export function selectB6RevokeKey(identity) {
+  if (!identity || typeof identity.jtiSha256 !== 'string' || identity.jtiSha256.length !== 64) {
+    return Object.freeze({ ok: false, key: null, reason: 'OUTER_JTI_REQUIRED' });
+  }
+  if (identity.capabilityId != null && identity.capabilityId === identity.jtiSha256) {
+    return Object.freeze({ ok: false, key: null, reason: 'CAPABILITY_ID_IS_NOT_REVOKE_KEY' });
+  }
+  return Object.freeze({ ok: true, key: identity.jtiSha256, reason: 'OUTER_JTI' });
+}
+
+function offlineBinding(request, action, plan) {
+  return Object.freeze({
+    principalId: request.principalId,
+    taskId: request.taskId,
+    action,
+    resourceType: RESOURCE_TYPE,
+    resourceKey: request.resourceId,
+    governanceRevision: plan.governanceRevision,
+    issuerId: 'TEST_ONLY',
+    audience: 'TEST_ONLY',
+  });
+}
+
+function structuralDeny(decision, reasons, extras = {}) {
+  return Object.freeze({
+    ok: false,
+    decision,
+    reasons: Object.freeze(reasons),
+    acceptanceClass: B6_ACCEPTANCE_STRUCTURAL,
+    authenticLiveAcceptance: false,
+    authenticMutationAuthority: false,
+    genuineDurableReplay: false,
+    revocationHonored: false,
+    stopHonored: extras.stopHonored === true,
+    testOnly: true,
+    seedRetained: false,
+    consumed: extras.consumed === true,
+    consumeCalls: Number.isSafeInteger(extras.consumeCalls) ? extras.consumeCalls : null,
+    transactionOutcome: extras.transactionOutcome || null,
+    terminalized: extras.terminalized === true,
+    evidence: evidenceFor({
+      ok: false,
+      decision,
+      reasons,
+      testOnly: true,
+      liveEligibility: false,
+    }),
+    result: null,
+    ...extras.publicFields,
+  });
+}
+
+async function executeOfflineReplaySeed(spec) {
+  const { session, request, admission, registries, simulateCommitted } = spec;
+  const plan = getB6SessionPlan(session);
+  if (!plan || plan.scenarioRole !== 'R_REPLAY') {
+    return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_VALIDATION, ['R_PLAN_REQUIRED']);
+  }
+  if (plan.preExecutionReplayTargetRule !== REPLAY_TARGET_RULE) {
+    return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_VALIDATION, ['REPLAY_TARGET_RULE']);
+  }
+  const identity = getB6SessionIdentity(session);
+  const presentationId = innerPresentationId(
+    identity,
+    'COMMITTED_OPERATIONAL_REPLAY_SEED',
+    admission.attemptNumber,
+    false,
+  );
+  const binding = offlineBinding(request, 'COMMITTED_OPERATIONAL_REPLAY_SEED', plan);
+  const outcome = classifyB6CommitOutcome(simulateCommitted === true
+    ? { helperReturned: true, workCompleted: true, commitResponseFailed: false, readOnlyObservation: 'PRESENT' }
+    : { helperReturned: false, workCompleted: false, commitResponseFailed: true, readOnlyObservation: 'ABSENT' });
+  if (outcome !== B6_COMMIT_OUTCOMES.COMMITTED) {
+    return structuralDeny(outcome, [outcome, 'SEED_ROLLBACK_NOT_R1_PASS', 'JTI_RELEASED_ON_SEED_ROLLBACK'], {
+      transactionOutcome: outcome,
+    });
+  }
+  const consumed = await awaitRegistry(registries.consumeJti(presentationId, binding));
+  if (!consumed.ok) {
+    return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_PRESENTATION, ['SEED_CONSUME_FAILED']);
+  }
+  const commitments = publicSeedCommitments(presentationId, binding);
+  const retained = retainCommittedOperationalReplaySeedRecord(session, {
+    presentationId,
+    presentationIdCommitment: commitments.presentationIdCommitment,
+    presentationBindingCommitment: commitments.presentationBindingCommitment,
+    presentationBinding: binding,
+    operationPlanSha256: admission.operationPlanSha256,
+    attemptId: plan.attemptId,
+    seedAction: 'COMMITTED_OPERATIONAL_REPLAY_SEED',
+    committed: true,
+  });
+  if (!retained.ok) {
+    return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_VALIDATION, [retained.decision || 'SEED_RETAIN_FAILED']);
+  }
+  const publicCommitments = Object.freeze({
+    presentationIdCommitment: commitments.presentationIdCommitment,
+    presentationBindingCommitment: commitments.presentationBindingCommitment,
+  });
+  return Object.freeze({
+    ok: true,
+    decision: B6_BOUNDARY_DECISIONS.ALLOW,
+    reasons: Object.freeze(['SEED_COMMITTED_STRUCTURAL', 'NOT_GENUINE_DURABLE_REPLAY']),
+    acceptanceClass: B6_ACCEPTANCE_STRUCTURAL,
+    authenticLiveAcceptance: false,
+    authenticMutationAuthority: false,
+    genuineDurableReplay: false,
+    revocationHonored: false,
+    stopHonored: false,
+    testOnly: true,
+    seedRetained: true,
+    transactionOutcome: B6_COMMIT_OUTCOMES.COMMITTED,
+    publicCommitments,
+    evidence: evidenceFor({
+      ok: true,
+      decision: 'ALLOW',
+      testOnly: true,
+      liveEligibility: false,
+      presentationIdCommitment: publicCommitments.presentationIdCommitment,
+      presentationBindingCommitment: publicCommitments.presentationBindingCommitment,
+    }),
+    result: Object.freeze({
+      committed: true,
+      testOnly: true,
+      transactionOutcome: 'COMMITTED',
+      publicCommitments,
+    }),
+  });
+}
+
+async function executeOfflineReplayProbe(spec) {
+  const { session, request, registries, forceNotPresented, consumeCalls } = spec;
+  const plan = getB6SessionPlan(session);
+  const seed = getCommittedOperationalReplaySeedRecord(session);
+  const calls = typeof consumeCalls === 'function' ? consumeCalls() : null;
+  if (!plan || plan.scenarioRole !== 'R_REPLAY' || plan.preExecutionReplayTargetRule !== REPLAY_TARGET_RULE) {
+    return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_VALIDATION, ['REPLAY_TARGET_RULE'], { consumeCalls: calls });
+  }
+  if (!seed || seed.committed !== true || seed.attemptId !== plan.attemptId) {
+    return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_REPLAY, ['MISSING_SEED_RECORD', 'NO_CONSUME'], {
+      consumeCalls: calls,
+      consumed: false,
+    });
+  }
+  let presented;
+  if (forceNotPresented === true) {
+    presented = {
+      ok: true,
+      decision: 'ALLOW',
+      reasons: ['NOT_PRESENTED'],
+      presented: false,
+    };
+  } else {
+    presented = await awaitRegistry(registries.hasPresented(seed.presentationId));
+  }
+  const reasons = Array.isArray(presented.reasons) ? presented.reasons : [];
+  const notPresented = presented.ok === true
+    && (presented.presented === false || reasons.includes('NOT_PRESENTED'));
+  if (notPresented) {
+    return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_REPLAY, ['NOT_PRESENTED', 'NO_CONSUME'], {
+      consumeCalls: typeof consumeCalls === 'function' ? consumeCalls() : calls,
+      consumed: false,
+    });
+  }
+  const continueSignal = presented.ok !== true
+    && presented.decision === 'DENY_REPLAY'
+    && reasons.includes('JTI_ALREADY_PRESENTED');
+  if (!continueSignal) {
+    return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_REPLAY, ['HASPRESENTED_NOT_CONTINUE'], {
+      consumeCalls: typeof consumeCalls === 'function' ? consumeCalls() : calls,
+    });
+  }
+  const binding = isPlainObject(seed.presentationBinding)
+    ? seed.presentationBinding
+    : offlineBinding(request, 'COMMITTED_OPERATIONAL_REPLAY_PROBE', plan);
+  const consumed = await awaitRegistry(registries.consumeJti(seed.presentationId, binding));
+  const consumeReasons = Array.isArray(consumed.reasons) ? consumed.reasons : [];
+  const replayDeny = consumed.decision === 'DENY_REPLAY'
+    && (consumeReasons.includes('JTI_REPLAY') || consumeReasons.includes('JTI_UNIQUE_CONFLICT'));
+  if (!replayDeny) {
+    return structuralDeny(
+      consumed.decision || B6_BOUNDARY_DECISIONS.DENY_REPLAY,
+      ['CONSUME_NOT_DENY_REPLAY'],
+      { consumeCalls: typeof consumeCalls === 'function' ? consumeCalls() : null, consumed: true },
+    );
+  }
+  captureB6TerminalEvidenceSnapshot(session);
+  invalidateB6AuthorizedLabSession(session, 'REPLAY_PROBE_OBSERVED');
+  return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_REPLAY, ['DENY_REPLAY', 'PROBE_DISCRIMINATOR_MATCHED'], {
+    consumeCalls: typeof consumeCalls === 'function' ? consumeCalls() : null,
+    consumed: true,
+    terminalized: true,
+    transactionOutcome: 'PROBE_DENY_REPLAY',
+    publicFields: Object.freeze({ replayProbeMatched: true, genuineDurableReplay: false }),
+  });
+}
+
+async function executeOfflineBoundedRollback(spec) {
+  const outcome = classifyB6CommitOutcome({
+    helperReturned: false,
+    workCompleted: false,
+    readOnlyObservation: 'ABSENT',
+  });
+  captureB6TerminalEvidenceSnapshot(spec.session);
+  const terminalized = invalidateB6AuthorizedLabSession(spec.session, outcome);
+  return structuralDeny(outcome, [outcome, 'BOUNDED_ROLLBACK_TERMINALIZED', 'SEED_TXN_NOT_SHARED'], {
+    transactionOutcome: outcome,
+    terminalized: terminalized === true,
+    publicFields: Object.freeze({ seedTxnShared: false, boundedRollbackObserved: outcome === B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED }),
+  });
+}
+
+async function executeOfflineEmergencyStop(spec) {
+  const honored = triggerB6SessionEmergencyStop(spec.session) === true;
+  return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_STOP_OR_REVOCATION, ['EMERGENCY_STOP'], {
+    stopHonored: honored,
+    terminalized: honored,
+    publicFields: Object.freeze({ stopHonored: honored, revocationHonored: false }),
+  });
+}
+
+async function executeOfflineDurableRevoke(spec) {
+  const identity = getB6SessionIdentity(spec.session);
+  const selected = selectB6RevokeKey(identity);
+  if (!selected.ok) {
+    return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_SESSION, [selected.reason, 'REVOCATION_NOT_HONORED'], {
+      publicFields: Object.freeze({ revocationHonored: false, stopHonored: false }),
+    });
+  }
+  const scope = registryScope(spec.plan || getB6SessionPlan(spec.session));
+  await spec.registries.revoke(selected.key, 'S_REVOKE', scope);
+  const check = await awaitRegistry(spec.registries.isRevoked(selected.key, scope));
+  if (identity && typeof identity.capabilityId === 'string' && identity.capabilityId !== selected.key) {
+    await awaitRegistry(spec.registries.isRevoked(identity.capabilityId, scope));
+  }
+  const reasons = Array.isArray(check.reasons) ? check.reasons : [];
+  const honored = check.ok === false
+    && check.decision === 'DENY_REVOKED'
+    && reasons.includes('JTI_REVOKED')
+    && selected.key === identity.jtiSha256;
+  if (honored) {
+    captureB6TerminalEvidenceSnapshot(spec.session);
+    invalidateB6AuthorizedLabSession(spec.session, 'REVOKED');
+  }
+  return structuralDeny(
+    honored ? 'DENY_REVOKED' : B6_BOUNDARY_DECISIONS.DENY_STOP_OR_REVOCATION,
+    honored ? ['JTI_REVOKED', 'REVOCATION_HONORED'] : ['REVOCATION_NOT_HONORED'],
+    {
+      terminalized: honored,
+      publicFields: Object.freeze({
+        revocationHonored: honored,
+        stopHonored: false,
+        revokeKey: selected.key,
+      }),
+    },
+  );
+}
+
+function rejectScenarioCaller(request) {
+  return callerAuthorityViolation(request) || callerReplayTarget(request);
+}
+
+async function runOfflineScenario(session, request, action, work) {
+  const callerReject = rejectScenarioCaller(request);
+  if (callerReject) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_CALLER_AUTHORITY, [callerReject], { testOnly: true });
+  }
+  if (!isNonAuthenticB6SessionSeam(session)) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_SESSION, ['TEST_ONLY_SEAM_REQUIRED'], { testOnly: true });
+  }
+  return withB6AdmittedInFlight(session, {
+    action,
+    principalId: request.principalId,
+    taskId: request.taskId,
+    resourceId: request.resourceId,
+  }, work);
+}
+
+function liveScenarioRefused(session, request, deps) {
+  if (deps !== undefined) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_CALLER_AUTHORITY, ['CALLER_DEPS_NOT_AUTHORITY']);
+  }
+  const callerReject = rejectScenarioCaller(request);
+  if (callerReject) return deny(B6_BOUNDARY_DECISIONS.DENY_CALLER_AUTHORITY, [callerReject]);
+  if (!isLiveB6AuthorizedLabSession(session)) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_SESSION, ['SESSION_NOT_LIVE']);
+  }
+  return deny(B6_BOUNDARY_DECISIONS.DENY_LIVE_ELIGIBILITY, ['B6_LIVE_ELIGIBILITY_FALSE']);
+}
+
+export async function committedOperationalReplaySeed(session, request, deps) {
+  return liveScenarioRefused(session, request, deps);
+}
+
+export async function committedOperationalReplayProbe(session, request, deps) {
+  return liveScenarioRefused(session, request, deps);
+}
+
+export async function failureRollbackBoundedMutation(session, request, deps) {
+  return liveScenarioRefused(session, request, deps);
+}
+
+export async function triggerEmergencyStopBounded(session, request, deps) {
+  return liveScenarioRefused(session, request, deps);
+}
+
+export async function durableRevokeOuterJti(session, request, deps) {
+  return liveScenarioRefused(session, request, deps);
+}
+
 function refuseSkip(options, flag, decision) {
   if (options && options[flag] === true) {
     return deny(decision, ['MANDATORY_STEP_NOT_SKIPPABLE'], { testOnly: true });
@@ -1239,7 +1575,20 @@ export function createTestOnlyB6DispatchDouble(options = {}) {
     commitAttemptsByDouble.set(refused, 0);
     return refused;
   }
-  const state = { commitAttempts: 0 };
+  const state = { commitAttempts: 0, consumeCalls: 0, revokeKeys: [] };
+  const rawScenarioRegistries = createOfflineTestOnlyDurableRegistryDoubles();
+  const scenarioRegistries = {
+    async hasPresented(jti) { return rawScenarioRegistries.hasPresented(jti); },
+    async consumeJti(jti, binding) {
+      state.consumeCalls += 1;
+      return rawScenarioRegistries.consumeJti(jti, binding);
+    },
+    async isRevoked(jti, scope) { return rawScenarioRegistries.isRevoked(jti, scope); },
+    async revoke(jti, reason, scope) {
+      state.revokeKeys.push(jti);
+      return rawScenarioRegistries.revoke(jti, reason, scope);
+    },
+  };
   const api = {
     testOnly: true,
     authenticMutationAuthority: false,
@@ -1344,8 +1693,71 @@ export function createTestOnlyB6DispatchDouble(options = {}) {
         });
       });
     },
+    async replaySeed(session, request, callOptions = {}) {
+      return runOfflineScenario(
+        session,
+        request,
+        'COMMITTED_OPERATIONAL_REPLAY_SEED',
+        async (admission) => executeOfflineReplaySeed({
+          session,
+          request,
+          admission,
+          registries: scenarioRegistries,
+          simulateCommitted: isPlainObject(callOptions) && callOptions.simulateCommitted === true,
+        }),
+      );
+    },
+    async replayProbe(session, request, callOptions = {}) {
+      return runOfflineScenario(
+        session,
+        request,
+        'COMMITTED_OPERATIONAL_REPLAY_PROBE',
+        async () => executeOfflineReplayProbe({
+          session,
+          request,
+          registries: scenarioRegistries,
+          forceNotPresented: isPlainObject(callOptions) && callOptions.forceNotPresented === true,
+          consumeCalls: () => state.consumeCalls,
+        }),
+      );
+    },
+    async boundedRollback(session, request) {
+      return runOfflineScenario(
+        session,
+        request,
+        'FAILURE_ROLLBACK_BOUNDED_MUTATION',
+        async () => executeOfflineBoundedRollback({ session, request }),
+      );
+    },
+    async emergencyStop(session, request) {
+      return runOfflineScenario(
+        session,
+        request,
+        'TRIGGER_EMERGENCY_STOP',
+        async () => executeOfflineEmergencyStop({ session, request }),
+      );
+    },
+    async durableRevoke(session, request) {
+      return runOfflineScenario(
+        session,
+        request,
+        'DURABLE_REVOKE_OUTER_JTI',
+        async () => executeOfflineDurableRevoke({
+          session,
+          request,
+          registries: scenarioRegistries,
+          plan: getB6SessionPlan(session),
+        }),
+      );
+    },
     commitAttempts() {
       return state.commitAttempts;
+    },
+    consumeCalls() {
+      return state.consumeCalls;
+    },
+    revokeKeys() {
+      return Object.freeze([...state.revokeKeys]);
     },
   };
   const frozen = Object.freeze(api);
@@ -1364,6 +1776,11 @@ export function getAuthorityControlledBoundaryContract() {
     actions: Object.freeze([
       'BIND_TASK_CLAIM_LEASE_WITH_AUDIT',
       'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT',
+      'COMMITTED_OPERATIONAL_REPLAY_SEED',
+      'COMMITTED_OPERATIONAL_REPLAY_PROBE',
+      'FAILURE_ROLLBACK_BOUNDED_MUTATION',
+      'TRIGGER_EMERGENCY_STOP',
+      'DURABLE_REVOKE_OUTER_JTI',
     ]),
     dispatcherUnchanged: true,
     hardDenySibling: 'operationalDispatcher.js',

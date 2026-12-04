@@ -143,4 +143,99 @@ describe('S2 durableAuthorityRegistries Gate C+D offline', () => {
     const replay = await regs.consumeJti('jti-ok', binding);
     assert.equal(replay.decision, DURABLE_REGISTRY_DECISIONS.DENY_REPLAY);
   });
+
+  it('9) hasPresented polarity does not insert an unused id and DENY_REPLAY means already presented', async () => {
+    const regs = createOfflineTestOnlyDurableRegistryDoubles();
+    const unused = 'unused-presentation-id';
+    const first = await regs.hasPresented(unused);
+    assert.equal(first.ok, true);
+    assert.equal(first.decision, DURABLE_REGISTRY_DECISIONS.ALLOW);
+    assert.equal(first.presented, false);
+    assert.equal(first.reasons.includes('NOT_PRESENTED'), true);
+    const stillUnused = await regs.hasPresented(unused);
+    assert.equal(stillUnused.presented, false);
+    assert.equal(stillUnused.reasons.includes('NOT_PRESENTED'), true);
+    assert.notEqual(stillUnused.decision, DURABLE_REGISTRY_DECISIONS.DENY_REPLAY);
+    const consumed = await regs.consumeJti(unused, { taskId: 't-polarity' });
+    assert.equal(consumed.ok, true);
+    const presented = await regs.hasPresented(unused);
+    assert.equal(presented.ok, false);
+    assert.equal(presented.decision, DURABLE_REGISTRY_DECISIONS.DENY_REPLAY);
+    assert.equal(presented.reasons.includes('JTI_ALREADY_PRESENTED'), true);
+    const consumeAgain = await regs.consumeJti(unused);
+    assert.equal(consumeAgain.decision, DURABLE_REGISTRY_DECISIONS.DENY_REPLAY);
+  });
+
+  it('10) revoke uses jtiSha256 and does not treat capabilityId as that key', async () => {
+    const regs = createOfflineTestOnlyDurableRegistryDoubles();
+    const jtiSha256 = 'ab'.repeat(32);
+    const capabilityId = 'capability-not-jti-sha256';
+    const revoked = await regs.revoke(jtiSha256, 'OWNER_REVOKE');
+    assert.equal(revoked.ok, true);
+    const byJti = await regs.isRevoked(jtiSha256);
+    assert.equal(byJti.decision, DURABLE_REGISTRY_DECISIONS.DENY_REVOKED);
+    const byCapability = await regs.isRevoked(capabilityId);
+    assert.notEqual(byCapability.decision, DURABLE_REGISTRY_DECISIONS.DENY_REVOKED);
+    assert.equal(byCapability.reasons.includes('NOT_REVOKED'), true);
+    const consume = await regs.consumeJti(jtiSha256);
+    assert.equal(consume.decision, DURABLE_REGISTRY_DECISIONS.DENY_REVOKED);
+  });
+
+  it('11) SQL hasPresented on an unused id selects without insert; presented id is DENY_REPLAY', async () => {
+    const calls = [];
+    const jtiSha256 = 'cd'.repeat(32);
+    const capabilityId = 'capability-not-inserted';
+    let presented = false;
+    const fakeClient = {
+      async query(sql, params) {
+        const text = String(sql);
+        calls.push({ sql: text, params });
+        if (/tecp\.dlp_write_lease_txn_owner/.test(text)) {
+          return { rows: [{ owned: 'TECP_DLP_WRITE_LEASE_TXN_OWNER_V1' }], rowCount: 1 };
+        }
+        if (/pg_current_xact_id_if_assigned/.test(text)) {
+          return { rows: [{ in_txn: true }], rowCount: 1 };
+        }
+        if (/FROM tecp_ops_authority_jti_presentation/.test(text)) {
+          return presented
+            ? { rows: [{ jti: params[0] }], rowCount: 1 }
+            : { rows: [], rowCount: 0 };
+        }
+        if (/INSERT INTO tecp_ops_authority_revocation/.test(text)) {
+          assert.equal(params[0], jtiSha256);
+          assert.notEqual(params[0], capabilityId);
+          return { rows: [{ jti: params[0] }], rowCount: 1 };
+        }
+        if (/INSERT INTO tecp_ops_authority_jti_presentation/.test(text)) {
+          presented = true;
+          return { rows: [{ jti: params[0] }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+    };
+    const regs = createDurableAuthorityRegistries(fakeClient, { requireOwnedTxn: true });
+    const unused = await regs.hasPresented(jtiSha256);
+    assert.equal(unused.ok, true);
+    assert.equal(unused.presented, false);
+    assert.equal(unused.reasons.includes('NOT_PRESENTED'), true);
+    assert.equal(calls.some((call) => /INSERT INTO tecp_ops_authority_jti_presentation/.test(call.sql)), false);
+    presented = true;
+    const already = await regs.hasPresented(jtiSha256);
+    assert.equal(already.decision, DURABLE_REGISTRY_DECISIONS.DENY_REPLAY);
+    assert.equal(already.reasons.includes('JTI_ALREADY_PRESENTED'), true);
+    assert.equal(
+      calls.filter((call) => /INSERT INTO tecp_ops_authority_jti_presentation/.test(call.sql)).length,
+      0,
+    );
+    const revocation = await regs.revoke(jtiSha256, 'OWNER_REVOKE', {
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR360_REPLAY_REVOCATION_CONTRACT_CORRECTION_20261204',
+      issuerId: 'iss',
+      audience: 'aud',
+    });
+    assert.equal(revocation.ok, true);
+    assert.equal(
+      calls.some((call) => /INSERT INTO tecp_ops_authority_revocation/.test(call.sql) && call.params[0] === jtiSha256),
+      true,
+    );
+  });
 });

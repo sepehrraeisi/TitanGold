@@ -730,5 +730,148 @@ describe('PR355 independent execution binding negatives', () => {
     assert.equal(serialized.includes('"sqlProven":false'), true);
     assert.equal(serialized.includes('"acceptanceClass":"NOT_EXECUTED"'), true);
     assert.equal(serialized.includes('AUTHENTIC_LIVE_ACCEPTANCE'), false);
+    assert.equal(serialized.includes('"sqlAttemptCount":null'), true);
+    assert.equal(serialized.includes('"sqlAttemptCount":0'), false);
+  });
+});
+
+describe('S2 B6 exact-16 offline M discriminators', () => {
+  const SCENARIOS = Object.freeze([
+    'P_BIND_RELEASE',
+    'R_REPLAY',
+    'B_ROLLBACK',
+    'S_STOP',
+    'S_REVOKE',
+  ]);
+
+  function sealSet(runtime, mutate) {
+    return SCENARIOS.map((scenarioId, index) => {
+      const input = {
+        programId: 'B6_OFFLINE_PROGRAM',
+        closeoutSetId: 'B6_OFFLINE_CLOSEOUT',
+        scenarioId,
+        attemptId: `ATTEMPT_${scenarioId}`,
+        sessionRef: `session-${scenarioId}-${index}`,
+        operationPlanSha256: `${index + 1}`.padStart(64, 'ab').slice(0, 64),
+        lifecycleTerminalReason: 'NOT_EXECUTED',
+      };
+      const sealed = runtime.sealScenarioEvidence(mutate ? mutate(input, scenarioId) : input);
+      assert.equal(sealed.ok, true, scenarioId);
+      assert.equal(sealed.record.authenticLiveAcceptance, false);
+      assert.equal(sealed.record.grantsAuthority, false);
+      assert.equal(sealed.record.attestationRole, 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION');
+      return sealed.record;
+    });
+  }
+
+  it('M04 M05 M06 missing SQL is not zero and contradictory counts fail closed', async () => {
+    const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
+    const missing = runtime.evaluateB6SqlCountObservation({});
+    assert.equal(missing.ok, false);
+    assert.equal(missing.decision, 'DENY_MISSING_SQL_COUNTS');
+    assert.equal(missing.sqlAttempted, null);
+    assert.equal(missing.sqlObservedSuccess, null);
+    const partial = runtime.evaluateB6SqlCountObservation({ sqlAttempted: 1 });
+    assert.equal(partial.ok, false);
+    assert.equal(partial.sqlObservedSuccess, null);
+    const observedZero = runtime.evaluateB6SqlCountObservation({ sqlAttempted: 0, sqlObservedSuccess: 0 });
+    assert.equal(observedZero.ok, true);
+    assert.equal(observedZero.sqlAttempted, 0);
+    assert.equal(observedZero.sqlObservedSuccess, 0);
+    const contradictory = runtime.evaluateB6SqlCountObservation({ sqlAttempted: 1, sqlObservedSuccess: 3 });
+    assert.equal(contradictory.ok, false);
+    assert.equal(contradictory.decision, 'DENY_CONTRADICTORY_SQL_COUNTS');
+    assert.equal(contradictory.sqlAttempted, null);
+  });
+
+  it('M07 M08 M09 M10 unknown and non-accepting outcomes do not fall through', async () => {
+    const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
+    const base = {
+      caseId: 'FAILURE_ROLLBACK_NO_UNAUTHORIZED_ROWS',
+      sqlAttempted: 1,
+      sqlObservedSuccess: 0,
+      passed: true,
+      negativeExecuted: true,
+    };
+    assert.equal(runtime.assessB6CaseOutcome({ ...base, transactionOutcome: 'NOT_A_REAL_OUTCOME' }).decision, 'DENY_UNKNOWN_OUTCOME');
+    assert.equal(runtime.assessB6CaseOutcome({ ...base, transactionOutcome: 'ROLLBACK_UNVERIFIED' }).ok, false);
+    assert.equal(runtime.assessB6CaseOutcome({ ...base, transactionOutcome: 'COMMIT_OUTCOME_UNCERTAIN' }).ok, false);
+    assert.equal(runtime.assessB6CaseOutcome({ ...base, transactionOutcome: 'RECONCILIATION_UNRESOLVED' }).ok, false);
+    const honestUnverified = runtime.assessB6CaseOutcome({
+      ...base,
+      passed: false,
+      transactionOutcome: 'ROLLBACK_UNVERIFIED',
+    });
+    assert.equal(honestUnverified.ok, true);
+    assert.equal(honestUnverified.authenticLiveAcceptance, false);
+    assert.equal(honestUnverified.scenarioVerified, false);
+  });
+
+  it('M20 M24 M25 M27 M29 M31 seal verify closeout stays offline and unlatched', async () => {
+    const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
+    assert.equal(OPS_PILOT_B6_LIVE_ELIGIBILITY, false);
+    assert.equal(runtime.B6_FUTURE_LIVE_DISCRIMINATORS.M14, 'FUTURE_LIVE');
+    assert.equal(runtime.B6_FUTURE_LIVE_DISCRIMINATORS.M15, 'FUTURE_LIVE');
+    assert.equal(runtime.B6_FUTURE_LIVE_DISCRIMINATORS.M16, 'FUTURE_LIVE');
+    const records = sealSet(runtime);
+    const tampered = { ...records[0], scenarioId: 'R_REPLAY' };
+    const tamper = runtime.verifyScenarioEvidence(tampered);
+    assert.equal(tamper.ok, false);
+    assert.equal(tamper.authenticLiveAcceptance, false);
+    const promoted = runtime.sealScenarioEvidence({
+      scenarioId: 'P_BIND_RELEASE',
+      attemptId: 'ATTEMPT_PROMOTED',
+      sessionRef: 'session-promoted',
+      operationPlanSha256: 'ab'.repeat(32),
+      authenticLiveAcceptance: true,
+    });
+    assert.equal(promoted.ok, false);
+    assert.equal(promoted.record, null);
+    const granted = runtime.sealScenarioEvidence({
+      scenarioId: 'S_REVOKE',
+      attemptId: 'ATTEMPT_GRANT',
+      sessionRef: 'session-grant',
+      operationPlanSha256: 'cd'.repeat(32),
+      grantsAuthority: true,
+    });
+    assert.equal(granted.ok, false);
+    assert.equal(granted.decision, 'DENY_GRANT');
+    const signed = runtime.sealScenarioEvidence({
+      scenarioId: 'S_STOP',
+      attemptId: 'ATTEMPT_SIGNED',
+      sessionRef: 'session-signed',
+      operationPlanSha256: 'ef'.repeat(32),
+      signature: 'FIXTURE_SHOULD_NOT_SIGN',
+    });
+    assert.equal(signed.ok, false);
+    assert.equal(signed.decision, 'DENY_TRUST_ANCHOR_UNAVAILABLE');
+    const incomplete = runtime.finalizeB6ProgramCloseout({ sealedRecords: [records[0]] });
+    assert.equal(incomplete.programStatus, 'INCOMPLETE');
+    assert.equal(incomplete.okStructural, false);
+    assert.equal(incomplete.authenticLiveAcceptance, false);
+    assert.equal(incomplete.scenarioVerified, false);
+    assert.equal(runtime.isAuthenticLiveB6Acceptance(incomplete), false);
+    const offline = runtime.finalizeB6ProgramCloseout({ sealedRecords: records });
+    assert.equal(offline.ok, true);
+    assert.equal(offline.programStatus, 'INCOMPLETE');
+    assert.equal(offline.decision, 'ALLOW_STRUCTURAL');
+    assert.equal(offline.okStructural, true);
+    assert.equal(offline.scenarioVerified, false);
+    assert.equal(offline.authenticLiveAcceptance, false);
+    assert.equal(offline.grantsAuthority, false);
+    assert.equal(runtime.isAuthenticLiveB6Acceptance(offline), false);
+    assert.equal(runtime.isAuthenticLiveB6Acceptance(records[0]), false);
+    assert.equal(runtime.isAuthenticLiveB6Acceptance(offline.aggregate), false);
+    const channel = runtime.projectB6DualChannelStatus({
+      okStructural: true,
+      scenarioVerified: true,
+      authenticLiveAcceptance: true,
+      decision: 'ALLOW_STRUCTURAL',
+    });
+    assert.equal(channel.ok, false);
+    assert.equal(channel.okStructural, true);
+    assert.equal(channel.scenarioVerified, false);
+    assert.equal(channel.authenticLiveAcceptance, false);
+    assert.equal(channel.grantsAuthority, false);
   });
 });

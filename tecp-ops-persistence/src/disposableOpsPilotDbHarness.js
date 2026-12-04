@@ -3866,6 +3866,47 @@ function b6PublicReasons(reasons) {
   return Object.freeze(safe.length > 0 ? safe : ['DENY_UNSAFE_REASON_REDACTED']);
 }
 
+export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
+  if (OPS_PILOT_B6_LIVE_ELIGIBILITY !== false) {
+    return Object.freeze({
+      ok: false,
+      okStructural: false,
+      scenarioVerified: false,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      programStatus: 'INCOMPLETE',
+      liveEligibility: true,
+      sealedRecords: Object.freeze([]),
+      decision: 'DENY_LIVE_ELIGIBILITY',
+    });
+  }
+  const suite = await import('./b6OwnerAuthorizedDisposableMutationRuntime.js');
+  const sealedRecords = [];
+  for (const item of Array.isArray(requests) ? requests : []) {
+    if (!item || typeof item !== 'object') continue;
+    const sealed = suite.sealScenarioEvidence({
+      ...item,
+      fixtureClass: 'FIXTURE_STRUCTURAL',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+    if (sealed && sealed.ok === true && sealed.grantsAuthority === false) sealedRecords.push(sealed.record);
+  }
+  const closeout = suite.finalizeB6ProgramCloseout({ sealedRecords });
+  return Object.freeze({
+    ok: false,
+    okStructural: closeout.okStructural === true,
+    scenarioVerified: false,
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    programStatus: 'INCOMPLETE',
+    liveEligibility: false,
+    sealedRecords: Object.freeze(sealedRecords),
+    closeout,
+    decision: closeout.decision,
+  });
+}
+
 function b6RouteResult(fields) {
   return Object.freeze({
     futureRouteImplemented: true,
@@ -4120,6 +4161,36 @@ async function executeB6OwnedLifecycle(input, mode) {
     const authentic = sanitized?.authenticLiveAcceptance === true
       && suite.isAuthenticLiveB6Acceptance(inner) === true
       && suite.isAuthenticLiveB6Acceptance(finalized) !== true;
+    const dual = suite.projectB6DualChannelStatus({
+      authenticLiveAcceptance: authentic,
+      okStructural: finalized?.ok === true && authentic !== true,
+      scenarioVerified: true,
+      decision: finalized?.decision,
+    });
+    let sealedRecord = null;
+    if (
+      typeof producerBinding.attemptId === 'string'
+      && producerBinding.attemptId.length > 0
+      && typeof producerBinding.sessionRef === 'string'
+      && producerBinding.sessionRef.length > 0
+      && /^[0-9a-f]{64}$/.test(producerBinding.operationPlanSha256)
+    ) {
+      const sealed = suite.sealScenarioEvidence({
+        programId: 'B6_OFFLINE_HARNESS_PROGRAM',
+        scenarioId: 'P_BIND_RELEASE',
+        attemptId: producerBinding.attemptId,
+        sessionRef: producerBinding.sessionRef,
+        operationPlanSha256: producerBinding.operationPlanSha256,
+        closeoutSetId: 'B6_OFFLINE_HARNESS_CLOSEOUT',
+        lifecycleTerminalReason: 'NOT_EXECUTED',
+        fixtureClass: 'FIXTURE_STRUCTURAL',
+        authenticLiveAcceptance: false,
+        grantsAuthority: false,
+      });
+      if (sealed && sealed.ok === true && sealed.authenticLiveAcceptance === false) {
+        sealedRecord = sealed.record;
+      }
+    }
     outcome = {
       ...rest,
       reasons: Object.freeze(finalized?.reasons || rest.reasons || ['LIVE_GRAPH_DENIED']),
@@ -4135,6 +4206,13 @@ async function executeB6OwnedLifecycle(input, mode) {
       liveExecuted: authentic ? sanitized.liveExecuted === true : false,
       sqlProven: authentic ? sanitized.sqlProven === true : false,
       ok: authentic,
+      okStructural: dual.okStructural === true,
+      scenarioVerified: false,
+      grantsAuthority: false,
+      programStatus: 'INCOMPLETE',
+      liveEligibility: OPS_PILOT_B6_LIVE_ELIGIBILITY === true,
+      sealedRecords: sealedRecord ? Object.freeze([sealedRecord]) : Object.freeze([]),
+      scenarioEvidence: sealedRecord,
     };
   } else if (outcome && Object.prototype.hasOwnProperty.call(outcome, 'pendingSqlPhase')) {
     const rest = { ...outcome };
@@ -4143,6 +4221,13 @@ async function executeB6OwnedLifecycle(input, mode) {
       ...rest,
       authenticLiveAcceptance: false,
       ok: false,
+      okStructural: false,
+      scenarioVerified: false,
+      grantsAuthority: false,
+      programStatus: 'INCOMPLETE',
+      liveEligibility: OPS_PILOT_B6_LIVE_ELIGIBILITY === true,
+      sealedRecords: Object.freeze([]),
+      scenarioEvidence: null,
     };
   }
   return b6RouteResult({
@@ -4248,6 +4333,11 @@ async function buildInertStructuralPlan(headSha) {
       authorization: 'INCLUDED_IN_GRANT_BUDGET',
     }],
     workerMcpProductionAuthority: 'DENY',
+    scenarioRole: 'P_BIND_RELEASE',
+    attemptRole: 'POSITIVE_BIND_RELEASE',
+    scenarioId: 'P_BIND_RELEASE',
+    preExecutionReplayTargetRule: 'NOT_APPLICABLE',
+
   });
 }
 

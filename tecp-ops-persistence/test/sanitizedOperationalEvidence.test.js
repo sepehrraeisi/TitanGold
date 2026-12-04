@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   S2_EVIDENCE_REDACTION_001,
   assertNoRawSecretCanaries,
+  digestProjectedSealBody,
   projectLegacyRunnerEvidenceEnvelope,
   projectSanitizedOperationalEvidence,
   sanitizeCliTransportBoundary,
@@ -355,5 +356,142 @@ describe('T-F01-A reserved token scrub across generic boundaries', () => {
     assert.equal(cli.transportClassification, 'OFFLINE_CLI');
     assert.equal(cli.cliExitCode, 1);
     assert.equal(cli.authenticLiveAcceptance, false);
+  });
+});
+
+const SHA_B = 'cd'.repeat(32);
+const DETACHED_SIG = 'A'.repeat(32);
+
+describe('S2 B6 public seal schema and redaction', () => {
+  it('keeps distinct seal keys and forces authentic and grantsAuthority false', () => {
+    const callerDigest = 'ff'.repeat(32);
+    const projected = projectSanitizedOperationalEvidence({
+      ok: false,
+      okStructural: true,
+      scenarioVerified: true,
+      programRole: 'R_REPLAY',
+      programStatus: 'COMPLETE',
+      programId: 'TECP-OPS-PILOT-001-CONTROLLED-ONE-TO-FIVE-CURSOR',
+      scenarioId: 'R_REPLAY',
+      sessionRefCommitment: SHA,
+      presentationIdCommitment: SHA_B,
+      presentationBindingCommitment: SHA,
+      observationDigest: SHA_B,
+      schemaVersion: 'S2_B6_SEALED_SCENARIO_EVIDENCE_V1',
+      closeoutSetId: 'closeout-set-1',
+      signature: DETACHED_SIG,
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      grantsAuthority: true,
+      authenticLiveAcceptance: true,
+      contentSha256: callerDigest,
+      presentationId: 'raw-presentation-preimage',
+      presentationBinding: 'raw-binding-preimage',
+      capabilityId: 'raw-capability-preimage',
+      password: CANARY,
+      token: TOKEN,
+      aggregate: { password: CANARY, okStructural: false, scenarioVerified: true },
+    });
+    assert.equal(S2_EVIDENCE_REDACTION_001, 'OPEN');
+    assert.equal(projected.redactionFinding, 'S2_EVIDENCE_REDACTION_001_OPEN');
+    assert.equal(projected.ok, false);
+    assert.equal(projected.okStructural, true);
+    assert.equal(projected.scenarioVerified, true);
+    assert.equal(projected.aggregate.okStructural, false);
+    assert.equal(projected.aggregate.scenarioVerified, true);
+    assert.equal(projected.programRole, 'R_REPLAY');
+    assert.equal(projected.programStatus, 'FIXTURE_STRUCTURAL');
+    assert.equal(projected.programId, 'TECP-OPS-PILOT-001-CONTROLLED-ONE-TO-FIVE-CURSOR');
+    assert.equal(projected.scenarioId, 'R_REPLAY');
+    assert.equal(projected.sessionRefCommitment, SHA);
+    assert.equal(projected.presentationIdCommitment, SHA_B);
+    assert.equal(projected.presentationBindingCommitment, SHA);
+    assert.equal(projected.observationDigest, SHA_B);
+    assert.equal(projected.schemaVersion, 'S2_B6_SEALED_SCENARIO_EVIDENCE_V1');
+    assert.equal(projected.closeoutSetId, 'closeout-set-1');
+    assert.equal(projected.signature, DETACHED_SIG);
+    assert.equal(projected.attestationRole, 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION');
+    assert.equal(projected.authenticLiveAcceptance, false);
+    assert.equal(projected.grantsAuthority, false);
+    assert.equal(projected.acceptanceEvidenceIncomplete, true);
+    assert.notEqual(projected.contentSha256, callerDigest);
+    assert.equal(projected.contentSha256, digestProjectedSealBody(projected));
+    const text = JSON.stringify(projected);
+    assert.equal(text.includes(CANARY), false);
+    assert.equal(text.includes(TOKEN), false);
+    assert.equal(text.includes('raw-presentation-preimage'), false);
+    assert.equal(text.includes('raw-binding-preimage'), false);
+    assert.equal(text.includes('raw-capability-preimage'), false);
+    assert.equal(text.includes('AUTHENTIC_LIVE_ACCEPTANCE'), false);
+  });
+
+  it('drops unknown nested secrets, reserved tokens, and execution attestation roles', () => {
+    const projected = projectSanitizedOperationalEvidence({
+      okStructural: true,
+      scenarioVerified: false,
+      programStatus: 'AUTHENTIC_LIVE_ACCEPTANCE',
+      authenticLiveAcceptance: true,
+      grantsAuthority: true,
+      attestationRole: 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1',
+      signature: TOKEN,
+      unknownFreeForm: CANARY,
+      aggregate: { nestedSecret: CANARY, password: CANARY, scenarioId: 'B_ROLLBACK' },
+    });
+    assert.equal(projected.okStructural, true);
+    assert.equal(projected.scenarioVerified, false);
+    assert.equal(projected.ok, undefined);
+    assert.equal(projected.programStatus, undefined);
+    assert.equal(projected.attestationRole, undefined);
+    assert.equal(projected.signature, undefined);
+    assert.equal(projected.aggregate.scenarioId, 'B_ROLLBACK');
+    assert.equal(projected.authenticLiveAcceptance, false);
+    assert.equal(projected.grantsAuthority, false);
+    const text = JSON.stringify(projected);
+    assert.equal(text.includes(CANARY), false);
+    assert.equal(text.includes(TOKEN), false);
+    assert.equal(text.includes('AUTHENTIC_LIVE_ACCEPTANCE'), false);
+    assert.equal(S2_EVIDENCE_REDACTION_001, 'OPEN');
+  });
+
+  it('does not coerce missing counters to zero and flags contradiction, depth, and truncation', () => {
+    const missing = projectSanitizedOperationalEvidence({ decision: 'DENY' });
+    assert.equal(Object.prototype.hasOwnProperty.call(missing, 'sqlAttemptCount'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(missing, 'sqlSuccessCount'), false);
+    assert.equal(missing.sqlAttemptCount, undefined);
+    const zero = projectSanitizedOperationalEvidence({
+      sqlAttemptCount: 0,
+      sqlSuccessCount: 0,
+      sqlObservedSuccess: 0,
+    });
+    assert.equal(zero.sqlAttemptCount, 0);
+    assert.equal(zero.sqlSuccessCount, 0);
+    assert.equal(zero.sqlObservedSuccess, 0);
+    const coerced = projectSanitizedOperationalEvidence({
+      sqlAttemptCount: null,
+      sqlSuccessCount: '0',
+    });
+    assert.equal(Object.prototype.hasOwnProperty.call(coerced, 'sqlAttemptCount'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(coerced, 'sqlSuccessCount'), false);
+    const contradictory = projectSanitizedOperationalEvidence({
+      ok: false,
+      sqlAttemptCount: 1,
+      sqlSuccessCount: 4,
+      passed: true,
+      failed: true,
+    });
+    assert.equal(contradictory.sqlAttemptCount, 1);
+    assert.equal(contradictory.sqlSuccessCount, 4);
+    assert.equal(contradictory.acceptanceEvidenceIncomplete, true);
+    assert.equal(contradictory.ok, false);
+    const reasons = Array.from({ length: 40 }, (_, index) => `REASON_${index}`);
+    const truncated = projectSanitizedOperationalEvidence({ reasons });
+    assert.equal(truncated.reasons.length, 32);
+    assert.equal(truncated.reasons.includes('REASON_0'), true);
+    assert.equal(truncated.reasons.includes('REASON_39'), false);
+    assert.equal(truncated.acceptanceEvidenceIncomplete, true);
+    let deep = { password: CANARY, ok: true };
+    for (let level = 0; level < 8; level += 1) deep = { aggregate: deep };
+    const limited = projectSanitizedOperationalEvidence(deep);
+    assert.equal(JSON.stringify(limited).includes(CANARY), false);
+    assert.equal(limited.acceptanceEvidenceIncomplete, true);
   });
 });

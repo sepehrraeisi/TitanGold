@@ -1,12 +1,39 @@
+import { createHash } from 'node:crypto';
+
 /**
  * TECP-OPS-PILOT-001 S2 B6 — schema-aware public evidence projection.
  * Legacy A/B runner containers are preserved. Free-form strings, raw secrets,
  * and error messages are not copied.
  * S2_EVIDENCE_REDACTION_001 remains OPEN until a separate launcher/capture
  * authorization. This module does not close that finding and does not edit launchers.
+ * Public projection is a leaf: it does not import authority, registry, or verifier modules.
  */
 
 export const S2_EVIDENCE_REDACTION_001 = 'OPEN';
+
+export const S2_B6_SCENARIO_EVIDENCE_ATTESTATION_PURPOSE = 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION';
+
+/** Execution-capability purposes. Attestation metadata must not reuse them. */
+const EXECUTION_CAPABILITY_PURPOSES = new Set([
+  'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1',
+  'S2_SIMIN_HYPERV_LAB_OWNER_CAPABILITY_V1',
+  'S2_WSL_LAB_OWNER_CAPABILITY_V1',
+]);
+
+/** Raw preimages and bearer material. Public commitments stay; these keys never do. */
+const PUBLIC_PREIMAGE_DENY = new Set([
+  'presentationId',
+  'presentationBinding',
+  'presentationPreimage',
+  'capabilityId',
+  'innerPresentationId',
+  'jti',
+  'token',
+  'password',
+  'secret',
+  'privateKey',
+  'seed',
+]);
 
 const LEGACY_CONTAINERS = new Set([
   'authorization',
@@ -29,6 +56,7 @@ function containsReservedAuthenticToken(value) {
   return typeof value === 'string' && value.includes(RESERVED_AUTHENTIC_TOKEN);
 }
 const SHA256 = /^[0-9a-f]{64}$/;
+const DETACHED_SIGNATURE = /^[A-Za-z0-9+/_=-]{16,256}$/;
 const SHA1 = /^[0-9a-f]{40}$/;
 const SUITE_PATH = /^tecp-ops-persistence\/test\/[A-Za-z0-9._-]+\.test\.js$/;
 const PURPOSE = /^[A-Z0-9_]+$/;
@@ -172,7 +200,87 @@ const FIELD_SCHEMA = Object.freeze({
   clientEndValidated: 'bool',
   stopValidated: 'bool',
   cleanupValidated: 'bool',
+  okStructural: 'bool',
+  scenarioVerified: 'bool',
+  programRole: 'code',
+  programStatus: 'code',
+  programId: 'code',
+  scenarioId: 'code',
+  sessionRefCommitment: 'sha256',
+  presentationIdCommitment: 'sha256',
+  presentationBindingCommitment: 'sha256',
+  contentSha256: 'sha256',
+  observationDigest: 'sha256',
+  schemaVersion: 'slug',
+  closeoutSetId: 'slug',
+  signature: 'signature',
+  attestationRole: 'code',
+  grantsAuthority: 'bool',
+  attestationPurpose: 'code',
+  signaturePresent: 'bool',
+  signatureAlgorithm: 'slug',
+  signerKid: 'slug',
+  canonicalMainSha: 'sha1',
+  rule02Blob: 'sha1',
+  rule02Digest: 'sha256',
+  lifecycleTerminalReason: 'code',
+  lifecycleCompletedAt: 'int',
+  authorityConsumptionSha256: 'sha256',
+  acceptanceEvidenceIncomplete: 'bool',
 });
+
+/** Explicit key order for the seal body. contentSha256 and signature are excluded. */
+export const SEALED_EVIDENCE_CANONICAL_KEY_ORDER = Object.freeze([
+  'schemaVersion',
+  'programId',
+  'programRole',
+  'programStatus',
+  'scenarioId',
+  'closeoutSetId',
+  'okStructural',
+  'scenarioVerified',
+  'sessionRefCommitment',
+  'presentationIdCommitment',
+  'presentationBindingCommitment',
+  'observationDigest',
+  'canonicalMainSha',
+  'rule02Blob',
+  'rule02Digest',
+  'governanceRevision',
+  'attemptId',
+  'operationPlanSha256',
+  'authorityConsumptionSha256',
+  'lifecycleTerminalReason',
+  'lifecycleCompletedAt',
+  'acceptanceClass',
+  'authenticLiveAcceptance',
+  'grantsAuthority',
+  'attestationPurpose',
+  'attestationRole',
+  'signaturePresent',
+  'signatureAlgorithm',
+  'signerKid',
+  'acceptanceEvidenceIncomplete',
+]);
+
+const REQUIRED_SEAL_FIELDS = Object.freeze([
+  'schemaVersion',
+  'programId',
+  'scenarioId',
+  'closeoutSetId',
+  'sessionRefCommitment',
+  'presentationIdCommitment',
+  'presentationBindingCommitment',
+  'observationDigest',
+]);
+
+const SEAL_SHAPE_MARKERS = Object.freeze([
+  'schemaVersion',
+  'closeoutSetId',
+  'contentSha256',
+  'observationDigest',
+  'sessionRefCommitment',
+]);
 
 
 const MAX_DEPTH = 6;
@@ -199,6 +307,86 @@ function asIdent(value) {
   return value;
 }
 
+function asSignature(value) {
+  if (typeof value !== 'string' || containsReservedAuthenticToken(value) || SECRET_WORD.test(value)) return undefined;
+  if (!DETACHED_SIGNATURE.test(value)) return undefined;
+  return value;
+}
+
+function isSealShaped(value) {
+  return SEAL_SHAPE_MARKERS.some((key) => Object.prototype.hasOwnProperty.call(value, key));
+}
+
+/**
+ * Digest of the projected public body. Caller-supplied contentSha256 and raw
+ * signature bytes are not inputs. Key order is SEALED_EVIDENCE_CANONICAL_KEY_ORDER.
+ */
+export function digestProjectedSealBody(projected) {
+  const body = {};
+  const source = isPlainObject(projected) ? projected : {};
+  for (const key of SEALED_EVIDENCE_CANONICAL_KEY_ORDER) {
+    if (source[key] !== undefined) body[key] = source[key];
+  }
+  return createHash('sha256').update(JSON.stringify(body), 'utf8').digest('hex');
+}
+
+function absorbIncomplete(out, projected) {
+  if (isPlainObject(projected) && projected.acceptanceEvidenceIncomplete === true) {
+    out.acceptanceEvidenceIncomplete = true;
+  } else if (Array.isArray(projected)) {
+    for (const item of projected) {
+      if (isPlainObject(item) && item.acceptanceEvidenceIncomplete === true) {
+        out.acceptanceEvidenceIncomplete = true;
+      }
+    }
+  }
+}
+
+function countersContradict(out) {
+  const greater = (left, right) => Number.isSafeInteger(out[left])
+    && Number.isSafeInteger(out[right])
+    && out[left] > out[right];
+  if (greater('sqlSuccessCount', 'sqlAttemptCount')) return true;
+  if (greater('sqlObservedSuccess', 'sqlAttempted')) return true;
+  if (greater('sqlRollbackCount', 'sqlAttemptCount')) return true;
+  if (
+    Number.isSafeInteger(out.sqlSuccessCount)
+    && Number.isSafeInteger(out.sqlRollbackCount)
+    && Number.isSafeInteger(out.sqlAttemptCount)
+    && out.sqlSuccessCount + out.sqlRollbackCount > out.sqlAttemptCount
+  ) {
+    return true;
+  }
+  if (out.passed === true && out.failed === true) return true;
+  if (out.committed === true && out.rolledBack === true) return true;
+  return false;
+}
+
+function finalizeProjectedObject(out) {
+  if (Object.prototype.hasOwnProperty.call(out, 'authenticLiveAcceptance')) {
+    out.authenticLiveAcceptance = false;
+  }
+  if (Object.prototype.hasOwnProperty.call(out, 'grantsAuthority')) {
+    out.grantsAuthority = false;
+  }
+  if (containsReservedAuthenticToken(out.acceptanceClass)) {
+    out.acceptanceClass = NON_AUTHENTIC_ACCEPTANCE_CLASS;
+  }
+  if (out.programStatus === 'COMPLETE') {
+    out.programStatus = 'FIXTURE_STRUCTURAL';
+    out.acceptanceEvidenceIncomplete = true;
+  }
+  if (countersContradict(out)) out.acceptanceEvidenceIncomplete = true;
+  if (!isSealShaped(out)) return out;
+  out.authenticLiveAcceptance = false;
+  out.grantsAuthority = false;
+  for (const key of REQUIRED_SEAL_FIELDS) {
+    if (out[key] === undefined) out.acceptanceEvidenceIncomplete = true;
+  }
+  out.contentSha256 = digestProjectedSealBody(out);
+  return out;
+}
+
 function projectField(kind, value, depth) {
   if (depth > MAX_DEPTH) return undefined;
   switch (kind) {
@@ -215,6 +403,8 @@ function projectField(kind, value, depth) {
       return asSlug(value);
     case 'ident':
       return asIdent(value);
+    case 'signature':
+      return asSignature(value);
     case 'sha256':
       return typeof value === 'string' && !containsReservedAuthenticToken(value) && SHA256.test(value) ? value : undefined;
     case 'sha1':
@@ -244,17 +434,47 @@ function projectField(kind, value, depth) {
 }
 
 function projectSchemaObject(value, depth) {
-  if (!isPlainObject(value) || depth > MAX_DEPTH) return Object.freeze({});
+  if (!isPlainObject(value)) return Object.freeze({});
+  if (depth > MAX_DEPTH) {
+    return Object.freeze(
+      Object.keys(value).length > 0 ? { acceptanceEvidenceIncomplete: true } : {},
+    );
+  }
   const out = {};
   for (const [key, child] of Object.entries(value)) {
+    if (PUBLIC_PREIMAGE_DENY.has(key)) continue;
     if (LEGACY_CONTAINERS.has(key)) {
-      if (isPlainObject(child)) out[key] = projectSchemaObject(child, depth + 1);
+      if (isPlainObject(child)) {
+        const legacy = projectSchemaObject(child, depth + 1);
+        out[key] = legacy;
+        absorbIncomplete(out, legacy);
+      }
       continue;
     }
     const kind = FIELD_SCHEMA[key];
     if (!kind) continue;
-    if (key === 'authenticLiveAcceptance') {
+    if (key === 'authenticLiveAcceptance' || key === 'grantsAuthority') {
       out[key] = false;
+      continue;
+    }
+    if ((key === 'attestationPurpose' || key === 'attestationRole') && (
+      EXECUTION_CAPABILITY_PURPOSES.has(child)
+      || containsReservedAuthenticToken(child)
+    )) {
+      out.acceptanceEvidenceIncomplete = true;
+      continue;
+    }
+    if ((kind === 'codeList' || kind === 'objectList') && Array.isArray(child)) {
+      const validCount = kind === 'codeList'
+        ? child.filter((item) => asCode(item) != null).length
+        : child.filter((item) => isPlainObject(item)).length;
+      if (validCount > MAX_ARRAY) out.acceptanceEvidenceIncomplete = true;
+    }
+    if ((kind === 'object' || kind === 'objectList') && depth >= MAX_DEPTH) {
+      const nested = kind === 'object'
+        ? (isPlainObject(child) && Object.keys(child).length > 0)
+        : (Array.isArray(child) && child.some((item) => isPlainObject(item) && Object.keys(item).length > 0));
+      if (nested) out.acceptanceEvidenceIncomplete = true;
       continue;
     }
     if (key === 'acceptanceClass' && containsReservedAuthenticToken(child)) {
@@ -266,15 +486,12 @@ function projectSchemaObject(value, depth) {
       out[key] = NON_AUTHENTIC_ACCEPTANCE_CLASS;
       continue;
     }
-    if (projected !== undefined) out[key] = projected;
+    if (projected !== undefined) {
+      out[key] = projected;
+      absorbIncomplete(out, projected);
+    }
   }
-  if (Object.prototype.hasOwnProperty.call(out, 'authenticLiveAcceptance')) {
-    out.authenticLiveAcceptance = false;
-  }
-  if (containsReservedAuthenticToken(out.acceptanceClass)) {
-    out.acceptanceClass = NON_AUTHENTIC_ACCEPTANCE_CLASS;
-  }
-  return Object.freeze(out);
+  return Object.freeze(finalizeProjectedObject(out));
 }
 
 function stripReservedDeep(value) {
@@ -285,7 +502,7 @@ function stripReservedDeep(value) {
   if (!isPlainObject(value)) return value;
   const out = {};
   for (const [key, child] of Object.entries(value)) {
-    if (key === 'authenticLiveAcceptance') {
+    if (key === 'authenticLiveAcceptance' || key === 'grantsAuthority') {
       out[key] = false;
       continue;
     }
@@ -312,6 +529,11 @@ function withRedactionStatus(projected) {
     redactionFinding: 'S2_EVIDENCE_REDACTION_001_OPEN',
   };
   if (Object.prototype.hasOwnProperty.call(next, 'authenticLiveAcceptance')) next.authenticLiveAcceptance = false;
+  if (Object.prototype.hasOwnProperty.call(next, 'grantsAuthority')) next.grantsAuthority = false;
+  if (next.programStatus === 'COMPLETE') {
+    next.programStatus = 'FIXTURE_STRUCTURAL';
+    next.acceptanceEvidenceIncomplete = true;
+  }
   if (containsReservedAuthenticToken(next.acceptanceClass)) next.acceptanceClass = NON_AUTHENTIC_ACCEPTANCE_CLASS;
   return sealGeneric(Object.freeze(next));
 }
@@ -340,7 +562,7 @@ export function projectLegacyRunnerEvidenceEnvelope(parts = {}) {
 }
 
 export function sanitizeRunnerSuccessResult(result) {
-  return projectSanitizedOperationalEvidence({
+  const payload = {
     ok: result?.ok === true,
     decision: asCode(result?.decision) || (result?.ok === true ? 'ALLOW' : 'DENY'),
     suitePath: result?.suitePath,
@@ -373,7 +595,30 @@ export function sanitizeRunnerSuccessResult(result) {
     fencingEpoch: result?.fencingEpoch,
     observedLeaseVersion: result?.observedLeaseVersion,
     postgresActions: result?.postgresActions,
-  });
+  };
+  if (isPlainObject(result)) {
+    for (const key of [
+      'okStructural',
+      'scenarioVerified',
+      'programRole',
+      'programStatus',
+      'programId',
+      'scenarioId',
+      'sessionRefCommitment',
+      'presentationIdCommitment',
+      'presentationBindingCommitment',
+      'contentSha256',
+      'observationDigest',
+      'schemaVersion',
+      'closeoutSetId',
+      'signature',
+      'attestationRole',
+    ]) {
+      if (result[key] !== undefined) payload[key] = result[key];
+    }
+    if (Object.prototype.hasOwnProperty.call(result, 'grantsAuthority')) payload.grantsAuthority = false;
+  }
+  return projectSanitizedOperationalEvidence(payload);
 }
 
 export function sanitizeRunnerFailureResult(result, err) {
@@ -394,6 +639,7 @@ export function sanitizeRunnerFailureResult(result, err) {
     operational: false,
     standingAuthority: false,
     authenticLiveAcceptance: false,
+    grantsAuthority: false,
     testOnly: base.testOnly === true,
   });
 }
@@ -408,6 +654,7 @@ export function sanitizeCliTransportBoundary(payload) {
     observedSqlExecution: source.observedSqlExecution === true,
     cliExitCode: Number.isSafeInteger(source.cliExitCode) ? source.cliExitCode : null,
     authenticLiveAcceptance: false,
+    ...(Object.prototype.hasOwnProperty.call(projected, 'grantsAuthority') ? { grantsAuthority: false } : {}),
   }));
 }
 

@@ -38,6 +38,87 @@ export const B6_REAL_SQL_PROVEN = false;
 export const AUTHENTIC_LIVE_AGGREGATE_PASS_OBSERVED = false;
 export const B6_SQL_CASE_ACCEPTANCE = 'SQL_CASE_ACCEPTANCE';
 export const B6_LIFECYCLE_ACCEPTANCE = 'LIFECYCLE_ACCEPTANCE';
+export const S2_B6_SCENARIO_EVIDENCE_ATTESTATION = 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION';
+export const B6_SCENARIO_EVIDENCE_SCHEMA_VERSION = 'B6_SCENARIO_EVIDENCE_V1';
+export const B6_FUTURE_LIVE_DISCRIMINATORS = Object.freeze({
+  M14: 'FUTURE_LIVE',
+  M15: 'FUTURE_LIVE',
+  M16: 'FUTURE_LIVE',
+});
+
+const B6_REQUIRED_CLOSEOUT_SCENARIOS = Object.freeze([
+  'P_BIND_RELEASE',
+  'R_REPLAY',
+  'B_ROLLBACK',
+  'S_STOP',
+  'S_REVOKE',
+]);
+
+const PROGRAM_ROLE_BY_SCENARIO = Object.freeze({
+  P_BIND_RELEASE: 'P',
+  R_REPLAY: 'R',
+  B_ROLLBACK: 'B',
+  S_STOP: 'S_STOP',
+  S_REVOKE: 'S_REVOKE',
+});
+
+const FIXTURE_GOVERNANCE_PINS = Object.freeze({
+  canonicalMainSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  rule02Blob: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+  rule02Digest: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+  governanceRevision: 'FIXTURE_STRUCTURAL_NOT_A_GRANT',
+});
+
+const SEAL_BODY_KEYS = Object.freeze([
+  'acceptanceClass',
+  'attestationRole',
+  'attemptId',
+  'authenticLiveAcceptance',
+  'canonicalMainSha',
+  'closeoutSetId',
+  'fixtureClass',
+  'governanceRevision',
+  'grantsAuthority',
+  'lifecycleTerminalReason',
+  'observationDigest',
+  'operationPlanSha256',
+  'presentationBindingCommitment',
+  'presentationIdCommitment',
+  'programId',
+  'programRole',
+  'rule02Blob',
+  'rule02Digest',
+  'scenarioId',
+  'schemaVersion',
+  'sessionRefCommitment',
+]);
+
+const KNOWN_TRANSACTION_OUTCOMES = new Set([
+  'NOT_A_MUTATION',
+  'PLAN_BOUND',
+  'NOT_EXECUTED',
+  'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
+  'CONSUMED',
+  'COMMITTED',
+  'OBSERVED',
+  'REPLAY_DENIED',
+  'ROLLBACK_OBSERVED',
+  'ROLLBACK_UNVERIFIED',
+  'COMMIT_OUTCOME_UNCERTAIN',
+  'RECONCILIATION_UNRESOLVED',
+  'STOPPED',
+  'SESSION_INVALIDATED',
+  'SESSION_NOT_LIVE',
+  'ORDER_VIOLATION',
+]);
+
+const NON_ACCEPTING_OUTCOMES = new Set([
+  'ROLLBACK_UNVERIFIED',
+  'COMMIT_OUTCOME_UNCERTAIN',
+  'RECONCILIATION_UNRESOLVED',
+  'SESSION_NOT_LIVE',
+  'ORDER_VIOLATION',
+]);
 
 const REQUIRED_SQL_CASES = Object.freeze([
   'GENUINE_OWNER_AUTHORIZED_SESSION_PROVENANCE',
@@ -265,9 +346,27 @@ function honestNegativeObservation(caseId, evidence, authorization) {
 }
 
 function countedSql(source) {
-  const sqlAttempted = Number.isSafeInteger(source?.sqlAttempted) ? source.sqlAttempted : 0;
-  const sqlObservedSuccess = Number.isSafeInteger(source?.sqlObservedSuccess) ? source.sqlObservedSuccess : 0;
+  if (!source || typeof source !== 'object') return null;
+  if (!Object.prototype.hasOwnProperty.call(source, 'sqlAttempted')) return null;
+  if (!Object.prototype.hasOwnProperty.call(source, 'sqlObservedSuccess')) return null;
+  const sqlAttempted = source.sqlAttempted;
+  const sqlObservedSuccess = source.sqlObservedSuccess;
+  if (!Number.isSafeInteger(sqlAttempted) || !Number.isSafeInteger(sqlObservedSuccess)) return null;
+  if (sqlAttempted < 0 || sqlObservedSuccess < 0 || sqlObservedSuccess > sqlAttempted) return null;
   return { sqlAttempted, sqlObservedSuccess };
+}
+
+function independentOperationReceipt(action, evidence) {
+  const receipt = Object.freeze({
+    kind: 'B6_INDEPENDENT_OPERATION_RECEIPT',
+    action,
+    attemptId: evidence.attemptId,
+    sessionRef: evidence.sessionRef,
+    operationPlanSha256: evidence.operationPlanSha256,
+    producer: 'BOUNDARY_OR_LIFECYCLE',
+  });
+  rememberProducer(receipt);
+  return receipt;
 }
 
 async function caseOuterConsumption(ctx) {
@@ -279,6 +378,7 @@ async function caseOuterConsumption(ctx) {
   const evidence = sessionEvidence(ctx);
   if (!evidence) return { ok: false, reason: 'PRODUCER_BINDING' };
   const sql = countedSql(observed);
+  if (!sql) return { ok: false, reason: 'SQL_COUNTS_MISSING_OR_CONTRADICTORY' };
   const observation = sealSqlObservation('OUTER_CONSUMPTION_COUNT', {
     attemptId: evidence.attemptId,
     sessionRef: evidence.sessionRef,
@@ -345,7 +445,13 @@ async function caseBind(ctx) {
     fencingEpochPresent,
     observedVersionPresent,
   });
-  return { ok: true, caseId: 'AUTHORIZED_BIND_COMMITTED', observation, bound };
+  return {
+    ok: true,
+    caseId: 'AUTHORIZED_BIND_COMMITTED',
+    observation,
+    bound,
+    receipt: independentOperationReceipt('AUTHORIZED_BIND_COMMITTED', evidence),
+  };
 }
 
 async function caseRelease(ctx) {
@@ -392,7 +498,12 @@ async function caseRelease(ctx) {
     fencingEpochPresent,
     observedVersionPresent,
   });
-  return { ok: true, caseId: 'FRESH_CONTEXT_RELEASE', observation };
+  return {
+    ok: true,
+    caseId: 'FRESH_CONTEXT_RELEASE',
+    observation,
+    receipt: independentOperationReceipt('FRESH_CONTEXT_RELEASE', evidence),
+  };
 }
 
 async function caseFencing(ctx) {
@@ -434,12 +545,14 @@ async function caseFencing(ctx) {
   ) {
     return { ok: false, reason: 'FENCING_IS_NOT_EXPECTED_VERSION' };
   }
+  const fencingSql = countedSql(observed);
+  if (!fencingSql) return { ok: false, reason: 'SQL_COUNTS_MISSING_OR_CONTRADICTORY' };
   const observation = sealSqlObservation('LEASE_FENCING_OWNERSHIP', {
     attemptId: evidence.attemptId,
     sessionRef: evidence.sessionRef,
     operationPlanSha256: evidence.operationPlanSha256,
-    sqlAttempted: Number.isSafeInteger(observed.sqlAttempted) ? observed.sqlAttempted : 0,
-    sqlObservedSuccess: Number.isSafeInteger(observed.sqlObservedSuccess) ? observed.sqlObservedSuccess : 0,
+    sqlAttempted: fencingSql.sqlAttempted,
+    sqlObservedSuccess: fencingSql.sqlObservedSuccess,
     transactionOutcome: 'OBSERVED',
     unauthorizedRowCount: 0,
     leaseIdPresent: true,
@@ -456,12 +569,19 @@ async function caseReplay(ctx) {
   if (!observed) return { ok: false, reason: 'REPLAY_PRODUCER_MISSING' };
   const evidence = sessionEvidence(ctx);
   if (!evidence) return { ok: false, reason: 'REPLAY' };
-  if (
-    observed.replayDenied !== true
-    || observed.executed !== true
-    || observed.authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
-    || observed.testOnly === true
-  ) {
+  const registryReplay = observed.durable === true
+    && observed.testOnly !== true
+    && observed.replayDenied === true
+    && observed.executed === true
+    && observed.orderViolation !== true
+    && observed.sessionNotLive !== true
+    && observed.authorization !== 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+    && (
+      observed.registryDecision === 'DENY_REPLAY'
+      || observed.registryDecision === 'JTI_REPLAY'
+      || observed.registryDecision === 'JTI_UNIQUE_CONFLICT'
+    );
+  if (!registryReplay) {
     const authorization = observed.authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
       ? 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
       : 'NOT_EXECUTED';
@@ -472,12 +592,14 @@ async function caseReplay(ctx) {
       honestNonExecution: true,
     };
   }
+  const replaySql = countedSql(observed);
+  if (!replaySql) return { ok: false, reason: 'SQL_COUNTS_MISSING_OR_CONTRADICTORY' };
   const observation = sealSqlObservation('COMMITTED_OPERATIONAL_REPLAY_DENIAL', {
     attemptId: evidence.attemptId,
     sessionRef: evidence.sessionRef,
     operationPlanSha256: evidence.operationPlanSha256,
-    sqlAttempted: Number.isSafeInteger(observed.sqlAttempted) ? observed.sqlAttempted : 0,
-    sqlObservedSuccess: 0,
+    sqlAttempted: replaySql.sqlAttempted,
+    sqlObservedSuccess: replaySql.sqlObservedSuccess,
     transactionOutcome: 'REPLAY_DENIED',
     unauthorizedRowCount: 0,
     leaseIdPresent: false,
@@ -513,12 +635,14 @@ async function caseAtomic(ctx) {
   if (observed.auditOk !== true || observed.evidenceOk !== true || observed.taskOk !== true || observed.leaseOk !== true) {
     return { ok: false, reason: 'ATOMICITY' };
   }
+  const atomicSql = countedSql(observed);
+  if (!atomicSql) return { ok: false, reason: 'SQL_COUNTS_MISSING_OR_CONTRADICTORY' };
   const observation = sealSqlObservation('ATOMIC_TASK_CLAIM_LEASE_AUDIT_EVIDENCE', {
     attemptId: evidence.attemptId,
     sessionRef: evidence.sessionRef,
     operationPlanSha256: evidence.operationPlanSha256,
-    sqlAttempted: Number.isSafeInteger(observed.sqlAttempted) ? observed.sqlAttempted : 0,
-    sqlObservedSuccess: Number.isSafeInteger(observed.sqlObservedSuccess) ? observed.sqlObservedSuccess : 0,
+    sqlAttempted: atomicSql.sqlAttempted,
+    sqlObservedSuccess: atomicSql.sqlObservedSuccess,
     transactionOutcome: 'COMMITTED',
     unauthorizedRowCount: 0,
     leaseIdPresent: true,
@@ -552,12 +676,17 @@ async function caseRollback(ctx) {
     };
   }
   if (observed.unauthorizedRowCount !== 0) return { ok: false, reason: 'ROWS' };
+  if (observed.transactionOutcome !== 'ROLLBACK_OBSERVED') {
+    return { ok: false, reason: 'UNKNOWN_OR_UNVERIFIED_ROLLBACK' };
+  }
+  const rollbackSql = countedSql(observed);
+  if (!rollbackSql) return { ok: false, reason: 'SQL_COUNTS_MISSING_OR_CONTRADICTORY' };
   const observation = sealSqlObservation('FAILURE_ROLLBACK_NO_UNAUTHORIZED_ROWS', {
     attemptId: evidence.attemptId,
     sessionRef: evidence.sessionRef,
     operationPlanSha256: evidence.operationPlanSha256,
-    sqlAttempted: Number.isSafeInteger(observed.sqlAttempted) ? observed.sqlAttempted : 0,
-    sqlObservedSuccess: 0,
+    sqlAttempted: rollbackSql.sqlAttempted,
+    sqlObservedSuccess: rollbackSql.sqlObservedSuccess,
     transactionOutcome: 'ROLLBACK_OBSERVED',
     unauthorizedRowCount: 0,
     leaseIdPresent: false,
@@ -754,7 +883,7 @@ export async function executeB6PositiveSqlProof(input = {}) {
     if (!outcome?.ok || outcome.observation?.producer !== 'BOUNDARY_OR_LIFECYCLE') {
       return deny('DENY_SQL_OBSERVATIONS', [caseId, outcome?.reason || 'OBSERVATION_NOT_DERIVED']);
     }
-    cases.push(Object.freeze({
+    const caseRow = {
       ...outcome.observation.record,
       caseId,
       acceptanceKind: B6_SQL_CASE_ACCEPTANCE,
@@ -765,7 +894,9 @@ export async function executeB6PositiveSqlProof(input = {}) {
       testOnly: false,
       cloned: false,
       forged: false,
-    }));
+    };
+    if (outcome.receipt) caseRow.receipt = outcome.receipt;
+    cases.push(Object.freeze(caseRow));
   }
   const identity = getB6SessionIdentity(input.session);
   const plan = getB6SessionPlan(input.session);
@@ -817,8 +948,12 @@ function caseCountsTruthful(entry) {
   if (!Number.isSafeInteger(attempted) || attempted < 0) return false;
   if (!Number.isSafeInteger(success) || success < 0 || success > attempted) return false;
   const outcome = entry.transactionOutcome;
+  if (typeof outcome !== 'string' || !KNOWN_TRANSACTION_OUTCOMES.has(outcome)) return false;
   if (outcome === 'NOT_EXECUTED' || outcome === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED') {
     return attempted === 0 && success === 0 && entry.passed !== true && entry.negativeExecuted === false;
+  }
+  if (NON_ACCEPTING_OUTCOMES.has(outcome)) {
+    return entry.passed !== true;
   }
   if (
     (entry.caseId === 'AUTHORIZED_BIND_COMMITTED' || entry.caseId === 'FRESH_CONTEXT_RELEASE')
@@ -833,6 +968,7 @@ function requiredSqlCasesPresent(sqlPhase) {
   const cases = Array.isArray(sqlPhase?.cases) ? sqlPhase.cases : null;
   if (!cases || cases.length !== REQUIRED_SQL_CASES.length) return false;
   const seen = new Set();
+  const seenReceipts = new Set();
   for (const entry of cases) {
     if (!entry || typeof entry !== 'object' || typeof entry.caseId !== 'string') return false;
     if (seen.has(entry.caseId) || !REQUIRED_SQL_CASES.includes(entry.caseId)) return false;
@@ -848,6 +984,9 @@ function requiredSqlCasesPresent(sqlPhase) {
     const receipt = entry.receipt;
     if (receipt != null) {
       if (typeof receipt !== 'object') return false;
+      if (seenReceipts.has(receipt)) return false;
+      seenReceipts.add(receipt);
+      if (receipt.action != null && receipt.action !== entry.caseId) return false;
       if (receipt.cloned === true || receipt.testOnly === true || receipt.forged === true) return false;
       if (receipt.producer != null && receipt.producer !== 'BOUNDARY_OR_LIFECYCLE') return false;
       if (receipt.attemptId !== sqlPhase.attemptId) return false;
@@ -1412,9 +1551,9 @@ export function serializeTrustedLatchedAggregateEvidence(aggregate, expectedBind
     liveExecuted: authentic ? projected.liveExecuted === true : false,
     sqlProven: authentic ? projected.sqlProven === true : false,
     scenarioBudget: typeof projected.scenarioBudget === 'string' ? projected.scenarioBudget : null,
-    sqlAttemptCount: Number.isSafeInteger(projected.sqlAttemptCount) ? projected.sqlAttemptCount : 0,
-    sqlSuccessCount: Number.isSafeInteger(projected.sqlSuccessCount) ? projected.sqlSuccessCount : 0,
-    sqlRollbackCount: Number.isSafeInteger(projected.sqlRollbackCount) ? projected.sqlRollbackCount : 0,
+    sqlAttemptCount: Number.isSafeInteger(projected.sqlAttemptCount) ? projected.sqlAttemptCount : null,
+    sqlSuccessCount: Number.isSafeInteger(projected.sqlSuccessCount) ? projected.sqlSuccessCount : null,
+    sqlRollbackCount: Number.isSafeInteger(projected.sqlRollbackCount) ? projected.sqlRollbackCount : null,
     cases: Array.isArray(projected.cases) ? projected.cases : [],
     observations: Array.isArray(projected.observations) ? projected.observations : [],
     attemptId: authentic ? projected.attemptId : null,
@@ -1425,6 +1564,344 @@ export function serializeTrustedLatchedAggregateEvidence(aggregate, expectedBind
       : 'S2_EVIDENCE_REDACTION_001_OPEN',
   };
   return JSON.stringify(body);
+}
+
+function sha256Utf8(text) {
+  return createHash('sha256').update(String(text), 'utf8').digest('hex');
+}
+
+function isSha256Hex(value) {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+}
+
+function isSha1Hex(value) {
+  return typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
+}
+
+function isScenarioCode(value) {
+  return typeof value === 'string' && /^[A-Z0-9_.:-]{1,96}$/.test(value);
+}
+
+function isAttemptToken(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,96}$/.test(value);
+}
+
+function canonicalSealBody(body) {
+  const ordered = {};
+  for (const key of SEAL_BODY_KEYS) ordered[key] = body[key];
+  return JSON.stringify(ordered);
+}
+
+function denySeal(decision, reasons) {
+  return Object.freeze({
+    ok: false,
+    decision,
+    reasons: Object.freeze(reasons),
+    record: null,
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    okStructural: false,
+    scenarioVerified: false,
+    programStatus: 'INCOMPLETE',
+  });
+}
+
+/**
+ * Fixture trust interface. No private key is generated.
+ * Public seals keep authenticLiveAcceptance and grantsAuthority false.
+ */
+export function sealScenarioEvidence(input = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return denySeal('DENY_MALFORMED', ['SEAL_INPUT_REQUIRED']);
+  }
+  if (input.authenticLiveAcceptance === true) {
+    return denySeal('DENY_AUTHENTIC_PROMOTION', ['SEALED_RECORD_CANNOT_BE_AUTHENTIC']);
+  }
+  if (input.grantsAuthority === true) {
+    return denySeal('DENY_GRANT', ['SEALED_RECORD_GRANTS_NO_AUTHORITY']);
+  }
+  if (input.signature != null) {
+    return denySeal('DENY_TRUST_ANCHOR_UNAVAILABLE', ['NO_PRIVATE_KEY_FIXTURE_INTERFACE']);
+  }
+  if (input.attestationRole != null && input.attestationRole !== S2_B6_SCENARIO_EVIDENCE_ATTESTATION) {
+    return denySeal('DENY_ATTESTATION_ROLE', ['S2_B6_SCENARIO_EVIDENCE_ATTESTATION_REQUIRED']);
+  }
+  const scenarioId = input.scenarioId;
+  if (!B6_REQUIRED_CLOSEOUT_SCENARIOS.includes(scenarioId)) {
+    return denySeal('DENY_SCENARIO', ['UNKNOWN_SCENARIO']);
+  }
+  if (!isAttemptToken(input.attemptId)) return denySeal('DENY_ATTEMPT', ['ATTEMPT_ID_REQUIRED']);
+  const programId = typeof input.programId === 'string' ? input.programId : 'B6_OFFLINE_PROGRAM';
+  if (!isScenarioCode(programId)) return denySeal('DENY_PROGRAM', ['PROGRAM_ID_REQUIRED']);
+  const closeoutSetId = typeof input.closeoutSetId === 'string' ? input.closeoutSetId : 'B6_OFFLINE_CLOSEOUT';
+  if (!isScenarioCode(closeoutSetId)) return denySeal('DENY_CLOSEOUT_SET', ['CLOSEOUT_SET_REQUIRED']);
+  if (input.canonicalMainSha != null && !isSha1Hex(input.canonicalMainSha)) {
+    return denySeal('DENY_PIN', ['CANONICAL_MAIN_SHA']);
+  }
+  if (input.rule02Blob != null && !isSha1Hex(input.rule02Blob)) return denySeal('DENY_PIN', ['RULE02_BLOB']);
+  if (input.rule02Digest != null && !isSha256Hex(input.rule02Digest)) return denySeal('DENY_PIN', ['RULE02_DIGEST']);
+  if (input.governanceRevision != null && !isScenarioCode(input.governanceRevision)) {
+    return denySeal('DENY_PIN', ['GOVERNANCE_REVISION']);
+  }
+  if (input.fixtureClass != null && input.fixtureClass !== 'FIXTURE_STRUCTURAL') {
+    return denySeal('DENY_FIXTURE_CLASS', ['OFFLINE_FIXTURE_STRUCTURAL_ONLY']);
+  }
+  let sessionRefCommitment = input.sessionRefCommitment;
+  if (!isSha256Hex(sessionRefCommitment)) {
+    if (typeof input.sessionRef !== 'string' || input.sessionRef.length === 0) {
+      return denySeal('DENY_SESSION_COMMITMENT', ['SESSION_REF_COMMITMENT_REQUIRED']);
+    }
+    sessionRefCommitment = sha256Utf8(input.sessionRef);
+  }
+  if (!isSha256Hex(input.operationPlanSha256)) {
+    return denySeal('DENY_PLAN', ['OPERATION_PLAN_SHA256_REQUIRED']);
+  }
+  const lifecycleTerminalReason = isScenarioCode(input.lifecycleTerminalReason)
+    ? input.lifecycleTerminalReason
+    : 'NOT_EXECUTED';
+  const body = {
+    schemaVersion: B6_SCENARIO_EVIDENCE_SCHEMA_VERSION,
+    attestationRole: S2_B6_SCENARIO_EVIDENCE_ATTESTATION,
+    programId,
+    scenarioId,
+    programRole: PROGRAM_ROLE_BY_SCENARIO[scenarioId],
+    attemptId: input.attemptId,
+    sessionRefCommitment,
+    operationPlanSha256: input.operationPlanSha256,
+    closeoutSetId,
+    observationDigest: isSha256Hex(input.observationDigest)
+      ? input.observationDigest
+      : sha256Utf8(JSON.stringify({
+        scenarioId,
+        attemptId: input.attemptId,
+        lifecycleTerminalReason,
+        fixtureClass: 'FIXTURE_STRUCTURAL',
+      })),
+    presentationIdCommitment: isSha256Hex(input.presentationIdCommitment)
+      ? input.presentationIdCommitment
+      : sha256Utf8(`PUBLIC_PRESENTATION_ABSENT:${scenarioId}:${input.attemptId}`),
+    presentationBindingCommitment: isSha256Hex(input.presentationBindingCommitment)
+      ? input.presentationBindingCommitment
+      : sha256Utf8(`PUBLIC_BINDING_ABSENT:${scenarioId}:${input.attemptId}`),
+    acceptanceClass: 'STRUCTURAL_CONTRACT_VALIDATION',
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    lifecycleTerminalReason,
+    fixtureClass: 'FIXTURE_STRUCTURAL',
+    canonicalMainSha: isSha1Hex(input.canonicalMainSha) ? input.canonicalMainSha : FIXTURE_GOVERNANCE_PINS.canonicalMainSha,
+    rule02Blob: isSha1Hex(input.rule02Blob) ? input.rule02Blob : FIXTURE_GOVERNANCE_PINS.rule02Blob,
+    rule02Digest: isSha256Hex(input.rule02Digest) ? input.rule02Digest : FIXTURE_GOVERNANCE_PINS.rule02Digest,
+    governanceRevision: isScenarioCode(input.governanceRevision)
+      ? input.governanceRevision
+      : FIXTURE_GOVERNANCE_PINS.governanceRevision,
+  };
+  const contentSha256 = sha256Utf8(canonicalSealBody(body));
+  const record = Object.freeze({ ...body, contentSha256 });
+  return Object.freeze({
+    ok: true,
+    decision: 'ALLOW_FIXTURE_SEAL',
+    reasons: Object.freeze(['FIXTURE_STRUCTURAL_NOT_COMPLETE']),
+    record,
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    okStructural: true,
+    scenarioVerified: false,
+    programStatus: 'INCOMPLETE',
+  });
+}
+
+export function verifyScenarioEvidence(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    return denySeal('DENY_SEAL', ['RECORD_REQUIRED']);
+  }
+  if (record.signature != null) {
+    return denySeal('DENY_TRUST_ANCHOR_UNAVAILABLE', ['UNSIGNED_FIXTURE_ONLY']);
+  }
+  if (record.authenticLiveAcceptance !== false) {
+    return denySeal('DENY_AUTHENTIC_PROMOTION', ['AUTHENTIC_LIVE_ACCEPTANCE_MUST_BE_FALSE']);
+  }
+  if (record.grantsAuthority !== false) {
+    return denySeal('DENY_GRANT', ['GRANTS_AUTHORITY_MUST_BE_FALSE']);
+  }
+  if (record.attestationRole !== S2_B6_SCENARIO_EVIDENCE_ATTESTATION) {
+    return denySeal('DENY_ATTESTATION_ROLE', ['S2_B6_SCENARIO_EVIDENCE_ATTESTATION_REQUIRED']);
+  }
+  if (record.schemaVersion !== B6_SCENARIO_EVIDENCE_SCHEMA_VERSION) {
+    return denySeal('DENY_SCHEMA', ['UNKNOWN_SCHEMA_VERSION']);
+  }
+  if (!B6_REQUIRED_CLOSEOUT_SCENARIOS.includes(record.scenarioId)) {
+    return denySeal('DENY_SCENARIO', ['UNKNOWN_SCENARIO']);
+  }
+  if (record.programRole !== PROGRAM_ROLE_BY_SCENARIO[record.scenarioId]) {
+    return denySeal('DENY_ROLE', ['PROGRAM_ROLE']);
+  }
+  if (record.fixtureClass !== 'FIXTURE_STRUCTURAL') {
+    return denySeal('DENY_FIXTURE_CLASS', ['FIXTURE_STRUCTURAL_REQUIRED']);
+  }
+  if (record.acceptanceClass !== 'STRUCTURAL_CONTRACT_VALIDATION') {
+    return denySeal('DENY_ACCEPTANCE_CLASS', ['STRUCTURAL_ONLY']);
+  }
+  if (!isSha256Hex(record.contentSha256)) return denySeal('DENY_DIGEST', ['CONTENT_SHA256']);
+  for (const key of SEAL_BODY_KEYS) {
+    if (record[key] == null || record[key] === '') return denySeal('DENY_SEAL', ['MISSING_FIELD']);
+  }
+  const body = {};
+  for (const key of SEAL_BODY_KEYS) body[key] = record[key];
+  if (sha256Utf8(canonicalSealBody(body)) !== record.contentSha256) {
+    return denySeal('DENY_DIGEST', ['CONTENT_SHA256_MISMATCH']);
+  }
+  return Object.freeze({
+    ok: true,
+    decision: 'ALLOW_FIXTURE_VERIFY',
+    reasons: Object.freeze(['FIXTURE_STRUCTURAL_NOT_COMPLETE']),
+    record: Object.freeze({ ...body, contentSha256: record.contentSha256 }),
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    okStructural: true,
+    scenarioVerified: false,
+    programStatus: 'INCOMPLETE',
+  });
+}
+
+function closeoutResult(ok, decision, reasons, okStructural) {
+  return Object.freeze({
+    ok,
+    decision,
+    reasons: Object.freeze(reasons),
+    programStatus: 'INCOMPLETE',
+    acceptanceClass: 'NOT_EXECUTED',
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    okStructural: okStructural === true,
+    scenarioVerified: false,
+    scenarioBudget: 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
+    liveEligibility: OPS_PILOT_B6_LIVE_ELIGIBILITY === true,
+  });
+}
+
+export function finalizeB6ProgramCloseout(input = {}) {
+  const sealedRecords = input && Array.isArray(input.sealedRecords) ? input.sealedRecords : null;
+  if (!sealedRecords) {
+    return closeoutResult(false, 'DENY_CLOSEOUT', ['SEALED_RECORDS_REQUIRED'], false);
+  }
+  const seenScenarios = new Set();
+  const seenTuples = new Set();
+  let pins = null;
+  for (const record of sealedRecords) {
+    const check = verifyScenarioEvidence(record);
+    if (check.ok !== true) return closeoutResult(false, 'DENY_SEAL', check.reasons, false);
+    if (isAuthenticLiveB6Acceptance(record) === true || isAuthenticLiveB6Acceptance(check.record) === true) {
+      return closeoutResult(false, 'DENY_LATCH', ['SEAL_IS_NOT_AUTHENTIC_LATCH'], false);
+    }
+    const row = check.record;
+    if (seenScenarios.has(row.scenarioId)) {
+      return closeoutResult(false, 'DENY_DUPLICATE_SCENARIO', ['DUPLICATE_SCENARIO'], false);
+    }
+    seenScenarios.add(row.scenarioId);
+    const tuple = `${row.attemptId}\n${row.sessionRefCommitment}\n${row.operationPlanSha256}`;
+    if (seenTuples.has(tuple)) {
+      return closeoutResult(false, 'DENY_CROSS_ATTEMPT_TRANSPLANT', ['TUPLE_NOT_DISTINCT'], false);
+    }
+    seenTuples.add(tuple);
+    const pinKey = [
+      row.programId,
+      row.closeoutSetId,
+      row.canonicalMainSha,
+      row.rule02Blob,
+      row.rule02Digest,
+      row.governanceRevision,
+    ].join('|');
+    if (pins == null) pins = pinKey;
+    else if (pins !== pinKey) return closeoutResult(false, 'DENY_PIN_SET', ['MIXED_PROGRAM_PINS'], false);
+  }
+  const missing = B6_REQUIRED_CLOSEOUT_SCENARIOS.filter((id) => !seenScenarios.has(id));
+  const structural = missing.length === 0;
+  return closeoutResult(
+    true,
+    'ALLOW_STRUCTURAL',
+    structural
+      ? ['OFFLINE_PROGRAM_INCOMPLETE', 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED']
+      : ['PROGRAM_INCOMPLETE', ...missing.map((id) => `MISSING_${id}`)],
+    structural,
+  );
+}
+
+export function projectB6DualChannelStatus(source = {}) {
+  const subject = source && typeof source === 'object' ? source : {};
+  const authentic = OPS_PILOT_B6_LIVE_ELIGIBILITY === true
+    && subject.authenticLiveAcceptance === true
+    && (
+      isAuthenticLiveB6Acceptance(subject) === true
+      || isAuthenticLiveB6Acceptance(subject.aggregate) === true
+    );
+  const structural = subject.okStructural === true || subject.decision === 'ALLOW_STRUCTURAL';
+  return Object.freeze({
+    ok: authentic,
+    okStructural: structural === true,
+    scenarioVerified: false,
+    authenticLiveAcceptance: authentic,
+    grantsAuthority: false,
+    programStatus: 'INCOMPLETE',
+    scenarioBudget: 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
+    liveEligibility: OPS_PILOT_B6_LIVE_ELIGIBILITY === true,
+  });
+}
+
+export function evaluateB6SqlCountObservation(source) {
+  const attempted = source && source.sqlAttempted;
+  const success = source && source.sqlObservedSuccess;
+  const contradictory = Number.isSafeInteger(attempted)
+    && Number.isSafeInteger(success)
+    && (success > attempted || attempted < 0 || success < 0);
+  const counts = countedSql(source);
+  if (!counts) {
+    return Object.freeze({
+      ok: false,
+      decision: contradictory ? 'DENY_CONTRADICTORY_SQL_COUNTS' : 'DENY_MISSING_SQL_COUNTS',
+      sqlAttempted: null,
+      sqlObservedSuccess: null,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+  }
+  return Object.freeze({
+    ok: true,
+    decision: 'SQL_COUNTS_OBSERVED',
+    sqlAttempted: counts.sqlAttempted,
+    sqlObservedSuccess: counts.sqlObservedSuccess,
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+  });
+}
+
+export function assessB6CaseOutcome(entry) {
+  if (!entry || typeof entry !== 'object') {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_UNKNOWN_OUTCOME',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+  }
+  if (!caseCountsTruthful(entry)) {
+    const outcome = entry.transactionOutcome;
+    const decision = typeof outcome !== 'string' || !KNOWN_TRANSACTION_OUTCOMES.has(outcome)
+      ? 'DENY_UNKNOWN_OUTCOME'
+      : 'DENY_CONTRADICTORY_OR_NON_ACCEPTANCE';
+    return Object.freeze({
+      ok: false,
+      decision,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+  }
+  return Object.freeze({
+    ok: true,
+    decision: 'COUNTS_COHERENT',
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    scenarioVerified: false,
+  });
 }
 
 const lifecycleReceiptSlots = new WeakMap();
@@ -1765,6 +2242,11 @@ function r8SeamPlan(attemptId) {
       authorization: 'INCLUDED_IN_GRANT_BUDGET',
     }],
     workerMcpProductionAuthority: 'DENY',
+    scenarioRole: 'P_BIND_RELEASE',
+    attemptRole: 'POSITIVE_BIND_RELEASE',
+    scenarioId: 'P_BIND_RELEASE',
+    preExecutionReplayTargetRule: 'NOT_APPLICABLE',
+
   });
 }
 
