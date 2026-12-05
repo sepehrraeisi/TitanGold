@@ -144,3 +144,19 @@ describe('ownerControlledTier3LocalRunner SCENARIO retention', () => {
     assert.equal(empty.sealedRecords.length, 0);
   });
 });
+
+describe('PR361 residual runner scenario channel', () => {
+  it('keeps production scenario delivery non-accepting and separate from AUTH', async () => {
+    const harness = await import('../src/disposableOpsPilotDbHarness.js');
+    const channel = await harness.orchestrateOfflineB6ScenarioAttempts([]);
+    assert.equal(channel.testOnlyAcceptance, false);
+    assert.equal(channel.acceptanceChannel, 'SCENARIO');
+    assert.equal(channel.outcomeInvented, false);
+    assert.equal(channel.productionAcceptance, false);
+    assert.equal(channel.programStatus, 'INCOMPLETE');
+    assert.equal(channel.authenticLiveAcceptance, false);
+    const ids = channel.sealedRecords.map((row) => row.scenarioId);
+    assert.deepEqual(ids, ['P_BIND_RELEASE', 'R_REPLAY', 'B_ROLLBACK', 'S_STOP', 'S_REVOKE']);
+    assert.equal(harness.acceptOwnedScenarioEvidence('S_REVOKE', channel.sealedRecords.filter((row) => row.scenarioId === 'P_BIND_RELEASE')).decision, 'DENY_P_ONLY_SEAL');
+  });
+});

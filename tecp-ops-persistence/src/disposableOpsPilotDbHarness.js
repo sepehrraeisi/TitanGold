@@ -3916,37 +3916,113 @@ function harnessOwnedScenarioPlan(planMod, role) {
   });
 }
 
-async function executeOwnedOfflineScenario(boundary, sessionMod, role) {
-  const request = { principalId: 'p1', taskId: 't1', resourceId: 'r1' };
-  const dbl = boundary.createTestOnlyB6DispatchDouble();
-  const seam = sessionMod.createNonAuthenticB6SessionSeam(role.plan, { seamKey: role.attemptId });
-  if (!seam || seam.ok !== true) return { ok: false, decision: 'DENY_SESSION' };
+export function projectOwnedScenarioDecision(result) {
+  if (!result || typeof result !== 'object' || typeof result.decision !== 'string' || result.decision.length === 0) {
+    return Object.freeze({
+      ok: false,
+      decision: null,
+      outcomeMissing: true,
+      outcomeUncertain: true,
+      invented: false,
+      testOnlyAcceptance: false,
+      acceptanceChannel: 'SCENARIO',
+    });
+  }
+  return Object.freeze({
+    ok: result.ok === true,
+    decision: result.decision,
+    outcomeMissing: false,
+    outcomeUncertain: false,
+    invented: false,
+    stopHonored: result.stopHonored === true,
+    testOnlyAcceptance: false,
+    acceptanceChannel: 'SCENARIO',
+  });
+}
+
+export function acceptOwnedScenarioEvidence(scenarioId, sealedRecords) {
+  const records = Array.isArray(sealedRecords) ? sealedRecords : [];
+  const ids = new Set(records.filter((row) => row && typeof row.scenarioId === 'string').map((row) => row.scenarioId));
+  const onlyP = ids.size === 1 && ids.has('P_BIND_RELEASE');
+  if (scenarioId !== 'P_BIND_RELEASE' && (onlyP || ids.has(scenarioId) !== true)) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_P_ONLY_SEAL',
+      scenarioVerified: false,
+      testOnlyAcceptance: false,
+      acceptanceChannel: 'SCENARIO',
+    });
+  }
+  return Object.freeze({
+    ok: false,
+    decision: 'SCENARIO_PRESENT_NOT_ACCEPTANCE',
+    scenarioVerified: false,
+    testOnlyAcceptance: false,
+    acceptanceChannel: 'SCENARIO',
+    scenarioPresent: ids.has(scenarioId),
+  });
+}
+
+async function invokeProductionOwnedRoute(boundary, session, request, role) {
   try {
     if (role.kind === 'P') {
-      const bound = await dbl.bind(seam.session, request);
-      const released = await dbl.release(seam.session, request);
-      return { ok: true, decision: released?.decision || bound?.decision || 'NOT_EXECUTED' };
+      const bound = await boundary.bindTaskClaimLeaseWithAudit(session, request);
+      const released = await boundary.releaseTaskClaimLeaseWithAudit(session, request);
+      const chosen = released && typeof released.decision === 'string' ? released : bound;
+      return projectOwnedScenarioDecision(chosen);
     }
     if (role.kind === 'R') {
-      await dbl.replaySeed(seam.session, request, { simulateCommitted: true });
-      const probed = await dbl.replayProbe(seam.session, request);
-      return { ok: true, decision: probed?.decision || 'DENY_REPLAY' };
+      const seed = await boundary.committedOperationalReplaySeed(session, request);
+      const probe = await boundary.committedOperationalReplayProbe(session, request);
+      const chosen = probe && typeof probe.decision === 'string' ? probe : seed;
+      return projectOwnedScenarioDecision(chosen);
     }
     if (role.kind === 'B') {
-      const rolled = await dbl.boundedRollback(seam.session, request);
-      return { ok: true, decision: rolled?.decision || 'ROLLBACK_OBSERVED' };
+      return projectOwnedScenarioDecision(await boundary.failureRollbackBoundedMutation(session, request));
     }
     if (role.kind === 'S_STOP') {
-      const stopped = await dbl.emergencyStop(seam.session, request);
-      return { ok: true, decision: stopped?.stopHonored === true ? 'EMERGENCY_STOP' : 'DENY_STOP_OR_REVOCATION' };
+      return projectOwnedScenarioDecision(await boundary.triggerEmergencyStopBounded(session, request));
     }
-    const revoked = await dbl.durableRevoke(seam.session, request);
-    return { ok: true, decision: revoked?.decision || 'DENY_STOP_OR_REVOCATION' };
+    return projectOwnedScenarioDecision(await boundary.durableRevokeOuterJti(session, request));
   } catch {
-    return { ok: false, decision: 'NOT_EXECUTED' };
+    return projectOwnedScenarioDecision(null);
   }
 }
 
+async function executeOwnedOfflineScenario(boundary, sessionMod, role) {
+  const request = { principalId: 'p1', taskId: 't1', resourceId: 'r1' };
+  const seam = sessionMod.createNonAuthenticB6SessionSeam(role.plan, { seamKey: role.attemptId });
+  if (!seam || seam.ok !== true) return projectOwnedScenarioDecision(null);
+  const production = await invokeProductionOwnedRoute(boundary, seam.session, request, role);
+  let structuralExercise = projectOwnedScenarioDecision(null);
+  try {
+    const dbl = boundary.createTestOnlyB6DispatchDouble();
+    let raw = null;
+    if (role.kind === 'P') {
+      const bound = await dbl.bind(seam.session, request);
+      const released = await dbl.release(seam.session, request);
+      raw = released && typeof released.decision === 'string' ? released : bound;
+    } else if (role.kind === 'R') {
+      await dbl.replaySeed(seam.session, request, { simulateCommitted: true });
+      raw = await dbl.replayProbe(seam.session, request);
+    } else if (role.kind === 'B') {
+      raw = await dbl.boundedRollback(seam.session, request);
+    } else if (role.kind === 'S_STOP') {
+      raw = await dbl.emergencyStop(seam.session, request);
+    } else {
+      raw = await dbl.durableRevoke(seam.session, request);
+    }
+    structuralExercise = projectOwnedScenarioDecision(raw);
+  } catch {
+    structuralExercise = projectOwnedScenarioDecision(null);
+  }
+  return Object.freeze({
+    ...production,
+    structuralExercise,
+    testOnlyAcceptance: false,
+    acceptanceChannel: 'SCENARIO',
+  });
+}
 export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
   if (OPS_PILOT_B6_LIVE_ELIGIBILITY !== false) {
     return Object.freeze({
@@ -4062,6 +4138,14 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
   const checks = sealedRecords.map((record) => suite.verifyScenarioEvidence(record));
   const scenarioVerified = checks.length > 0 && checks.every((check) => check.scenarioVerified === true);
   const closeout = suite.finalizeB6ProgramCloseout({ sealedRecords });
+  const sanitizer = await import('./sanitizedOperationalEvidence.js');
+  const sanitized = sanitizer.projectSanitizedOperationalEvidence({
+    programStatus: closeout.programStatus,
+    scenarioVerified: closeout.scenarioVerified === true,
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    acceptanceChannel: 'SCENARIO',
+  });
   return Object.freeze({
     ok: false,
     okStructural: closeout.okStructural === true,
@@ -4069,6 +4153,11 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     programStatus: 'INCOMPLETE',
+    testOnlyAcceptance: false,
+    acceptanceChannel: 'SCENARIO',
+    outcomeInvented: false,
+    productionAcceptance: false,
+    sanitizedProgramStatus: sanitized && sanitized.programStatus ? sanitized.programStatus : 'INCOMPLETE',
     liveEligibility: false,
     sealedRecords: Object.freeze(sealedRecords),
     closeout,

@@ -613,6 +613,9 @@ export function retainSealedScenarioEvidence(b6Route) {
     programStatus: 'INCOMPLETE',
     scenarioBudget: 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
     acceptanceClass: 'STRUCTURAL_CONTRACT_VALIDATION',
+    acceptanceChannel: 'SCENARIO',
+    testOnlyAcceptance: false,
+    productionAcceptance: false,
     sealedRecords: Object.freeze(retained),
     rejectedReasons: Object.freeze(rejectedReasons),
   });

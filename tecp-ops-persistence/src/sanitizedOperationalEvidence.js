@@ -220,6 +220,7 @@ const FIELD_SCHEMA = Object.freeze({
   signaturePresent: 'bool',
   signatureAlgorithm: 'slug',
   signerKid: 'slug',
+  fixtureClass: 'slug',
   canonicalMainSha: 'sha1',
   rule02Blob: 'sha1',
   rule02Digest: 'sha256',
@@ -363,10 +364,16 @@ function countersContradict(out) {
 }
 
 function independentlyAttestedComplete(out) {
+  if (out.signerKid === 'S2_B6_OWNED_SCENARIO_TRUST_V1') return false;
+  if (out.fixtureClass === 'FIXTURE_STRUCTURAL' || out.fixtureClass === 'INDEPENDENTLY_ATTESTED' || out.fixtureClass === 'FIXTURE_CRYPTO_NON_AUTHORITATIVE') {
+    return false;
+  }
   return out.programStatus === 'COMPLETE'
     && out.scenarioVerified === true
     && out.signatureAlgorithm === 'ed25519'
-    && out.signerKid === 'S2_B6_OWNED_SCENARIO_TRUST_V1'
+    && typeof out.signerKid === 'string'
+    && /^S2_B6_OWNER_PROVISIONED_[A-Z0-9_]+$/.test(out.signerKid)
+    && out.fixtureClass === 'OWNED_DOMAIN_ATTESTATION'
     && typeof out.signature === 'string'
     && out.signature.length >= 32
     && out.attestationRole === 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION'

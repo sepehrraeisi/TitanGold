@@ -517,12 +517,30 @@ describe('S2 B6 public seal schema and redaction', () => {
     };
     attested.contentSha256 = digestProjectedSealBody(attested);
     const kept = projectSanitizedOperationalEvidence(attested);
-    assert.equal(kept.programStatus, 'COMPLETE');
+    assert.equal(kept.programStatus, 'FIXTURE_STRUCTURAL');
     assert.equal(kept.authenticLiveAcceptance, false);
     assert.equal(kept.grantsAuthority, false);
-    assert.equal(kept.scenarioVerified, true);
-    assert.notEqual(kept.acceptanceEvidenceIncomplete, true);
-    assert.equal(kept.contentSha256, digestProjectedSealBody(kept));
+    assert.equal(kept.scenarioVerified, false);
+    assert.equal(kept.acceptanceEvidenceIncomplete, true);
+    const ownerAttested = {
+      ...attested,
+      signerKid: 'S2_B6_OWNER_PROVISIONED_TRUST_V1',
+      fixtureClass: 'OWNED_DOMAIN_ATTESTATION',
+    };
+    delete ownerAttested.contentSha256;
+    ownerAttested.contentSha256 = digestProjectedSealBody(ownerAttested);
+    const ownerKept = projectSanitizedOperationalEvidence(ownerAttested);
+    assert.equal(ownerKept.programStatus, 'COMPLETE');
+    assert.equal(ownerKept.scenarioVerified, true);
+    assert.equal(ownerKept.authenticLiveAcceptance, false);
+    assert.equal(ownerKept.grantsAuthority, false);
+    assert.notEqual(ownerKept.acceptanceEvidenceIncomplete, true);
+    const ownerForged = projectSanitizedOperationalEvidence({
+      ...ownerAttested,
+      contentSha256: 'ab'.repeat(32),
+    });
+    assert.equal(ownerForged.programStatus, 'FIXTURE_STRUCTURAL');
+    assert.equal(ownerForged.scenarioVerified, false);
 
     const forged = projectSanitizedOperationalEvidence({
       ...attested,

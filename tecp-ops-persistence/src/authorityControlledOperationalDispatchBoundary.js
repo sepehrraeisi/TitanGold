@@ -20,6 +20,7 @@ import {
   isLiveB6AuthorizedLabSession,
   isNonAuthenticB6SessionSeam,
   retainCommittedOperationalReplaySeedRecord,
+  admitB6SessionAction,
   triggerB6SessionEmergencyStop,
   withB6AdmittedInFlight,
 } from './b6AuthorizedLabSession.js';
@@ -229,6 +230,7 @@ function registryScope(plan) {
   return Object.freeze({
     issuerId: S2_OWNER_CAPABILITY_ISSUER_B6,
     audience: plan.venue,
+    governanceRevision: plan.governanceRevision,
   });
 }
 
@@ -268,6 +270,17 @@ export function getAuthorityControlledPersistedBindings(session) {
  * succeeded. workFinished alone is not a commit proof. No retry is implied.
  */
 export function classifyB6CommitOutcome(observation) {
+  if (!observation || typeof observation !== 'object' || Array.isArray(observation)) {
+    return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
+  }
+  if (observation.malformedSql === true || observation.sqlBound === false) {
+    return observation.workCompleted === true
+      ? B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN
+      : B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED;
+  }
+  if (observation.reconciliationIdentityExact === false) {
+    return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  }
   const helperReturned = observation?.helperReturned === true;
   const workCompleted = observation?.workCompleted === true;
   const read = identityState(observation?.readOnlyObservation);
@@ -1228,24 +1241,103 @@ function structuralDeny(decision, reasons, extras = {}) {
   });
 }
 
-async function observeOwnedTerminalTransaction(client, statement) {
+function authorizedTerminalIdentity(spec) {
+  const request = spec && spec.request;
+  const plan = spec && spec.plan;
+  if (!request || typeof request.taskId !== 'string' || request.taskId.length === 0) return null;
+  if (typeof request.resourceId !== 'string' || request.resourceId.length === 0) return null;
+  if (typeof request.principalId !== 'string' || request.principalId.length === 0) return null;
+  const attemptId = plan && typeof plan.attemptId === 'string' ? plan.attemptId : '';
+  const seed = sha256(`${request.principalId}|${request.taskId}|${request.resourceId}|${attemptId}|OWNED_TERMINAL`);
+  return Object.freeze({
+    taskId: request.taskId,
+    resourceId: request.resourceId,
+    claimKey: `b6-claim-${seed.slice(0, 24)}`,
+    leaseKey: `b6-lease-${seed.slice(24, 48)}`,
+    principalId: request.principalId,
+  });
+}
+
+const TERMINAL_MUTATION_SQL = 'INSERT INTO dlp_task_claim (task_id, resource_key, claim_key, lease_key) VALUES ($1, $2, $3, $4)';
+const TERMINAL_RECONCILE_SQL = 'SELECT present FROM dlp_task WHERE task_id = $1 AND resource_key = $2 AND claim_key = $3 AND lease_key = $4';
+
+function maxSqlPlaceholder(sql) {
+  let max = 0;
+  const pattern = /\$(\d+)/g;
+  let match = pattern.exec(String(sql));
+  while (match) {
+    max = Math.max(max, Number(match[1]));
+    match = pattern.exec(String(sql));
+  }
+  return max;
+}
+
+export function bindAuthorizedTerminalStatement(request, plan) {
+  const identity = authorizedTerminalIdentity({ request, plan });
+  if (!identity) {
+    return Object.freeze({
+      ok: false,
+      malformedSql: true,
+      sqlBound: false,
+      reconciliationIdentityExact: false,
+      params: null,
+      unrelatedFixedTaskRejected: true,
+    });
+  }
+  const params = Object.freeze([identity.taskId, identity.resourceId, identity.claimKey, identity.leaseKey]);
+  const malformed = maxSqlPlaceholder(TERMINAL_MUTATION_SQL) !== params.length
+    || maxSqlPlaceholder(TERMINAL_RECONCILE_SQL) !== params.length
+    || params[0] !== identity.taskId
+    || params[1] !== identity.resourceId;
+  return Object.freeze({
+    ok: malformed !== true,
+    malformedSql: malformed === true,
+    sqlBound: malformed !== true,
+    reconciliationIdentityExact: malformed !== true,
+    sql: TERMINAL_MUTATION_SQL,
+    reconcileSql: TERMINAL_RECONCILE_SQL,
+    params,
+    unrelatedFixedTaskRejected: params[0] === request.taskId && params[1] === request.resourceId,
+  });
+}
+
+async function observeOwnedTerminalTransaction(client, spec) {
+  const bound = bindAuthorizedTerminalStatement(spec && spec.request, spec && spec.plan);
+  if (bound.ok !== true || !Array.isArray(bound.params)) {
+    return {
+      helperReturned: false,
+      workCompleted: false,
+      commitResponseFailed: true,
+      readOnlyObservation: 'UNAVAILABLE',
+      sqlBound: false,
+      reconciliationIdentityExact: false,
+      malformedSql: true,
+      boundParameterCount: 0,
+    };
+  }
   let helperReturned = false;
   let workCompleted = false;
+  let statementFailed = false;
   if (!client || typeof client.query !== 'function') {
     return {
       helperReturned: false,
       workCompleted: false,
       commitResponseFailed: true,
       readOnlyObservation: 'UNAVAILABLE',
+      sqlBound: false,
+      reconciliationIdentityExact: false,
+      malformedSql: true,
+      boundParameterCount: 0,
     };
   }
   try {
     await client.query('BEGIN');
-    await client.query(statement);
+    await client.query(bound.sql, bound.params);
     workCompleted = true;
     await client.query('COMMIT');
     helperReturned = true;
   } catch {
+    statementFailed = true;
     helperReturned = false;
     workCompleted = false;
     try {
@@ -1254,19 +1346,19 @@ async function observeOwnedTerminalTransaction(client, statement) {
       /* owned termination attempted; classification stays fail-closed */
     }
   }
-  const readOnlyObservation = await readOnlyRowObservation(
-    client,
-    'SELECT present FROM dlp_task WHERE task_id = $1',
-    ['b6-owned-observation'],
-  );
+  const readOnlyObservation = await readOnlyRowObservation(client, bound.reconcileSql, bound.params);
   return {
     helperReturned,
     workCompleted,
     commitResponseFailed: helperReturned !== true,
     readOnlyObservation,
+    sqlBound: true,
+    reconciliationIdentityExact: true,
+    malformedSql: false,
+    statementFailed,
+    boundParameterCount: bound.params.length,
   };
 }
-
 function rememberPrivateReplaySeed(session, record) {
   if (privateCommittedReplaySeedBySession.has(session)) {
     return { ok: false, decision: 'DENY_REPLAY' };
@@ -1346,10 +1438,7 @@ async function executeSharedReplaySeed(spec) {
     testOnly !== true,
   );
   const binding = scenarioBinding(request, 'COMMITTED_OPERATIONAL_REPLAY_SEED', plan, testOnly);
-  const observed = await observeOwnedTerminalTransaction(
-    client,
-    'INSERT INTO dlp_task_claim (task_id) VALUES ($1)',
-  );
+  const observed = await observeOwnedTerminalTransaction(client, { request, plan, session });
   const outcome = classifyB6CommitOutcome(observed);
   if (outcome !== B6_COMMIT_OUTCOMES.COMMITTED) {
     return structuralDeny(outcome, [outcome, 'SEED_ROLLBACK_NOT_R1_PASS', 'JTI_RELEASED_ON_SEED_ROLLBACK'], {
@@ -1357,7 +1446,18 @@ async function executeSharedReplaySeed(spec) {
       transactionOutcome: outcome,
     });
   }
-  const consumed = await awaitRegistry(registries.consumeJti(presentationId, binding));
+  let consumed;
+  if (!client || typeof client.query !== 'function') {
+    return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_TXN, ['SEED_CONSUME_TXN_REQUIRED'], { testOnly });
+  }
+  try {
+    consumed = await withOwnedWriteLeaseTransaction(client, async () => {
+      await assertOwnedWriteLeaseTransaction(client);
+      return awaitRegistry(registries.consumeJti(presentationId, binding));
+    });
+  } catch {
+    return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_TXN, ['SEED_CONSUME_TXN_FAILED'], { testOnly });
+  }
   if (!consumed.ok) {
     return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_PRESENTATION, ['SEED_CONSUME_FAILED'], { testOnly });
   }
@@ -1449,8 +1549,25 @@ async function executeSharedReplayProbe(spec) {
       reasons: ['NOT_PRESENTED'],
       presented: false,
     };
+  } else if (!spec.client || typeof spec.client.query !== 'function') {
+    return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_TXN, ['OWNED_TXN_REQUIRED', 'NO_CONSUME'], {
+      testOnly,
+      consumeCalls: calls,
+      consumed: false,
+    });
   } else {
-    presented = await awaitRegistry(registries.hasPresented(seed.presentationId));
+    try {
+      presented = await withOwnedWriteLeaseTransaction(spec.client, async () => {
+        await assertOwnedWriteLeaseTransaction(spec.client);
+        return awaitRegistry(registries.hasPresented(seed.presentationId));
+      });
+    } catch {
+      return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_TXN, ['PROBE_TXN_FAILED', 'NO_CONSUME'], {
+        testOnly,
+        consumeCalls: typeof consumeCalls === 'function' ? consumeCalls() : calls,
+        consumed: false,
+      });
+    }
   }
   const reasons = Array.isArray(presented.reasons) ? presented.reasons : [];
   const notPresented = presented.ok === true
@@ -1474,7 +1591,18 @@ async function executeSharedReplayProbe(spec) {
   const binding = isPlainObject(seed.presentationBinding)
     ? seed.presentationBinding
     : scenarioBinding(request, 'COMMITTED_OPERATIONAL_REPLAY_PROBE', plan, testOnly);
-  const consumed = await awaitRegistry(registries.consumeJti(seed.presentationId, binding));
+  let consumed;
+  try {
+    consumed = await withOwnedWriteLeaseTransaction(spec.client, async () => {
+      await assertOwnedWriteLeaseTransaction(spec.client);
+      return awaitRegistry(registries.consumeJti(seed.presentationId, binding));
+    });
+  } catch {
+    return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_TXN, ['PROBE_CONSUME_TXN_FAILED'], {
+      testOnly,
+      consumeCalls: typeof consumeCalls === 'function' ? consumeCalls() : calls,
+    });
+  }
   const consumeReasons = Array.isArray(consumed.reasons) ? consumed.reasons : [];
   const replayDeny = consumed.decision === 'DENY_REPLAY'
     && (consumeReasons.includes('JTI_REPLAY') || consumeReasons.includes('JTI_UNIQUE_CONFLICT'));
@@ -1503,11 +1631,12 @@ async function executeSharedReplayProbe(spec) {
 
 async function executeSharedBoundedRollback(spec) {
   const testOnly = spec.testOnly !== false;
-  const observed = await observeOwnedTerminalTransaction(
-    spec.client,
-    'INSERT INTO dlp_task_claim (task_id) VALUES ($1)',
-  );
+  const observed = await observeOwnedTerminalTransaction(spec.client, spec);
   const outcome = classifyB6CommitOutcome(observed);
+  const boundedRollbackObserved = outcome === B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED
+    && observed.sqlBound === true
+    && observed.reconciliationIdentityExact === true
+    && observed.malformedSql !== true;
   captureB6TerminalEvidenceSnapshot(spec.session);
   const terminalized = invalidateB6AuthorizedLabSession(spec.session, outcome);
   return structuralDeny(outcome, [outcome, 'BOUNDED_ROLLBACK_TERMINALIZED', 'SEED_TXN_NOT_SHARED'], {
@@ -1516,71 +1645,174 @@ async function executeSharedBoundedRollback(spec) {
     terminalized: terminalized === true,
     publicFields: Object.freeze({
       seedTxnShared: false,
-      boundedRollbackObserved: outcome === B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED,
+      boundedRollbackObserved,
+      boundParameterCount: observed.boundParameterCount,
+      reconciliationIdentityExact: observed.reconciliationIdentityExact === true,
+      malformedSql: observed.malformedSql === true,
     }),
   });
 }
 
 async function executeSharedEmergencyStop(spec) {
   const testOnly = spec.testOnly !== false;
-  const honored = triggerB6SessionEmergencyStop(spec.session) === true;
-  const subsequent = honored === true && isLiveB6AuthorizedLabSession(spec.session) !== true
-    && isNonAuthenticB6SessionSeam(spec.session) !== true;
+  const honoredTrigger = triggerB6SessionEmergencyStop(spec.session) === true;
+  const checkpoint = assertB6SessionSecurityCheckpoint(spec.session);
+  const checkpointReasons = Array.isArray(checkpoint && checkpoint.reasons) ? checkpoint.reasons : [];
+  const checkpointAttributed = honoredTrigger === true
+    && checkpoint
+    && checkpoint.ok !== true
+    && checkpointReasons.includes('EMERGENCY_STOP');
+  let admitReasons = [];
+  if (checkpointAttributed) {
+    const admitted = admitB6SessionAction(spec.session, {
+      action: 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT',
+      principalId: spec.request && spec.request.principalId,
+      taskId: spec.request && spec.request.taskId,
+      resourceId: spec.request && spec.request.resourceId,
+    });
+    admitReasons = Array.isArray(admitted && admitted.reasons) ? admitted.reasons : [];
+  }
+  const subsequent = checkpointAttributed === true && admitReasons.includes('EMERGENCY_STOP');
   return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_STOP_OR_REVOCATION, [
     'EMERGENCY_STOP',
-    subsequent ? 'SUBSEQUENT_MUTATION_DENIED' : 'STOP_NOT_TERMINAL',
+    subsequent ? 'SUBSEQUENT_MUTATION_DENIED' : 'STOP_NOT_ATTRIBUTABLE',
   ], {
     testOnly,
-    stopHonored: honored,
-    terminalized: honored,
+    stopHonored: subsequent,
+    terminalized: honoredTrigger,
     publicFields: Object.freeze({
-      stopHonored: honored,
+      stopHonored: subsequent,
       revocationHonored: false,
       subsequentMutationDenied: subsequent,
+      checkpointReason: checkpointReasons.includes('EMERGENCY_STOP') ? 'EMERGENCY_STOP' : null,
     }),
+  });
+}
+
+export async function revokeOuterJtiInOwnedTransaction(client, registries, identity, plan) {
+  const selected = selectB6RevokeKey(identity);
+  if (!selected.ok || !identity || selected.key !== identity.jtiSha256) {
+    return Object.freeze({
+      ok: false,
+      revocationHonored: false,
+      stopHonored: false,
+      ownedTxn: false,
+      reason: selected.reason || 'OUTER_JTI_REQUIRED',
+    });
+  }
+  if (identity.capabilityId != null && selected.key === identity.capabilityId) {
+    return Object.freeze({
+      ok: false,
+      revocationHonored: false,
+      stopHonored: false,
+      ownedTxn: false,
+      reason: 'CAPABILITY_ID_IS_NOT_REVOKE_KEY',
+    });
+  }
+  const scope = registryScope(plan);
+  if (!scope || typeof scope.governanceRevision !== 'string' || scope.governanceRevision.length === 0) {
+    return Object.freeze({
+      ok: false,
+      revocationHonored: false,
+      stopHonored: false,
+      ownedTxn: false,
+      reason: 'GOVERNANCE_REVISION_REQUIRED',
+    });
+  }
+  if (!client || typeof client.query !== 'function' || !registries || typeof registries.revoke !== 'function') {
+    return Object.freeze({
+      ok: false,
+      revocationHonored: false,
+      stopHonored: false,
+      ownedTxn: false,
+      reason: 'OWNED_CLIENT_REQUIRED',
+    });
+  }
+  let revoked;
+  try {
+    revoked = await withOwnedWriteLeaseTransaction(client, async () => {
+      await assertOwnedWriteLeaseTransaction(client);
+      return awaitRegistry(registries.revoke(selected.key, 'S_REVOKE', scope));
+    });
+  } catch {
+    return Object.freeze({
+      ok: false,
+      revocationHonored: false,
+      stopHonored: false,
+      ownedTxn: false,
+      reason: 'REVOKE_TXN_FAILED',
+    });
+  }
+  if (!revoked || revoked.ok !== true) {
+    return Object.freeze({
+      ok: false,
+      revocationHonored: false,
+      stopHonored: false,
+      ownedTxn: true,
+      reason: 'REVOCATION_NOT_HONORED',
+    });
+  }
+  let subsequent = null;
+  try {
+    subsequent = await withOwnedWriteLeaseTransaction(client, async () => {
+      await assertOwnedWriteLeaseTransaction(client);
+      return awaitRegistry(registries.consumeJti(selected.key, {
+        principalId: 'owned-subsequent',
+        taskId: 'owned-task',
+        action: 'DURABLE_REVOKE_OUTER_JTI',
+        resourceType: RESOURCE_TYPE,
+        resourceKey: 'owned-resource',
+        governanceRevision: scope.governanceRevision,
+        issuerId: scope.issuerId,
+        audience: scope.audience,
+      }));
+    });
+  } catch {
+    subsequent = null;
+  }
+  const subsequentReasons = Array.isArray(subsequent && subsequent.reasons) ? subsequent.reasons : [];
+  const attributable = subsequent
+    && subsequent.ok !== true
+    && (subsequent.decision === 'DENY_REVOKED' || subsequentReasons.includes('JTI_REVOKED'));
+  return Object.freeze({
+    ok: attributable === true,
+    revocationHonored: attributable === true,
+    stopHonored: false,
+    ownedTxn: true,
+    reason: attributable ? 'SUBSEQUENT_MUTATION_DENIED_REVOKED' : 'SUBSEQUENT_DENIAL_NOT_ATTRIBUTABLE',
+    subsequentDecision: subsequent ? subsequent.decision : null,
   });
 }
 
 async function executeSharedDurableRevoke(spec) {
   const testOnly = spec.testOnly !== false;
   const identity = getB6SessionIdentity(spec.session);
-  const selected = selectB6RevokeKey(identity);
-  if (!selected.ok) {
-    return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_SESSION, [selected.reason, 'REVOCATION_NOT_HONORED'], {
-      testOnly,
-      publicFields: Object.freeze({ revocationHonored: false, stopHonored: false }),
-    });
-  }
-  const scope = registryScope(spec.plan || getB6SessionPlan(spec.session));
-  await spec.registries.revoke(selected.key, 'S_REVOKE', scope);
-  const check = await awaitRegistry(spec.registries.isRevoked(selected.key, scope));
-  if (identity && typeof identity.capabilityId === 'string' && identity.capabilityId !== selected.key) {
-    await awaitRegistry(spec.registries.isRevoked(identity.capabilityId, scope));
-  }
-  const reasons = Array.isArray(check.reasons) ? check.reasons : [];
-  const honored = check.ok === false
-    && check.decision === 'DENY_REVOKED'
-    && reasons.includes('JTI_REVOKED')
-    && selected.key === identity.jtiSha256;
-  if (honored) {
+  const outcome = await revokeOuterJtiInOwnedTransaction(
+    spec.client,
+    spec.registries,
+    identity,
+    spec.plan || getB6SessionPlan(spec.session),
+  );
+  if (outcome.revocationHonored === true) {
     captureB6TerminalEvidenceSnapshot(spec.session);
     invalidateB6AuthorizedLabSession(spec.session, 'REVOKED');
   }
   return structuralDeny(
-    honored ? 'DENY_REVOKED' : B6_BOUNDARY_DECISIONS.DENY_STOP_OR_REVOCATION,
-    honored ? ['JTI_REVOKED', 'REVOCATION_HONORED'] : ['REVOCATION_NOT_HONORED'],
+    outcome.revocationHonored === true ? 'DENY_REVOKED' : B6_BOUNDARY_DECISIONS.DENY_STOP_OR_REVOCATION,
+    outcome.revocationHonored === true
+      ? ['JTI_REVOKED', 'REVOCATION_HONORED']
+      : [outcome.reason || 'REVOCATION_NOT_HONORED'],
     {
       testOnly,
-      terminalized: honored,
+      terminalized: outcome.revocationHonored === true,
       publicFields: Object.freeze({
-        revocationHonored: honored,
+        revocationHonored: outcome.revocationHonored === true,
         stopHonored: false,
-        revokeKey: selected.key,
+        ownedTxn: outcome.ownedTxn === true,
       }),
     },
   );
 }
-
 function rejectScenarioCaller(request) {
   return callerAuthorityViolation(request) || callerReplayTarget(request);
 }
@@ -1950,6 +2182,7 @@ export function createTestOnlyB6DispatchDouble(options = {}) {
           request,
           admission,
           registries: scenarioRegistries,
+          client: createInertNonAuthenticClient().client,
           forceNotPresented: isPlainObject(callOptions) && callOptions.forceNotPresented === true,
           consumeCalls: () => state.consumeCalls,
           testOnly: true,
@@ -1996,6 +2229,7 @@ export function createTestOnlyB6DispatchDouble(options = {}) {
           request,
           admission,
           registries: scenarioRegistries,
+          client: createInertNonAuthenticClient().client,
           plan: getB6SessionPlan(session),
           testOnly: true,
         }),

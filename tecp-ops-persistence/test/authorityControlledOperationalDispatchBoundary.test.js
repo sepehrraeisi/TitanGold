@@ -18,7 +18,10 @@ import {
   isTestOnlyB6DispatchDouble,
   releaseTaskClaimLeaseWithAudit,
   selectB6RevokeKey,
+  bindAuthorizedTerminalStatement,
+  revokeOuterJtiInOwnedTransaction,
 } from '../src/authorityControlledOperationalDispatchBoundary.js';
+import { createOfflineTestOnlyDurableRegistryDoubles } from '../src/durableAuthorityRegistries.js';
 import {
   createNonAuthenticB6SessionSeam,
   getCommittedOperationalReplaySeedRecord,
@@ -601,6 +604,9 @@ describe('authority boundary R B S offline discriminators', () => {
     const observed = await rollbackDouble.boundedRollback(rollbackSeam.session, request);
     assert.equal(observed.decision, B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED);
     assert.equal(observed.terminalized, true);
+    assert.equal(observed.reconciliationIdentityExact, true);
+    assert.equal(observed.boundParameterCount, 4);
+    assert.equal(observed.malformedSql, false);
     assert.equal(observed.seedTxnShared, false);
     assert.equal(observed.authenticLiveAcceptance, false);
     assert.equal(isNonAuthenticB6SessionSeam(rollbackSeam.session), false);
@@ -634,6 +640,8 @@ describe('authority boundary R B S offline discriminators', () => {
     const stopped = await stopDouble.emergencyStop(stopSeam.session, request);
     assert.equal(stopped.stopHonored, true);
     assert.equal(stopped.revocationHonored, false);
+    assert.equal(stopped.checkpointReason, 'EMERGENCY_STOP');
+    assert.equal(stopped.subsequentMutationDenied, true);
     assert.equal(isNonAuthenticB6SessionSeam(stopSeam.session), false);
     assert.equal(isNonAuthenticB6SessionSeam(revokeSeam.session), true);
     const outer = 'ab'.repeat(32);
@@ -678,5 +686,80 @@ describe('authority boundary R B S offline discriminators', () => {
     const revokedSeam = createNonAuthenticB6SessionSeam(plan().plan, { seamKey: 'test-only-revoked' });
     const testOnly = await testOnlyRevoked.bind(revokedSeam.session, request);
     assert.notEqual(testOnly.revocationHonored, true);
+  });
+});
+
+describe('PR361 residual D09-D15 offline discriminators', () => {
+  it('does not treat malformed SQL or an unrelated task identity as rollback proof', () => {
+    const missing = bindAuthorizedTerminalStatement({ principalId: 'p1', resourceId: 'r1' }, { attemptId: 'missing-task' });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.malformedSql, true);
+    assert.equal(missing.unrelatedFixedTaskRejected, true);
+    assert.equal(classifyB6CommitOutcome({
+      helperReturned: false,
+      workCompleted: false,
+      readOnlyObservation: 'ABSENT',
+      malformedSql: true,
+      sqlBound: false,
+      reconciliationIdentityExact: false,
+    }), B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED);
+    assert.equal(classifyB6CommitOutcome({
+      helperReturned: false,
+      workCompleted: false,
+      readOnlyObservation: 'ABSENT',
+      reconciliationIdentityExact: false,
+    }), B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED);
+    const bound = bindAuthorizedTerminalStatement(request, { attemptId: 'owned-terminal' });
+    assert.equal(bound.ok, true);
+    assert.equal(bound.params[0], 't1');
+    assert.equal(bound.params[1], 'r1');
+    assert.equal(bound.params.includes('b6-owned-observation'), false);
+    assert.equal(bound.sql.includes('VALUES ($1, $2, $3, $4)'), true);
+    assert.equal(bound.reconcileSql.includes('FROM dlp_task WHERE task_id = $1'), true);
+  });
+
+  it('revokes only the outer jti inside an owned transaction and requires attributable denial', async () => {
+    function ownedTxnDouble() {
+      return {
+        async query(sql) {
+          const text = String(sql || '');
+          if (text.startsWith('SAVEPOINT ')) {
+            const error = new Error('INERT_IDLE');
+            error.code = '25P01';
+            throw error;
+          }
+          if (text.includes('current_setting')) {
+            return { rowCount: 1, rows: [{ owner: 'TECP_DLP_WRITE_LEASE_TXN_OWNER_V1' }] };
+          }
+          return { rowCount: 0, rows: [] };
+        },
+      };
+    }
+    const registries = createOfflineTestOnlyDurableRegistryDoubles();
+    const plan = {
+      venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_RESIDUAL_EXECUTABLE_CONTRACT_CLOSURE_GOVERNANCE_20261205',
+    };
+    const outer = 'cd'.repeat(32);
+    const same = await revokeOuterJtiInOwnedTransaction(ownedTxnDouble(), registries, {
+      jtiSha256: outer,
+      capabilityId: outer,
+    }, plan);
+    assert.equal(same.revocationHonored, false);
+    assert.equal(same.reason, 'CAPABILITY_ID_IS_NOT_REVOKE_KEY');
+    const missingRevision = await revokeOuterJtiInOwnedTransaction(ownedTxnDouble(), registries, {
+      jtiSha256: outer,
+      capabilityId: 'cap-not-the-key',
+    }, { venue: plan.venue });
+    assert.equal(missingRevision.revocationHonored, false);
+    assert.equal(missingRevision.reason, 'GOVERNANCE_REVISION_REQUIRED');
+    const honored = await revokeOuterJtiInOwnedTransaction(ownedTxnDouble(), registries, {
+      jtiSha256: outer,
+      capabilityId: 'cap-not-the-key',
+    }, plan);
+    assert.equal(honored.revocationHonored, true);
+    assert.equal(honored.stopHonored, false);
+    assert.equal(honored.ownedTxn, true);
+    assert.equal(honored.subsequentDecision, 'DENY_REVOKED');
   });
 });
