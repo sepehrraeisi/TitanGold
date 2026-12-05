@@ -3966,16 +3966,16 @@ export function acceptOwnedScenarioEvidence(scenarioId, sealedRecords) {
 async function invokeProductionOwnedRoute(boundary, session, request, role) {
   try {
     if (role.kind === 'P') {
-      const bound = await boundary.bindTaskClaimLeaseWithAudit(session, request);
+      await boundary.bindTaskClaimLeaseWithAudit(session, request);
       const released = await boundary.releaseTaskClaimLeaseWithAudit(session, request);
-      const chosen = released && typeof released.decision === 'string' ? released : bound;
-      return projectOwnedScenarioDecision(chosen);
+      if (!released || typeof released.decision !== 'string') return projectOwnedScenarioDecision(null);
+      return projectOwnedScenarioDecision(released);
     }
     if (role.kind === 'R') {
-      const seed = await boundary.committedOperationalReplaySeed(session, request);
+      await boundary.committedOperationalReplaySeed(session, request);
       const probe = await boundary.committedOperationalReplayProbe(session, request);
-      const chosen = probe && typeof probe.decision === 'string' ? probe : seed;
-      return projectOwnedScenarioDecision(chosen);
+      if (!probe || typeof probe.decision !== 'string') return projectOwnedScenarioDecision(null);
+      return projectOwnedScenarioDecision(probe);
     }
     if (role.kind === 'B') {
       return projectOwnedScenarioDecision(await boundary.failureRollbackBoundedMutation(session, request));
@@ -4039,6 +4039,8 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
   }
   const boundary = await import('./authorityControlledOperationalDispatchBoundary.js');
   const suite = await import('./b6OwnerAuthorizedDisposableMutationRuntime.js');
+  const { createHash } = await import('node:crypto');
+  const routeDigest = (text) => createHash('sha256').update(String(text), 'utf8').digest('hex');
   const sessionMod = await import('./b6AuthorizedLabSession.js');
   const planMod = await import('./b6OperationPlan.js');
   const contract = boundary.getAuthorityControlledBoundaryContract();
@@ -4117,6 +4119,22 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
     const operationPlanSha256 = planMod.computeOperationPlanSha256(validated.plan);
     if (typeof operationPlanSha256 !== 'string' || operationPlanSha256.length !== 64) continue;
     const executed = await executeOwnedOfflineScenario(boundary, sessionMod, { ...role, plan: validated.plan });
+    const terminalDecision = typeof executed.decision === 'string' && executed.decision.length > 0
+      ? executed.decision
+      : 'MISSING';
+    const observationDigest = routeDigest(JSON.stringify({
+      scenarioId: role.scenarioId,
+      attemptId: role.attemptId,
+      decision: terminalDecision,
+      outcomeMissing: executed.outcomeMissing === true,
+    }));
+    const authorityConsumptionSha256 = suite.trustedAuthorityConsumptionSha256({
+      source: 'TRUSTED_ROUTE_PRODUCER',
+      scenarioId: role.scenarioId,
+      attemptId: role.attemptId,
+      operationPlanSha256,
+      decision: terminalDecision,
+    });
     const sealed = suite.sealScenarioEvidence({
       programId: 'B6_OFFLINE_HARNESS_PROGRAM',
       closeoutSetId: 'B6_OFFLINE_HARNESS_CLOSEOUT',
@@ -4124,6 +4142,8 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
       attemptId: role.attemptId,
       sessionRef: `harness-owned-${role.attemptId}`,
       operationPlanSha256,
+      observationDigest,
+      authorityConsumptionSha256,
       lifecycleTerminalReason: typeof executed.decision === 'string' && /^[A-Z0-9_.:-]{1,96}$/.test(executed.decision)
         ? executed.decision
         : 'NOT_EXECUTED',
@@ -4427,30 +4447,7 @@ async function executeB6OwnedLifecycle(input, mode) {
       scenarioVerified: true,
       decision: finalized?.decision,
     });
-    let sealedRecord = null;
-    if (
-      typeof producerBinding.attemptId === 'string'
-      && producerBinding.attemptId.length > 0
-      && typeof producerBinding.sessionRef === 'string'
-      && producerBinding.sessionRef.length > 0
-      && /^[0-9a-f]{64}$/.test(producerBinding.operationPlanSha256)
-    ) {
-      const sealed = suite.sealScenarioEvidence({
-        programId: 'B6_OFFLINE_HARNESS_PROGRAM',
-        scenarioId: 'P_BIND_RELEASE',
-        attemptId: producerBinding.attemptId,
-        sessionRef: producerBinding.sessionRef,
-        operationPlanSha256: producerBinding.operationPlanSha256,
-        closeoutSetId: 'B6_OFFLINE_HARNESS_CLOSEOUT',
-        lifecycleTerminalReason: 'NOT_EXECUTED',
-        fixtureClass: 'FIXTURE_STRUCTURAL',
-        authenticLiveAcceptance: false,
-        grantsAuthority: false,
-      });
-      if (sealed && sealed.ok === true && sealed.authenticLiveAcceptance === false) {
-        sealedRecord = sealed.record;
-      }
-    }
+    const sealedRecord = null;
     outcome = {
       ...rest,
       reasons: Object.freeze(finalized?.reasons || rest.reasons || ['LIVE_GRAPH_DENIED']),

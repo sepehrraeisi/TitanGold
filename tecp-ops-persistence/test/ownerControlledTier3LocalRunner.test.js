@@ -35,6 +35,8 @@ function fixtureSeal(scenarioId, index) {
     attemptId: `RUNNER_${scenarioId}`,
     sessionRef: `runner-session-${index}`,
     operationPlanSha256: `${index + 1}`.repeat(64).slice(0, 64),
+    observationDigest: `${index + 3}`.padStart(64, 'cd').slice(0, 64),
+    authorityConsumptionSha256: `${index + 5}`.padStart(64, 'ef').slice(0, 64),
     lifecycleTerminalReason: 'NOT_EXECUTED',
     fixtureClass: 'FIXTURE_STRUCTURAL',
   });
@@ -158,5 +160,46 @@ describe('PR361 residual runner scenario channel', () => {
     const ids = channel.sealedRecords.map((row) => row.scenarioId);
     assert.deepEqual(ids, ['P_BIND_RELEASE', 'R_REPLAY', 'B_ROLLBACK', 'S_STOP', 'S_REVOKE']);
     assert.equal(harness.acceptOwnedScenarioEvidence('S_REVOKE', channel.sealedRecords.filter((row) => row.scenarioId === 'P_BIND_RELEASE')).decision, 'DENY_P_ONLY_SEAL');
+  });
+});
+
+describe('PR361 post-OS signature retention', () => {
+  it('keeps a structural signature from verify through the runner', async () => {
+    const sealed = fixtureSeal('R_REPLAY', 1);
+    assert.equal(sealed.ok, true);
+    const signature = Buffer.alloc(64, 7).toString('base64');
+    const signed = {
+      ...sealed.record,
+      signature,
+      signatureAlgorithm: 'ed25519',
+      signerKid: 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE',
+    };
+    const retained = retainSealedScenarioEvidence({ sealedRecords: [signed] });
+    assert.equal(retained.sealedRecords.length, 1);
+    assert.equal(retained.sealedRecords[0].signature, signature);
+    assert.equal(retained.sealedRecords[0].signatureAlgorithm, 'ed25519');
+    assert.equal(retained.sealedRecords[0].signerKid, 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE');
+    assert.equal(retained.authenticLiveAcceptance, false);
+    assert.equal(retained.scenarioVerified, false);
+    const { projectSanitizedOperationalEvidence } = await import('../src/sanitizedOperationalEvidence.js');
+    const projected = projectSanitizedOperationalEvidence(retained.sealedRecords[0]);
+    assert.equal(projected.signature, signature);
+    assert.equal(projected.signatureAlgorithm, 'ed25519');
+    assert.equal(projected.signerKid, 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE');
+  });
+
+  it('rejects partial signature material that cannot be independently re-verified', () => {
+    const sealed = fixtureSeal('B_ROLLBACK', 2);
+    assert.equal(sealed.ok, true);
+    const partial = {
+      ...sealed.record,
+      signature: Buffer.alloc(64, 9).toString('base64'),
+      signatureAlgorithm: 'ed25519',
+      // signerKid intentionally omitted — incomplete retention material
+    };
+    const retained = retainSealedScenarioEvidence({ sealedRecords: [partial] });
+    assert.equal(retained.sealedRecords.length, 0);
+    assert.equal(retained.okStructural, false);
+    assert.equal(retained.scenarioVerified, false);
   });
 });

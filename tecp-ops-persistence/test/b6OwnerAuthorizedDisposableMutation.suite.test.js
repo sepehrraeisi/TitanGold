@@ -753,6 +753,8 @@ describe('S2 B6 exact-16 offline M discriminators', () => {
         attemptId: `ATTEMPT_${scenarioId}`,
         sessionRef: `session-${scenarioId}-${index}`,
         operationPlanSha256: `${index + 1}`.padStart(64, 'ab').slice(0, 64),
+        observationDigest: `${index + 3}`.padStart(64, 'cd').slice(0, 64),
+        authorityConsumptionSha256: `${index + 5}`.padStart(64, 'ef').slice(0, 64),
         lifecycleTerminalReason: 'NOT_EXECUTED',
       };
       const sealed = runtime.sealScenarioEvidence(mutate ? mutate(input, scenarioId) : input);
@@ -1002,104 +1004,94 @@ describe('S2 B6 exact-16 offline M discriminators', () => {
 });
 
 describe('PR361 residual genuine COMPLETE branch', () => {
-  it('reaches COMPLETE only through provisioned owned-domain trust and stays offline', async () => {
+  it('fails closed unprovisioned and does not accept caller or wrong-pin trust', async () => {
     const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
-    const { generateKeyPairSync, sign, createHash } = await import('node:crypto');
-    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
-    const kid = 'S2_B6_OWNER_PROVISIONED_TRUST_V1';
-    const provider = runtime.createOwnerContextScenarioTrustProvider(publicKey, kid);
-    assert.equal(runtime.bindOwnerContextScenarioTrustProvider({ verified: true, publicKey }).decision, 'DENY_CALLER_TRUST_MATERIAL');
+    const { generateKeyPairSync, sign, createHash, createPublicKey } = await import('node:crypto');
+    const { readFileSync } = await import('node:fs');
+    const source = readFileSync(new URL('../src/b6OwnerAuthorizedDisposableMutationRuntime.js', import.meta.url), 'utf8');
+    assert.equal(typeof runtime.createOwnerContextScenarioTrustProvider, 'undefined');
+    assert.equal(typeof runtime.bindOwnerContextScenarioTrustProvider, 'undefined');
+    assert.equal(typeof runtime.clearOwnerContextScenarioTrustProvider, 'undefined');
+    assert.equal(source.includes('generateKeyPairSync'), false);
+    assert.equal(source.includes('90fac60f0a83d58046f26252d7871e894c9019e9c5a3821520791bc1ded730cd'), false);
     assert.equal(runtime.resolveOwnedScenarioEvidenceTrust().decision, 'DENY_TRUST_UNPROVISIONED');
-    const bound = runtime.bindOwnerContextScenarioTrustProvider(provider);
-    assert.equal(bound.ok, true);
-    const sha = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
-    const roles = [
-      ['P_BIND_RELEASE', 'P'],
-      ['R_REPLAY', 'R'],
-      ['B_ROLLBACK', 'B'],
-      ['S_STOP', 'S_STOP'],
-      ['S_REVOKE', 'S_REVOKE'],
-    ];
-    try {
-      const records = roles.map(([scenarioId, programRole]) => {
-        const body = {
-          schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
-          attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
-          programId: 'B6_GENUINE_BRANCH_PROGRAM',
-          scenarioId,
-          programRole,
-          attemptId: `GENUINE_${scenarioId}`,
-          sessionRefCommitment: sha(`session-${scenarioId}`),
-          operationPlanSha256: sha(`plan-${scenarioId}`),
-          closeoutSetId: 'B6_GENUINE_BRANCH_CLOSEOUT',
-          observationDigest: sha(`obs-${scenarioId}`),
-          presentationIdCommitment: sha(`pres-${scenarioId}`),
-          presentationBindingCommitment: sha(`binding-${scenarioId}`),
-          authorityConsumptionSha256: sha(`authority-${scenarioId}`),
-          acceptanceClass: 'STRUCTURAL_CONTRACT_VALIDATION',
-          authenticLiveAcceptance: false,
-          grantsAuthority: false,
-          lifecycleTerminalReason: 'LIFECYCLE_COMPLETE',
-          fixtureClass: 'OWNED_DOMAIN_ATTESTATION',
-          canonicalMainSha: runtime.B6_APPROVED_CANONICAL_MAIN_SHA,
-          rule02Blob: runtime.B6_APPROVED_RULE02_BLOB,
-          rule02Digest: runtime.B6_APPROVED_RULE02_SHA256,
-          governanceRevision: runtime.B6_APPROVED_GOVERNANCE_REVISION,
-        };
-        const canonical = runtime.canonicalScenarioSealText(body);
-        const signature = sign(null, Buffer.from(canonical, 'utf8'), privateKey).toString('base64');
-        return {
-          ...body,
-          contentSha256: sha(canonical),
-          signature,
-          signatureAlgorithm: 'ed25519',
-          signerKid: kid,
-        };
-      });
-      const capable = runtime.assessB6GenuineProgramComplete(records);
-      assert.equal(capable.programStatus, 'COMPLETE');
-      assert.equal(capable.genuineIndependentTrust, true);
-      assert.equal(capable.executed, false);
-      assert.equal(capable.authenticLiveAcceptance, false);
-      assert.equal(capable.grantsAuthority, false);
-      const closeout = runtime.finalizeB6ProgramCloseout({ sealedRecords: records });
-      assert.equal(closeout.programStatus, 'COMPLETE');
-      assert.equal(closeout.genuineProgramComplete, 'NOT_EXECUTED');
-      assert.equal(closeout.programCompleteCapability, 'COMPLETE');
-      assert.equal(closeout.programCompleteGrantsExecutionAuthority, 'NO');
-      assert.equal(closeout.authenticLiveAcceptance, false);
-      assert.equal(closeout.grantsAuthority, false);
-      assert.equal(closeout.genuineBranchReached, true);
-      assert.equal(runtime.isAuthenticLiveB6Acceptance(closeout), false);
-      const wrongMain = records.map((row, index) => (index === 0 ? { ...row, canonicalMainSha: 'a'.repeat(40) } : row));
-      assert.equal(runtime.assessB6GenuineProgramComplete(wrongMain).programStatus, 'INCOMPLETE');
-      const bad0 = { ...records[0] };
-      delete bad0.signature;
-      delete bad0.contentSha256;
-      delete bad0.signatureAlgorithm;
-      delete bad0.signerKid;
-      bad0.authorityConsumptionSha256 = bad0.presentationIdCommitment;
-      const badCanonical = runtime.canonicalScenarioSealText(bad0);
-      const badSig = sign(null, Buffer.from(badCanonical, 'utf8'), privateKey).toString('base64');
-      const substituted = [
-        {
-          ...bad0,
-          contentSha256: sha(badCanonical),
-          signature: badSig,
-          signatureAlgorithm: 'ed25519',
-          signerKid: kid,
-        },
-        ...records.slice(1),
-      ];
-      const subAssess = runtime.assessB6GenuineProgramComplete(substituted);
-      assert.equal(subAssess.programStatus, 'INCOMPLETE');
-      assert.equal(subAssess.reasons.includes('AUTHORITY_SUBSTITUTED_PRESENTATION'), true);
-      const callerKey = runtime.verifyScenarioEvidence({ ...records[0], publicKey: publicKey });
-      assert.equal(callerKey.decision, 'DENY_WRONG_ANCHOR');
-    } finally {
-      runtime.clearOwnerContextScenarioTrustProvider();
-    }
-    assert.equal(runtime.resolveOwnedScenarioEvidenceTrust().provisioned, false);
+    assert.equal(runtime.resolveOwnedScenarioEvidenceTrust('S2_B6_SCENARIO_EVIDENCE_ATTESTATION', { path: '/tmp/caller' }).decision, 'DENY_CALLER_TRUST_MATERIAL');
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const spki = createHash('sha256').update(publicKey.export({ type: 'spki', format: 'der' })).digest('hex');
+    const kid = 'S2_B6_OWNER_PROVISIONED_TRUST_V1';
+    const positive = runtime.classifyScenarioAttestationInstallation({
+      ownerUid: 0,
+      symlink: false,
+      policy: { purpose: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION', kid, expectedSpkiSha256: spki },
+      spkiSha256: spki,
+    });
+    assert.equal(positive.decision, 'ALLOW_INSTALLED_TRUST');
+    assert.equal(positive.dormant, true);
+    assert.equal(positive.authoritative, false);
+    const wrongPin = runtime.classifyScenarioAttestationInstallation({
+      ownerUid: 0,
+      symlink: false,
+      policy: { purpose: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION', kid, expectedSpkiSha256: 'ab'.repeat(32) },
+      spkiSha256: spki,
+    });
+    assert.equal(wrongPin.decision, 'DENY_WRONG_ANCHOR');
+    const sha = (value) => createHash('sha256').update(value, 'utf8').digest('hex');
+    const body = {
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      programId: 'B6_GENUINE_BRANCH_PROGRAM',
+      scenarioId: 'P_BIND_RELEASE',
+      programRole: 'P',
+      attemptId: 'GENUINE_P_BIND_RELEASE',
+      sessionRefCommitment: sha('session-p'),
+      operationPlanSha256: sha('plan-p'),
+      closeoutSetId: 'B6_GENUINE_BRANCH_CLOSEOUT',
+      observationDigest: sha('obs-p'),
+      presentationIdCommitment: sha('pres-p'),
+      presentationBindingCommitment: sha('binding-p'),
+      authorityConsumptionSha256: sha('authority-p'),
+      acceptanceClass: 'STRUCTURAL_CONTRACT_VALIDATION',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      lifecycleTerminalReason: 'LIFECYCLE_COMPLETE',
+      fixtureClass: 'OWNED_DOMAIN_ATTESTATION',
+      canonicalMainSha: runtime.B6_APPROVED_CANONICAL_MAIN_SHA,
+      rule02Blob: runtime.B6_APPROVED_RULE02_BLOB,
+      rule02Digest: runtime.B6_APPROVED_RULE02_SHA256,
+      governanceRevision: runtime.B6_APPROVED_GOVERNANCE_REVISION,
+    };
+    const canonical = runtime.canonicalScenarioSealText(body);
+    const signature = sign(null, Buffer.from(canonical, 'utf8'), privateKey).toString('base64');
+    const resigned = {
+      ...body,
+      contentSha256: sha(canonical),
+      signature,
+      signatureAlgorithm: 'ed25519',
+      signerKid: kid,
+    };
+    const verified = runtime.verifyScenarioEvidence(resigned);
+    assert.equal(verified.decision, 'DENY_TRUST_UNPROVISIONED');
+    const capable = runtime.assessB6GenuineProgramComplete([resigned]);
+    assert.equal(capable.programStatus, 'INCOMPLETE');
+    assert.equal(capable.genuineProgramComplete, 'NOT_CAPABLE');
+    assert.equal(capable.genuineIndependentTrust, false);
+    const incomplete = runtime.sealScenarioEvidence({
+      scenarioId: 'P_BIND_RELEASE',
+      attemptId: 'ATTEMPT_INCOMPLETE',
+      sessionRef: 'session-incomplete',
+      operationPlanSha256: 'ab'.repeat(32),
+    });
+    assert.equal(incomplete.decision, 'DENY_MISSING_OBSERVATIONS');
+    const transplanted = runtime.trustedAuthorityConsumptionSha256({
+      source: 'TRUSTED_ROUTE_PRODUCER',
+      scenarioId: 'P_BIND_RELEASE',
+      attemptId: 'ATTEMPT_P',
+      operationPlanSha256: 'ab'.repeat(32),
+      decision: 'DENY_SESSION',
+      presentationIdCommitment: sha('pres'),
+      transplanted: true,
+    });
+    assert.equal(transplanted, null);
     const synthetic = runtime.ownedFiveRoleCompleteCapabilityRecords();
     assert.equal(runtime.assessB6GenuineProgramComplete(synthetic).programStatus, 'INCOMPLETE');
   });

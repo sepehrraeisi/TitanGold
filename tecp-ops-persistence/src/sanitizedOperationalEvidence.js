@@ -314,6 +314,37 @@ function asSignature(value) {
   return value;
 }
 
+/** R07: sealed-record projection must not keep scenarioVerified without signed material. */
+export const REQUIRED_SIGNED_RETENTION_KEYS = Object.freeze([
+  'signature',
+  'signatureAlgorithm',
+  'signerKid',
+  'contentSha256',
+]);
+
+export function hasRetainedSignedMaterial(projected) {
+  if (!isPlainObject(projected)) return false;
+  if (typeof projected.signature !== 'string' || projected.signature.length < 32) return false;
+  if (projected.signatureAlgorithm !== 'ed25519') return false;
+  if (typeof projected.signerKid !== 'string' || projected.signerKid.length === 0) return false;
+  if (typeof projected.contentSha256 !== 'string' || !SHA256.test(projected.contentSha256)) return false;
+  return true;
+}
+
+function enforceSignedRetentionOrDowngrade(out) {
+  if (!isPlainObject(out)) return out;
+  const claimsCompleteOrVerified = (
+    out.scenarioVerified === true
+    || out.programStatus === 'COMPLETE'
+  );
+  if (claimsCompleteOrVerified && !hasRetainedSignedMaterial(out)) {
+    out.scenarioVerified = false;
+    out.programStatus = 'INCOMPLETE';
+    out.acceptanceEvidenceIncomplete = true;
+  }
+  return out;
+}
+
 function isSealShaped(value) {
   return SEAL_SHAPE_MARKERS.some((key) => Object.prototype.hasOwnProperty.call(value, key));
 }
@@ -432,7 +463,10 @@ function finalizeProjectedObject(out) {
     }
   }
   out.contentSha256 = digestProjectedSealBody(out);
+  enforceSignedRetentionOrDowngrade(out);
   applyProgramStatusFailClosed(out);
+  // Re-assert: COMPLETE/verified without retained signed material cannot survive.
+  enforceSignedRetentionOrDowngrade(out);
   return out;
 }
 
@@ -663,6 +697,9 @@ export function sanitizeRunnerSuccessResult(result) {
       'schemaVersion',
       'closeoutSetId',
       'signature',
+      'signatureAlgorithm',
+      'signerKid',
+      'fixtureClass',
       'attestationRole',
     ]) {
       if (result[key] !== undefined) payload[key] = result[key];

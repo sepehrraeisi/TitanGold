@@ -598,12 +598,40 @@ export function retainSealedScenarioEvidence(b6Route) {
       rejectedReasons.push('SEAL_IS_NOT_AUTHENTIC_LATCH');
       continue;
     }
-    retained.push(check.record);
-    verificationFlags.push(check.scenarioVerified === true);
+    // R07: unsigned structural seals may retain with scenarioVerified=false.
+    // Present/claimed verification requires complete re-verifiable signed material.
+    const retainedRecord = check.record;
+    const hasAnySignedField = (
+      retainedRecord.signature != null
+      || retainedRecord.signatureAlgorithm != null
+      || retainedRecord.signerKid != null
+    );
+    const hasCompleteSignedMaterial = (
+      typeof retainedRecord.signature === 'string'
+      && retainedRecord.signature.length >= 32
+      && retainedRecord.signatureAlgorithm === 'ed25519'
+      && typeof retainedRecord.signerKid === 'string'
+      && retainedRecord.signerKid.length > 0
+      && typeof retainedRecord.contentSha256 === 'string'
+      && /^[0-9a-f]{64}$/.test(retainedRecord.contentSha256)
+    );
+    if ((hasAnySignedField || check.scenarioVerified === true) && !hasCompleteSignedMaterial) {
+      rejectedReasons.push('DENY_SIGNATURE_RETENTION');
+      continue;
+    }
+    retained.push(retainedRecord);
+    verificationFlags.push(check.scenarioVerified === true && hasCompleteSignedMaterial === true);
   }
   const scenarioVerified = retained.length > 0
     && rejectedReasons.length === 0
-    && verificationFlags.every((flag) => flag === true);
+    && verificationFlags.every((flag) => flag === true)
+    && retained.every((row) => (
+      typeof row.signature === 'string'
+      && row.signature.length >= 32
+      && row.signatureAlgorithm === 'ed25519'
+      && typeof row.signerKid === 'string'
+      && row.signerKid.length > 0
+    ));
   return Object.freeze({
     ok: false,
     okStructural: retained.length > 0,

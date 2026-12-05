@@ -4,7 +4,8 @@
  * The suite file is a consumer. Live eligibility stays closed here.
  */
 
-import { createHash, generateKeyPairSync, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
+import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto';
+import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { OPS_PILOT_B6_LIVE_ELIGIBILITY, isB6HarnessInvocationContext } from './disposableOpsPilotDbHarness.js';
 import {
@@ -1749,119 +1750,169 @@ function canonicalSealBody(body) {
 }
 
 const SCENARIO_TRUST_DOMAIN = 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION';
-let boundOwnerScenarioTrust = null;
-let fixtureCryptoPair = null;
 const OWNER_TRUST_BRAND = Symbol('s2.b6.ownerScenarioTrust');
 const SELF_OWNED_TRUST_KID = 'S2_B6_OWNED_SCENARIO_TRUST_V1';
 const FIXTURE_CRYPTO_KID = 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE';
-export const B6_APPROVED_CANONICAL_MAIN_SHA = '7ea24d4c4a4b5ac561799c4bee65dfe4f97a5667';
-export const B6_APPROVED_RULE02_BLOB = '6425b9a87c9b9cbdb4ca16da5c0b79d1feac12bc';
-export const B6_APPROVED_RULE02_SHA256 = '6dc6e573cc0771646501d03e05cac7a251d81b986dd110482eed5c1c3afa958d';
-export const B6_APPROVED_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_PR361_RESIDUAL_EXECUTABLE_CONTRACT_CLOSURE_GOVERNANCE_20261205';
+export const B6_APPROVED_CANONICAL_MAIN_SHA = '7338352d23585711412630804dd3688687642fba';
+export const B6_APPROVED_RULE02_BLOB = '3a9f0360d89c8571425c3b6f5c7d4eb4a0d98c5c';
+export const B6_APPROVED_RULE02_SHA256 = '32aaa163a473a0b8e358690f62bd0706ba76b4ae23b62594fa32f995753d3422';
+export const B6_APPROVED_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_PR361_SOURCE_PROVEN_RESIDUAL_DEFECT_CLOSURE_GOVERNANCE_20261205';
 
-export function resolveOwnedScenarioEvidenceTrust(domain = SCENARIO_TRUST_DOMAIN) {
-  if (domain !== SCENARIO_TRUST_DOMAIN) {
-    return Object.freeze({
-      ok: false,
-      provisioned: false,
-      authoritative: false,
-      decision: 'DENY_WRONG_DOMAIN',
-      reasons: Object.freeze(['S2_B6_SCENARIO_EVIDENCE_ATTESTATION_REQUIRED']),
-    });
+const FIXED_SCENARIO_ATTESTATION_DIR = '/etc/titangold/s2-b6/scenario-attestation';
+
+function denyTrust(decision, reason) {
+  return Object.freeze({
+    ok: false,
+    provisioned: false,
+    authoritative: false,
+    decision,
+    reasons: Object.freeze([reason]),
+    publicKey: null,
+    kid: null,
+  });
+}
+
+function spkiSha256OfPem(pem) {
+  const key = createPublicKey(pem);
+  const der = key.export({ type: 'spki', format: 'der' });
+  return createHash('sha256').update(der).digest('hex');
+}
+
+function fixedPathOwnedAndUnlinked(absPath) {
+  const parts = absPath.split('/').filter((part) => part.length > 0);
+  let current = '';
+  for (const part of parts) {
+    current += `/${part}`;
+    let st;
+    try {
+      st = lstatSync(current);
+    } catch {
+      return false;
+    }
+    if (st.isSymbolicLink()) return false;
+    if (typeof st.uid === 'number' && st.uid !== 0) return false;
+    if ((st.mode & 0o022) !== 0) return false;
   }
-  const bound = boundOwnerScenarioTrust;
-  if (
-    !bound
-    || bound.brand !== OWNER_TRUST_BRAND
-    || bound.domain !== SCENARIO_TRUST_DOMAIN
-    || bound.authoritative !== true
-    || bound.publicKey == null
-    || typeof bound.kid !== 'string'
-    || bound.kid === SELF_OWNED_TRUST_KID
-    || bound.kid === FIXTURE_CRYPTO_KID
-  ) {
-    return Object.freeze({
-      ok: false,
-      provisioned: false,
-      authoritative: false,
-      decision: 'DENY_TRUST_UNPROVISIONED',
-      reasons: Object.freeze(['S2_B6_SCENARIO_EVIDENCE_ATTESTATION_UNPROVISIONED']),
-    });
+  return true;
+}
+
+export function classifyScenarioAttestationInstallation(facts) {
+  if (!facts || typeof facts !== 'object' || Array.isArray(facts) || facts.callerSupplied === true || facts.path != null) {
+    return denyTrust('DENY_CALLER_TRUST_MATERIAL', 'CALLER_TRUST_OVERRIDE_REJECTED');
+  }
+  if (facts.ownerUid !== 0 || facts.symlink === true || facts.groupOrWorldWritable === true) {
+    return denyTrust('DENY_TRUST_UNPROVISIONED', 'INSTALLATION_NOT_ROOT_OWNED');
+  }
+  const policy = facts.policy;
+  const spki = facts.spkiSha256;
+  if (!policy || typeof policy !== 'object' || typeof policy.expectedSpkiSha256 !== 'string' || typeof spki !== 'string') {
+    return denyTrust('DENY_TRUST_UNPROVISIONED', 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION_UNPROVISIONED');
+  }
+  if (policy.purpose !== SCENARIO_TRUST_DOMAIN) {
+    return denyTrust('DENY_WRONG_DOMAIN', 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION_REQUIRED');
+  }
+  if (!/^S2_B6_OWNER_PROVISIONED_[A-Z0-9_]+$/.test(policy.kid || '')) {
+    return denyTrust('DENY_WRONG_ANCHOR', 'SIGNER_KID_MISMATCH');
+  }
+  if (policy.kid === SELF_OWNED_TRUST_KID || policy.kid === FIXTURE_CRYPTO_KID) {
+    return denyTrust('DENY_WRONG_ANCHOR', 'FIXTURE_KID_NOT_INSTALLATION');
+  }
+  if (!/^[0-9a-f]{64}$/.test(policy.expectedSpkiSha256) || !/^[0-9a-f]{64}$/.test(spki)) {
+    return denyTrust('DENY_WRONG_ANCHOR', 'SPKI_PIN_MALFORMED');
+  }
+  if (policy.expectedSpkiSha256 !== spki) {
+    return denyTrust('DENY_WRONG_ANCHOR', 'EXPECTED_SPKI_MISMATCH');
+  }
+  return Object.freeze({
+    ok: true,
+    provisioned: true,
+    authoritative: facts.readByFixedResolver === true,
+    decision: 'ALLOW_INSTALLED_TRUST',
+    reasons: Object.freeze(['POLICY_AND_PUBKEY_SPKI_MATCH']),
+    kid: policy.kid,
+    domain: SCENARIO_TRUST_DOMAIN,
+    dormant: facts.readByFixedResolver !== true,
+  });
+}
+
+function readFixedScenarioAttestation() {
+  if (!fixedPathOwnedAndUnlinked(FIXED_SCENARIO_ATTESTATION_DIR)) {
+    return denyTrust('DENY_TRUST_UNPROVISIONED', 'FIXED_PATH_NOT_ROOT_OWNED');
+  }
+  let names;
+  try {
+    names = readdirSync(FIXED_SCENARIO_ATTESTATION_DIR);
+  } catch {
+    return denyTrust('DENY_TRUST_UNPROVISIONED', 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION_UNPROVISIONED');
+  }
+  if (!names.includes('policy.json') || !names.includes('pubkey.pem')) {
+    return denyTrust('DENY_TRUST_UNPROVISIONED', 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION_UNPROVISIONED');
+  }
+  const policyPath = `${FIXED_SCENARIO_ATTESTATION_DIR}/policy.json`;
+  const keyPath = `${FIXED_SCENARIO_ATTESTATION_DIR}/pubkey.pem`;
+  if (!fixedPathOwnedAndUnlinked(policyPath) || !fixedPathOwnedAndUnlinked(keyPath)) {
+    return denyTrust('DENY_TRUST_UNPROVISIONED', 'INSTALLATION_NOT_ROOT_OWNED');
+  }
+  let policy;
+  let spki;
+  try {
+    policy = JSON.parse(readFileSync(policyPath, 'utf8'));
+    spki = spkiSha256OfPem(readFileSync(keyPath));
+  } catch {
+    return denyTrust('DENY_TRUST_UNPROVISIONED', 'INSTALLATION_UNREADABLE');
+  }
+  const classified = classifyScenarioAttestationInstallation({
+    ownerUid: 0,
+    symlink: false,
+    groupOrWorldWritable: false,
+    callerSupplied: false,
+    readByFixedResolver: true,
+    policy,
+    spkiSha256: spki,
+  });
+  if (classified.ok !== true) return classified;
+  let publicKey;
+  try {
+    publicKey = createPublicKey(readFileSync(keyPath));
+  } catch {
+    return denyTrust('DENY_TRUST_UNPROVISIONED', 'INSTALLATION_UNREADABLE');
   }
   return Object.freeze({
     ok: true,
     provisioned: true,
     authoritative: true,
+    decision: 'ALLOW_INSTALLED_TRUST',
     domain: SCENARIO_TRUST_DOMAIN,
-    kid: bound.kid,
-    publicKey: bound.publicKey,
+    kid: classified.kid,
+    publicKey,
+    reasons: classified.reasons,
   });
 }
 
-export function createOwnerContextScenarioTrustProvider(publicKey, kid) {
-  if (publicKey == null || typeof kid !== 'string' || !/^S2_B6_OWNER_PROVISIONED_[A-Z0-9_]+$/.test(kid)) {
+export function resolveOwnedScenarioEvidenceTrust(domain = SCENARIO_TRUST_DOMAIN, ...callerOverrides) {
+  if (callerOverrides.length > 0 || domain == null || typeof domain === 'object') {
+    return denyTrust('DENY_CALLER_TRUST_MATERIAL', 'CALLER_TRUST_OVERRIDE_REJECTED');
+  }
+  if (domain !== SCENARIO_TRUST_DOMAIN) {
+    return denyTrust('DENY_WRONG_DOMAIN', 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION_REQUIRED');
+  }
+  return readFixedScenarioAttestation();
+}
+
+export function trustedAuthorityConsumptionSha256(producer) {
+  if (!producer || typeof producer !== 'object' || Array.isArray(producer)) return null;
+  if (producer.callerSupplied === true || producer.presentationIdCommitment != null || producer.transplanted === true) {
     return null;
   }
-  if (kid === SELF_OWNED_TRUST_KID || kid === FIXTURE_CRYPTO_KID) return null;
-  return Object.freeze({
-    brand: OWNER_TRUST_BRAND,
-    domain: SCENARIO_TRUST_DOMAIN,
-    authoritative: true,
-    kid,
-    publicKey,
-  });
-}
-
-export function bindOwnerContextScenarioTrustProvider(provider) {
-  if (
-    !provider
-    || provider.brand !== OWNER_TRUST_BRAND
-    || provider.verified === true
-    || provider.trustAnchor != null
-    || provider.anchor != null
-    || provider.privateKey != null
-    || provider.publicKey == null
-  ) {
-    return Object.freeze({ ok: false, provisioned: false, decision: 'DENY_CALLER_TRUST_MATERIAL' });
-  }
-  boundOwnerScenarioTrust = provider;
-  return Object.freeze({ ok: true, provisioned: true, authoritative: true, decision: 'ALLOW_OWNER_CONTEXT_TRUST' });
-}
-
-export function clearOwnerContextScenarioTrustProvider() {
-  boundOwnerScenarioTrust = null;
-  return Object.freeze({ ok: true, provisioned: false });
-}
-
-function nonAuthoritativeScenarioCryptoFixture() {
-  if (!fixtureCryptoPair) {
-    const pair = generateKeyPairSync('ed25519');
-    fixtureCryptoPair = {
-      authoritative: false,
-      genuineAcceptance: false,
-      kid: FIXTURE_CRYPTO_KID,
-      publicKey: pair.publicKey,
-      privateKey: pair.privateKey,
-    };
-  }
-  return fixtureCryptoPair;
+  if (producer.source !== 'TRUSTED_ROUTE_PRODUCER') return null;
+  if (typeof producer.scenarioId !== 'string' || typeof producer.attemptId !== 'string') return null;
+  if (typeof producer.decision !== 'string' || producer.decision.length === 0) return null;
+  if (!/^[0-9a-f]{64}$/.test(producer.operationPlanSha256 || '')) return null;
+  return sha256Utf8(`TRUSTED_AUTHORITY|${producer.scenarioId}|${producer.attemptId}|${producer.operationPlanSha256}|${producer.decision}`);
 }
 
 export function canonicalScenarioSealText(body) {
   return canonicalSealBody(body);
-}
-
-function signWithKey(body, privateKey, kid) {
-  const canonical = canonicalSealBody(body);
-  const contentSha256 = sha256Utf8(canonical);
-  const signature = cryptoSign(null, Buffer.from(canonical, 'utf8'), privateKey).toString('base64');
-  return Object.freeze({
-    ...body,
-    contentSha256,
-    signature,
-    signatureAlgorithm: 'ed25519',
-    signerKid: kid,
-  });
 }
 
 function decodeSignature(signature) {
@@ -1877,8 +1928,17 @@ function decodeSignature(signature) {
 function signatureMatches(canonical, publicKey, signature) {
   const signatureBytes = decodeSignature(signature);
   if (signatureBytes.length !== 64) return 'SIGNATURE_MALFORMED';
+  if (publicKey == null) return null;
   const verified = cryptoVerify(null, Buffer.from(canonical, 'utf8'), publicKey, signatureBytes) === true;
   return verified ? null : 'SIGNATURE_MISMATCH';
+}
+
+function retainedSignatureFields(record) {
+  if (!record || typeof record.signature !== 'string' || record.signature.length === 0) return {};
+  const fields = { signature: record.signature };
+  if (typeof record.signatureAlgorithm === 'string') fields.signatureAlgorithm = record.signatureAlgorithm;
+  if (typeof record.signerKid === 'string') fields.signerKid = record.signerKid;
+  return fields;
 }
 
 function verifyIndependentlyAttestedScenario(record) {
@@ -1928,6 +1988,8 @@ function verifyIndependentlyAttestedScenario(record) {
   if (record.signatureAlgorithm != null && record.signatureAlgorithm !== 'ed25519') {
     return denySeal('DENY_UNSUPPORTED_SCHEMA', ['SIGNATURE_ALGORITHM']);
   }
+  const shape = signatureMatches(canonical, null, record.signature);
+  if (shape === 'SIGNATURE_MALFORMED') return denySeal('DENY_INVALID_SIGNATURE', [shape]);
   const fixtureMaterial = record.fixtureClass === 'FIXTURE_CRYPTO_NON_AUTHORITATIVE'
     || record.fixtureClass === 'FIXTURE_STRUCTURAL'
     || record.fixtureClass === 'INDEPENDENTLY_ATTESTED'
@@ -1935,9 +1997,6 @@ function verifyIndependentlyAttestedScenario(record) {
     || record.signerKid === SELF_OWNED_TRUST_KID
     || record.syntheticCapability === true;
   if (fixtureMaterial) {
-    const fixture = nonAuthoritativeScenarioCryptoFixture();
-    const failure = signatureMatches(canonical, fixture.publicKey, record.signature);
-    if (failure) return denySeal('DENY_INVALID_SIGNATURE', [failure]);
     return denySeal('DENY_FIXTURE_NOT_GENUINE', ['FIXTURE_CRYPTO_IS_NOT_GENUINE_ACCEPTANCE']);
   }
   const trust = resolveOwnedScenarioEvidenceTrust(SCENARIO_TRUST_DOMAIN);
@@ -1956,7 +2015,12 @@ function verifyIndependentlyAttestedScenario(record) {
     ok: true,
     decision: 'ALLOW_INDEPENDENT_VERIFY',
     reasons: Object.freeze(['OWNED_DOMAIN_SIGNATURE_VERIFIED']),
-    record: Object.freeze({ ...body, contentSha256: record.contentSha256, signerKid: trust.kid }),
+    record: Object.freeze({
+      ...body,
+      contentSha256: record.contentSha256,
+      signerKid: trust.kid,
+      ...retainedSignatureFields(record),
+    }),
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     okStructural: true,
@@ -2032,6 +2096,21 @@ export function sealScenarioEvidence(input = {}) {
   const lifecycleTerminalReason = isScenarioCode(input.lifecycleTerminalReason)
     ? input.lifecycleTerminalReason
     : 'NOT_EXECUTED';
+  if (!isSha256Hex(input.observationDigest)) {
+    return denySeal('DENY_MISSING_OBSERVATIONS', ['OBSERVATION_DIGEST_REQUIRED']);
+  }
+  if (!isSha256Hex(input.authorityConsumptionSha256)) {
+    return denySeal('DENY_AUTHORITY_CONSUMPTION', ['TRUSTED_AUTHORITY_CONSUMPTION_REQUIRED']);
+  }
+  const presentationIdCommitment = isSha256Hex(input.presentationIdCommitment)
+    ? input.presentationIdCommitment
+    : sha256Utf8(`PUBLIC_PRESENTATION_ABSENT:${scenarioId}:${input.attemptId}`);
+  const presentationBindingCommitment = isSha256Hex(input.presentationBindingCommitment)
+    ? input.presentationBindingCommitment
+    : sha256Utf8(`PUBLIC_BINDING_ABSENT:${scenarioId}:${input.attemptId}`);
+  if (input.authorityConsumptionSha256 === presentationIdCommitment) {
+    return denySeal('DENY_AUTHORITY_CONSUMPTION', ['AUTHORITY_MUST_NOT_EQUAL_PRESENTATION']);
+  }
   const body = {
     schemaVersion: B6_SCENARIO_EVIDENCE_SCHEMA_VERSION,
     attestationRole: S2_B6_SCENARIO_EVIDENCE_ATTESTATION,
@@ -2042,23 +2121,10 @@ export function sealScenarioEvidence(input = {}) {
     sessionRefCommitment,
     operationPlanSha256: input.operationPlanSha256,
     closeoutSetId,
-    observationDigest: isSha256Hex(input.observationDigest)
-      ? input.observationDigest
-      : sha256Utf8(JSON.stringify({
-        scenarioId,
-        attemptId: input.attemptId,
-        lifecycleTerminalReason,
-        fixtureClass: 'FIXTURE_STRUCTURAL',
-      })),
-    presentationIdCommitment: isSha256Hex(input.presentationIdCommitment)
-      ? input.presentationIdCommitment
-      : sha256Utf8(`PUBLIC_PRESENTATION_ABSENT:${scenarioId}:${input.attemptId}`),
-    presentationBindingCommitment: isSha256Hex(input.presentationBindingCommitment)
-      ? input.presentationBindingCommitment
-      : sha256Utf8(`PUBLIC_BINDING_ABSENT:${scenarioId}:${input.attemptId}`),
-    authorityConsumptionSha256: isSha256Hex(input.authorityConsumptionSha256)
-      ? input.authorityConsumptionSha256
-      : sha256Utf8(`PUBLIC_AUTHORITY_ABSENT:${scenarioId}:${input.attemptId}`),
+    observationDigest: input.observationDigest,
+    presentationIdCommitment,
+    presentationBindingCommitment,
+    authorityConsumptionSha256: input.authorityConsumptionSha256,
     acceptanceClass: 'STRUCTURAL_CONTRACT_VALIDATION',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
@@ -2093,7 +2159,7 @@ export function verifyScenarioEvidence(record) {
   if (!record || typeof record !== 'object' || Array.isArray(record)) {
     return denySeal('DENY_SEAL', ['RECORD_REQUIRED']);
   }
-  if (record.signature != null) {
+  if (record.signature != null && record.fixtureClass !== 'FIXTURE_STRUCTURAL') {
     return verifyIndependentlyAttestedScenario(record);
   }
   if (record.authenticLiveAcceptance !== false) {
@@ -2129,11 +2195,19 @@ export function verifyScenarioEvidence(record) {
   if (sha256Utf8(canonicalSealBody(body)) !== record.contentSha256) {
     return denySeal('DENY_DIGEST', ['CONTENT_SHA256_MISMATCH']);
   }
+  if (record.signature != null) {
+    const failure = signatureMatches(canonicalSealBody(body), null, record.signature);
+    if (failure) return denySeal('DENY_INVALID_SIGNATURE', [failure]);
+  }
   return Object.freeze({
     ok: true,
     decision: 'ALLOW_FIXTURE_VERIFY',
     reasons: Object.freeze(['FIXTURE_STRUCTURAL_NOT_COMPLETE']),
-    record: Object.freeze({ ...body, contentSha256: record.contentSha256 }),
+    record: Object.freeze({
+      ...body,
+      contentSha256: record.contentSha256,
+      ...retainedSignatureFields(record),
+    }),
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     okStructural: true,
@@ -2323,8 +2397,8 @@ export function assessB6GenuineProgramComplete(sealedRecords) {
 }
 
 export function ownedFiveRoleCompleteCapabilityRecords() {
-  const fixture = nonAuthoritativeScenarioCryptoFixture();
   const scenarios = B6_REQUIRED_CLOSEOUT_SCENARIOS;
+  const fixtureSignature = Buffer.alloc(64, 3).toString('base64');
   return Object.freeze(scenarios.map((scenarioId, index) => {
     const n = index + 1;
     const body = {
@@ -2352,7 +2426,14 @@ export function ownedFiveRoleCompleteCapabilityRecords() {
       governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_EXECUTABLE_CONTRACT_CORRECTIVE_GOVERNANCE_20261204',
       syntheticCapability: true,
     };
-    return signWithKey(body, fixture.privateKey, fixture.kid);
+    const canonical = canonicalSealBody(body);
+    return Object.freeze({
+      ...body,
+      contentSha256: sha256Utf8(canonical),
+      signature: fixtureSignature,
+      signatureAlgorithm: 'ed25519',
+      signerKid: FIXTURE_CRYPTO_KID,
+    });
   }));
 }
 export function projectB6DualChannelStatus(source = {}) {

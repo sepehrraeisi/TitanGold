@@ -127,6 +127,12 @@ describe('authorityControlledOperationalDispatchBoundary offline', () => {
       helperReturned: false,
       workCompleted: false,
       readOnlyObservation: 'ABSENT',
+    }), B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED);
+    assert.equal(classifyB6CommitOutcome({
+      helperReturned: false,
+      workCompleted: true,
+      rollbackResponse: 'OK',
+      readOnlyObservation: 'ABSENT',
     }), B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED);
     assert.equal(classifyB6CommitOutcome({
       helperReturned: false,
@@ -500,7 +506,8 @@ describe('authority boundary R B S offline discriminators', () => {
     const rollbackSeam = createNonAuthenticB6SessionSeam(replay.plan, { seamKey: 'r-rollback' });
     const rollbackDouble = createTestOnlyB6DispatchDouble();
     const rolled = await rollbackDouble.replaySeed(rollbackSeam.session, request);
-    assert.equal(rolled.decision, B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED);
+    // R01: ALL_ABSENT inert seed fails before mutation completes — absence alone is not ROLLBACK_OBSERVED.
+    assert.equal(rolled.decision, B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED);
     assert.equal(rolled.seedRetained, false);
     assert.equal(rolled.genuineDurableReplay, false);
     assert.equal(rolled.authenticLiveAcceptance, false);
@@ -604,8 +611,9 @@ describe('authority boundary R B S offline discriminators', () => {
     const observed = await rollbackDouble.boundedRollback(rollbackSeam.session, request);
     assert.equal(observed.decision, B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED);
     assert.equal(observed.terminalized, true);
-    assert.equal(observed.reconciliationIdentityExact, true);
-    assert.equal(observed.boundParameterCount, 4);
+    // R02: empty ABSENT rows do not establish identityExact; scoped probe + completed mutation prove rollback.
+    assert.equal(observed.reconciliationIdentityExact, false);
+    assert.equal(observed.boundParameterCount, 8);
     assert.equal(observed.malformedSql, false);
     assert.equal(observed.seedTxnShared, false);
     assert.equal(observed.authenticLiveAcceptance, false);
@@ -708,14 +716,55 @@ describe('PR361 residual D09-D15 offline discriminators', () => {
       workCompleted: false,
       readOnlyObservation: 'ABSENT',
       reconciliationIdentityExact: false,
+    }), B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED);
+    assert.equal(classifyB6CommitOutcome({
+      helperReturned: false,
+      workCompleted: true,
+      rollbackResponse: 'OK',
+      readOnlyObservation: 'PRESENT',
+      reconciliationIdentityExact: false,
     }), B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED);
     const bound = bindAuthorizedTerminalStatement(request, { attemptId: 'owned-terminal' });
     assert.equal(bound.ok, true);
+    assert.equal(bound.mutation, 'bindTaskClaimLeaseInTransaction');
+    assert.equal(bound.sql, null);
     assert.equal(bound.params[0], 't1');
-    assert.equal(bound.params[1], 'r1');
+    assert.equal(bound.params[2], 'r1');
+    assert.equal(bound.claimInput.accessMode, 'WRITE');
+    assert.equal(bound.claimInput.status, 'HELD');
     assert.equal(bound.params.includes('b6-owned-observation'), false);
-    assert.equal(bound.sql.includes('VALUES ($1, $2, $3, $4)'), true);
-    assert.equal(bound.reconcileSql.includes('FROM dlp_task WHERE task_id = $1'), true);
+    assert.equal(bound.reconcileSql.includes('lease_key'), false);
+    assert.equal(bound.reconcileSql.includes(' present'), false);
+    assert.equal(bound.reconcileSql.includes('FROM dlp_task_claim WHERE claim_key = $1'), true);
+    const boundarySrc = readFileSync(fileURLToPath(new URL('../src/authorityControlledOperationalDispatchBoundary.js', import.meta.url)), 'utf8');
+    assert.equal(boundarySrc.includes('lease_key) VALUES'), false);
+    assert.equal(boundarySrc.includes('SELECT present FROM dlp_task WHERE task_id = $1 AND resource_key'), false);
+    assert.equal(boundarySrc.includes('owned-task'), false);
+    assert.equal(boundarySrc.includes('owned-resource'), false);
+    assert.notEqual(classifyB6CommitOutcome({
+      helperReturned: false,
+      workCompleted: true,
+      readOnlyObservation: 'ABSENT',
+      sqlBound: true,
+      reconciliationIdentityExact: true,
+    }), B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED);
+    assert.equal(classifyB6CommitOutcome({
+      helperReturned: false,
+      workCompleted: true,
+      readOnlyObservation: 'ABSENT',
+      rollbackResponse: 'OK',
+      sqlBound: true,
+      reconciliationIdentityExact: true,
+      commitResponseFailed: true,
+    }), B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED);
+    assert.equal(classifyB6CommitOutcome({
+      helperReturned: false,
+      workCompleted: true,
+      readOnlyObservation: 'ABSENT',
+      rollbackResponse: 'FAILED',
+      sqlBound: true,
+      reconciliationIdentityExact: true,
+    }), B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED);
   });
 
   it('revokes only the outer jti inside an owned transaction and requires attributable denial', async () => {
@@ -753,10 +802,16 @@ describe('PR361 residual D09-D15 offline discriminators', () => {
     }, { venue: plan.venue });
     assert.equal(missingRevision.revocationHonored, false);
     assert.equal(missingRevision.reason, 'GOVERNANCE_REVISION_REQUIRED');
-    const honored = await revokeOuterJtiInOwnedTransaction(ownedTxnDouble(), registries, {
+    const missingIdentity = await revokeOuterJtiInOwnedTransaction(ownedTxnDouble(), registries, {
       jtiSha256: outer,
       capabilityId: 'cap-not-the-key',
     }, plan);
+    assert.equal(missingIdentity.revocationHonored, false);
+    assert.equal(missingIdentity.reason, 'ADMITTED_REQUEST_IDENTITY_REQUIRED');
+    const honored = await revokeOuterJtiInOwnedTransaction(ownedTxnDouble(), registries, {
+      jtiSha256: outer,
+      capabilityId: 'cap-not-the-key',
+    }, plan, { principalId: 'p-admitted', taskId: 't-admitted', resourceId: 'r-admitted' });
     assert.equal(honored.revocationHonored, true);
     assert.equal(honored.stopHonored, false);
     assert.equal(honored.ownedTxn, true);

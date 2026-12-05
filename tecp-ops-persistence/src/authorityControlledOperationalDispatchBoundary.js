@@ -278,14 +278,17 @@ export function classifyB6CommitOutcome(observation) {
       ? B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN
       : B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED;
   }
-  if (observation.reconciliationIdentityExact === false) {
-    return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
-  }
   const helperReturned = observation?.helperReturned === true;
   const workCompleted = observation?.workCompleted === true;
   const read = identityState(observation?.readOnlyObservation);
+  const rollbackOk = observation?.rollbackResponse === 'OK';
+  const rollbackFailed = observation?.rollbackResponse === 'FAILED';
   const commitResponseFailed = observation?.commitResponseFailed === true || helperReturned !== true;
-  if (helperReturned && workCompleted && read === 'PRESENT') {
+  // Identity mismatch on a PRESENT row is unresolved; ABSENT empty rows are not identityExact.
+  if (observation.reconciliationIdentityExact === false && read === 'PRESENT') {
+    return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+  }
+  if (helperReturned && workCompleted && read === 'PRESENT' && commitResponseFailed !== true) {
     return B6_COMMIT_OUTCOMES.COMMITTED;
   }
   if (helperReturned && workCompleted && read === 'ABSENT') {
@@ -294,16 +297,27 @@ export function classifyB6CommitOutcome(observation) {
   if (helperReturned && workCompleted) {
     return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
   }
+  if (workCompleted && helperReturned !== true) {
+    // R01: verified rollback requires completed mutation, OK rollback response, and ABSENT read.
+    if (rollbackOk && read === 'ABSENT') {
+      return B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED;
+    }
+    if (rollbackOk && read === 'PRESENT') return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
+    if (rollbackFailed) return B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED;
+    return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
+  }
   if (commitResponseFailed && workCompleted && read !== 'ABSENT') {
     return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
   }
   if (helperReturned && read === 'ABSENT') {
     return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
   }
-  if (!workCompleted && read === 'ABSENT') return B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED;
+  if (!workCompleted && rollbackFailed) return B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED;
+  // R01: absence alone is not rollback proof — require completed mutation + OK rollback.
+  if (!workCompleted && read === 'ABSENT') return B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED;
   if (!workCompleted && read === 'PRESENT') return B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED;
   if (!workCompleted) return B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED;
-  if (read === 'ABSENT') return B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED;
+  if (read === 'ABSENT') return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
   if (read === 'PRESENT') return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
   return B6_COMMIT_OUTCOMES.COMMIT_OUTCOME_UNCERTAIN;
 }
@@ -1258,8 +1272,7 @@ function authorizedTerminalIdentity(spec) {
   });
 }
 
-const TERMINAL_MUTATION_SQL = 'INSERT INTO dlp_task_claim (task_id, resource_key, claim_key, lease_key) VALUES ($1, $2, $3, $4)';
-const TERMINAL_RECONCILE_SQL = 'SELECT present FROM dlp_task WHERE task_id = $1 AND resource_key = $2 AND claim_key = $3 AND lease_key = $4';
+const TERMINAL_RECONCILE_SQL = 'SELECT task_id, resource_type, resource_key, actor_id, claim_key, access_mode, status, governance_revision FROM dlp_task_claim WHERE claim_key = $1';
 
 function maxSqlPlaceholder(sql) {
   let max = 0;
@@ -1281,33 +1294,116 @@ export function bindAuthorizedTerminalStatement(request, plan) {
       sqlBound: false,
       reconciliationIdentityExact: false,
       params: null,
+      claimInput: null,
       unrelatedFixedTaskRejected: true,
+      mutation: 'bindTaskClaimLeaseInTransaction',
     });
   }
-  const params = Object.freeze([identity.taskId, identity.resourceId, identity.claimKey, identity.leaseKey]);
-  const malformed = maxSqlPlaceholder(TERMINAL_MUTATION_SQL) !== params.length
-    || maxSqlPlaceholder(TERMINAL_RECONCILE_SQL) !== params.length
+  const attemptId = plan && typeof plan.attemptId === 'string' ? plan.attemptId : '';
+  const seed = sha256(`${identity.principalId}|${identity.taskId}|${identity.resourceId}|${attemptId}|TERMINAL_CLAIM`);
+  const claimInput = Object.freeze({
+    taskId: identity.taskId,
+    actorId: identity.principalId,
+    resourceType: RESOURCE_TYPE,
+    resourceKey: identity.resourceId,
+    claimKey: identity.claimKey,
+    leaseKey: identity.leaseKey,
+    accessMode: 'WRITE',
+    status: 'HELD',
+    governanceRevision: TASK_CLAIM_GOVERNANCE_REVISION,
+    compositionIdempotencyKey: `b6-comp-${seed.slice(0, 32)}`,
+    leaseIdempotencyKey: `b6-idem-${seed.slice(32, 64)}`,
+    ttlMs: 60000,
+  });
+  const params = Object.freeze([
+    claimInput.taskId,
+    claimInput.resourceType,
+    claimInput.resourceKey,
+    claimInput.actorId,
+    claimInput.claimKey,
+    claimInput.accessMode,
+    claimInput.status,
+    claimInput.governanceRevision,
+  ]);
+  const required = ['taskId', 'resourceType', 'resourceKey', 'actorId', 'claimKey', 'accessMode', 'status', 'governanceRevision'];
+  const malformed = required.some((key) => typeof claimInput[key] !== 'string' || claimInput[key].length === 0)
     || params[0] !== identity.taskId
-    || params[1] !== identity.resourceId;
+    || params[2] !== identity.resourceId
+    || claimInput.accessMode !== 'WRITE'
+    || claimInput.status !== 'HELD'
+    || TERMINAL_RECONCILE_SQL.includes('lease_key')
+    || TERMINAL_RECONCILE_SQL.includes(' present');
   return Object.freeze({
     ok: malformed !== true,
     malformedSql: malformed === true,
     sqlBound: malformed !== true,
-    reconciliationIdentityExact: malformed !== true,
-    sql: TERMINAL_MUTATION_SQL,
+    reconciliationIdentityExact: false,
+    sql: null,
     reconcileSql: TERMINAL_RECONCILE_SQL,
     params,
-    unrelatedFixedTaskRejected: params[0] === request.taskId && params[1] === request.resourceId,
+    claimInput,
+    mutation: 'bindTaskClaimLeaseInTransaction',
+    unrelatedFixedTaskRejected: params[0] === request.taskId && params[2] === request.resourceId,
   });
+}
+
+function captureTerminalControlClient(client, transcript) {
+  return {
+    async query(sql, params) {
+      const text = typeof sql === 'string' ? sql.trim() : '';
+      try {
+        const result = await client.query(sql, params);
+        if (text === 'COMMIT') transcript.commitResponse = 'OK';
+        if (text === 'ROLLBACK') transcript.rollbackResponse = 'OK';
+        return result;
+      } catch (error) {
+        if (text === 'COMMIT') transcript.commitResponse = 'FAILED';
+        if (text === 'ROLLBACK') transcript.rollbackResponse = 'FAILED';
+        throw error;
+      }
+    },
+  };
+}
+
+async function reconcileTerminalClaimIdentity(client, bound) {
+  try {
+    const res = await client.query(bound.reconcileSql, [bound.claimInput.claimKey]);
+    if (!res || !Number.isSafeInteger(res.rowCount)) {
+      return { readOnlyObservation: 'UNAVAILABLE', identityMatched: false };
+    }
+    if (res.rowCount === 0) {
+      // R02: ABSENT cannot prove identityExact from empty rows; probe remains claim-key scoped.
+      return {
+        readOnlyObservation: 'ABSENT',
+        identityMatched: false,
+        identityProbeScoped: typeof bound.claimInput.claimKey === 'string' && bound.claimInput.claimKey.length > 0,
+      };
+    }
+    const row = Array.isArray(res.rows) ? (res.rows[0] || {}) : {};
+    const identityMatched = res.rowCount === 1
+      && row.task_id === bound.claimInput.taskId
+      && row.resource_type === bound.claimInput.resourceType
+      && row.resource_key === bound.claimInput.resourceKey
+      && row.actor_id === bound.claimInput.actorId
+      && row.claim_key === bound.claimInput.claimKey
+      && row.access_mode === 'WRITE'
+      && row.status === 'HELD'
+      && row.governance_revision === bound.claimInput.governanceRevision;
+    return { readOnlyObservation: 'PRESENT', identityMatched };
+  } catch {
+    return { readOnlyObservation: 'UNAVAILABLE', identityMatched: false };
+  }
 }
 
 async function observeOwnedTerminalTransaction(client, spec) {
   const bound = bindAuthorizedTerminalStatement(spec && spec.request, spec && spec.plan);
-  if (bound.ok !== true || !Array.isArray(bound.params)) {
+  if (bound.ok !== true || !bound.claimInput || !Array.isArray(bound.params)) {
     return {
       helperReturned: false,
       workCompleted: false,
       commitResponseFailed: true,
+      commitResponse: 'NOT_ATTEMPTED',
+      rollbackResponse: 'NOT_ATTEMPTED',
       readOnlyObservation: 'UNAVAILABLE',
       sqlBound: false,
       reconciliationIdentityExact: false,
@@ -1315,14 +1411,13 @@ async function observeOwnedTerminalTransaction(client, spec) {
       boundParameterCount: 0,
     };
   }
-  let helperReturned = false;
-  let workCompleted = false;
-  let statementFailed = false;
   if (!client || typeof client.query !== 'function') {
     return {
       helperReturned: false,
       workCompleted: false,
       commitResponseFailed: true,
+      commitResponse: 'NOT_ATTEMPTED',
+      rollbackResponse: 'NOT_ATTEMPTED',
       readOnlyObservation: 'UNAVAILABLE',
       sqlBound: false,
       reconciliationIdentityExact: false,
@@ -1330,30 +1425,43 @@ async function observeOwnedTerminalTransaction(client, spec) {
       boundParameterCount: 0,
     };
   }
+  const transcript = { commitResponse: 'NOT_ATTEMPTED', rollbackResponse: 'NOT_ATTEMPTED' };
+  const wrapped = captureTerminalControlClient(client, transcript);
+  let helperReturned = false;
+  let workCompleted = false;
+  let statementFailed = false;
   try {
-    await client.query('BEGIN');
-    await client.query(bound.sql, bound.params);
-    workCompleted = true;
-    await client.query('COMMIT');
+    await withOwnedWriteLeaseTransaction(wrapped, async () => {
+      await assertOwnedWriteLeaseTransaction(wrapped);
+      const boundClaim = await bindTaskClaimLeaseInTransaction(wrapped, bound.claimInput);
+      if (!boundClaim || boundClaim.ok !== true) {
+        const rejected = new Error('TERMINAL_BIND_REJECTED');
+        rejected.code = 'TERMINAL_BIND_REJECTED';
+        throw rejected;
+      }
+      workCompleted = true;
+      if (spec && spec.rollbackAfterMutation === true) {
+        const intended = new Error('INTENDED_TERMINAL_ROLLBACK');
+        intended.code = 'INTENDED_ROLLBACK';
+        throw intended;
+      }
+      return boundClaim;
+    });
     helperReturned = true;
   } catch {
     statementFailed = true;
     helperReturned = false;
-    workCompleted = false;
-    try {
-      await client.query('ROLLBACK');
-    } catch {
-      /* owned termination attempted; classification stays fail-closed */
-    }
   }
-  const readOnlyObservation = await readOnlyRowObservation(client, bound.reconcileSql, bound.params);
+  const reconciled = await reconcileTerminalClaimIdentity(client, bound);
   return {
     helperReturned,
     workCompleted,
-    commitResponseFailed: helperReturned !== true,
-    readOnlyObservation,
+    commitResponseFailed: helperReturned !== true || transcript.commitResponse !== 'OK',
+    commitResponse: transcript.commitResponse,
+    rollbackResponse: transcript.rollbackResponse,
+    readOnlyObservation: reconciled.readOnlyObservation,
     sqlBound: true,
-    reconciliationIdentityExact: true,
+    reconciliationIdentityExact: reconciled.identityMatched === true,
     malformedSql: false,
     statementFailed,
     boundParameterCount: bound.params.length,
@@ -1631,11 +1739,16 @@ async function executeSharedReplayProbe(spec) {
 
 async function executeSharedBoundedRollback(spec) {
   const testOnly = spec.testOnly !== false;
-  const observed = await observeOwnedTerminalTransaction(spec.client, spec);
+  const observed = await observeOwnedTerminalTransaction(spec.client, {
+    ...spec,
+    rollbackAfterMutation: true,
+  });
   const outcome = classifyB6CommitOutcome(observed);
   const boundedRollbackObserved = outcome === B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED
     && observed.sqlBound === true
-    && observed.reconciliationIdentityExact === true
+    && observed.workCompleted === true
+    && observed.rollbackResponse === 'OK'
+    && observed.readOnlyObservation === 'ABSENT'
     && observed.malformedSql !== true;
   captureB6TerminalEvidenceSnapshot(spec.session);
   const terminalized = invalidateB6AuthorizedLabSession(spec.session, outcome);
@@ -1662,13 +1775,14 @@ async function executeSharedEmergencyStop(spec) {
     && checkpoint
     && checkpoint.ok !== true
     && checkpointReasons.includes('EMERGENCY_STOP');
+  const admittedIdentity = admittedRequestIdentity(spec && spec.request);
   let admitReasons = [];
-  if (checkpointAttributed) {
+  if (checkpointAttributed && admittedIdentity) {
     const admitted = admitB6SessionAction(spec.session, {
       action: 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT',
-      principalId: spec.request && spec.request.principalId,
-      taskId: spec.request && spec.request.taskId,
-      resourceId: spec.request && spec.request.resourceId,
+      principalId: admittedIdentity.principalId,
+      taskId: admittedIdentity.taskId,
+      resourceId: admittedIdentity.resourceId,
     });
     admitReasons = Array.isArray(admitted && admitted.reasons) ? admitted.reasons : [];
   }
@@ -1689,7 +1803,19 @@ async function executeSharedEmergencyStop(spec) {
   });
 }
 
-export async function revokeOuterJtiInOwnedTransaction(client, registries, identity, plan) {
+function admittedRequestIdentity(request) {
+  if (!request || typeof request !== 'object') return null;
+  if (typeof request.principalId !== 'string' || request.principalId.length === 0) return null;
+  if (typeof request.taskId !== 'string' || request.taskId.length === 0) return null;
+  if (typeof request.resourceId !== 'string' || request.resourceId.length === 0) return null;
+  return Object.freeze({
+    principalId: request.principalId,
+    taskId: request.taskId,
+    resourceId: request.resourceId,
+  });
+}
+
+export async function revokeOuterJtiInOwnedTransaction(client, registries, identity, plan, request) {
   const selected = selectB6RevokeKey(identity);
   if (!selected.ok || !identity || selected.key !== identity.jtiSha256) {
     return Object.freeze({
@@ -1752,16 +1878,27 @@ export async function revokeOuterJtiInOwnedTransaction(client, registries, ident
       reason: 'REVOCATION_NOT_HONORED',
     });
   }
+  const admitted = admittedRequestIdentity(request);
+  if (!admitted) {
+    return Object.freeze({
+      ok: false,
+      revocationHonored: false,
+      stopHonored: false,
+      ownedTxn: true,
+      reason: 'ADMITTED_REQUEST_IDENTITY_REQUIRED',
+      subsequentDecision: null,
+    });
+  }
   let subsequent = null;
   try {
     subsequent = await withOwnedWriteLeaseTransaction(client, async () => {
       await assertOwnedWriteLeaseTransaction(client);
       return awaitRegistry(registries.consumeJti(selected.key, {
-        principalId: 'owned-subsequent',
-        taskId: 'owned-task',
+        principalId: admitted.principalId,
+        taskId: admitted.taskId,
         action: 'DURABLE_REVOKE_OUTER_JTI',
         resourceType: RESOURCE_TYPE,
-        resourceKey: 'owned-resource',
+        resourceKey: admitted.resourceId,
         governanceRevision: scope.governanceRevision,
         issuerId: scope.issuerId,
         audience: scope.audience,
@@ -1792,6 +1929,7 @@ async function executeSharedDurableRevoke(spec) {
     spec.registries,
     identity,
     spec.plan || getB6SessionPlan(spec.session),
+    spec.request,
   );
   if (outcome.revocationHonored === true) {
     captureB6TerminalEvidenceSnapshot(spec.session);
@@ -1944,10 +2082,82 @@ function refuseSkip(options, flag, decision) {
 
 function createInertNonAuthenticClient(profile = 'ALL_ABSENT') {
   const calls = [];
+  let rememberedClaim = null;
   const client = {
-    async query(sql) {
+    async query(sql, params) {
       const text = String(sql || '');
       calls.push(text.split('\n', 1)[0].slice(0, 80));
+      if (profile === 'SEED_COMMIT' && text !== 'BEGIN' && text !== 'COMMIT' && text !== 'ROLLBACK') {
+        if (text.includes('pg_advisory_xact_lock')) return { rowCount: 1, rows: [{}] };
+        if (text.includes('dlp_task_claim_composition_idempotency') || text.includes('dlp_write_acquire_idempotency')) {
+          return { rowCount: 0, rows: [] };
+        }
+        if (text.includes('UPDATE dlp_write_resource_fence')) {
+          return { rowCount: 1, rows: [{ fencing_epoch: 2 }] };
+        }
+        if (text.includes('FROM dlp_write_resource_fence')) {
+          return { rowCount: 1, rows: [{ fencing_epoch: 1 }] };
+        }
+        if (text.includes('FROM dlp_write_lease') && text.includes('usable')) {
+          return { rowCount: 0, rows: [] };
+        }
+        if (text.includes('INSERT INTO dlp_write_lease')) {
+          const p = Array.isArray(params) ? params : [];
+          return {
+            rowCount: 1,
+            rows: [{
+              resource_type: p[0],
+              resource_key: p[1],
+              lease_key: p[2],
+              actor_id: p[3],
+              task_id: p[4],
+              governance_revision: p[5],
+              fencing_epoch: p[6],
+              version: 1,
+              status: 'ACTIVE',
+              expires_at: new Date(Date.now() + 60000),
+              granted_at: new Date(),
+              renewed_at: null,
+              released_at: null,
+            }],
+          };
+        }
+        if (text.includes('INSERT INTO dlp_task_claim')) {
+          const p = Array.isArray(params) ? params : [];
+          rememberedClaim = {
+            task_id: p[0],
+            resource_type: p[1],
+            resource_key: p[2],
+            actor_id: p[3],
+            claim_key: p[4],
+            access_mode: 'WRITE',
+            status: 'HELD',
+            governance_revision: p[5],
+          };
+          return { rowCount: 1, rows: [rememberedClaim] };
+        }
+        if (text.includes('INSERT INTO dlp_task')) return { rowCount: 1, rows: [{}] };
+        if (text.includes('FROM dlp_task_claim') && rememberedClaim) {
+          return { rowCount: 1, rows: [rememberedClaim] };
+        }
+        if (text.includes('FROM dlp_task WHERE')) {
+          const p = Array.isArray(params) ? params : [];
+          return {
+            rowCount: 1,
+            rows: [{
+              task_id: p[0] || (rememberedClaim && rememberedClaim.task_id),
+              actor_id: rememberedClaim && rememberedClaim.actor_id,
+              status: 'CLAIMED',
+              governance_revision: rememberedClaim && rememberedClaim.governance_revision,
+              resource_type: rememberedClaim && rememberedClaim.resource_type,
+              resource_key: rememberedClaim && rememberedClaim.resource_key,
+              claim_key: rememberedClaim && rememberedClaim.claim_key,
+              composition_idempotency_key: 'seed-composition',
+            }],
+          };
+        }
+      }
+      if (text === 'ROLLBACK') rememberedClaim = null;
       if (text.startsWith('SAVEPOINT ')) {
         const error = new Error('INERT_IDLE');
         error.code = '25P01';
@@ -2195,7 +2405,7 @@ export function createTestOnlyB6DispatchDouble(options = {}) {
         request,
         'FAILURE_ROLLBACK_BOUNDED_MUTATION',
         async (admission) => {
-          const inert = createInertNonAuthenticClient('ALL_ABSENT');
+          const inert = createInertNonAuthenticClient('SEED_COMMIT');
           return executeSharedBoundedRollback({
             session,
             request,

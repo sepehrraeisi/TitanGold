@@ -4,6 +4,7 @@ import {
   S2_EVIDENCE_REDACTION_001,
   assertNoRawSecretCanaries,
   digestProjectedSealBody,
+  hasRetainedSignedMaterial,
   projectLegacyRunnerEvidenceEnvelope,
   projectSanitizedOperationalEvidence,
   sanitizeCliTransportBoundary,
@@ -573,5 +574,61 @@ describe('S2 B6 public seal schema and redaction', () => {
     assert.equal(changed.acceptanceEvidenceIncomplete, true);
     assert.equal(changed.authenticLiveAcceptance, false);
     assert.equal(changed.grantsAuthority, false);
+  });
+});
+
+describe('R07_signature_retention_and_downgrade', () => {
+  it('keeps detached signature material on seal-shaped projection', () => {
+    const projected = projectSanitizedOperationalEvidence({
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      programId: 'PROG',
+      scenarioId: 'P_BIND_RELEASE',
+      closeoutSetId: 'CLOSE',
+      sessionRefCommitment: 'a'.repeat(64),
+      presentationIdCommitment: 'b'.repeat(64),
+      presentationBindingCommitment: 'c'.repeat(64),
+      observationDigest: 'd'.repeat(64),
+      contentSha256: 'e'.repeat(64),
+      signature: Buffer.alloc(64, 7).toString('base64'),
+      signatureAlgorithm: 'ed25519',
+      signerKid: 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE',
+      scenarioVerified: false,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      attestationPurpose: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+    });
+    assert.equal(typeof projected.signature, 'string');
+    assert.equal(projected.signatureAlgorithm, 'ed25519');
+    assert.equal(projected.signerKid, 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE');
+    assert.equal(hasRetainedSignedMaterial(projected), true);
+  });
+
+  it('downgrades scenarioVerified when signature material is missing', () => {
+    const projected = projectSanitizedOperationalEvidence({
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      programId: 'PROG',
+      scenarioId: 'P_BIND_RELEASE',
+      closeoutSetId: 'CLOSE',
+      sessionRefCommitment: 'a'.repeat(64),
+      presentationIdCommitment: 'b'.repeat(64),
+      presentationBindingCommitment: 'c'.repeat(64),
+      observationDigest: 'd'.repeat(64),
+      contentSha256: 'e'.repeat(64),
+      scenarioVerified: true,
+      programStatus: 'COMPLETE',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      attestationPurpose: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+    });
+    assert.equal(projected.scenarioVerified, false);
+    assert.notEqual(projected.programStatus, 'COMPLETE');
+    assert.ok(
+      projected.programStatus === 'INCOMPLETE'
+      || projected.programStatus === 'FIXTURE_STRUCTURAL',
+    );
+    assert.equal(projected.acceptanceEvidenceIncomplete, true);
+    assert.equal(hasRetainedSignedMaterial(projected), false);
   });
 });
