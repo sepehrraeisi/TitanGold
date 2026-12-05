@@ -362,6 +362,41 @@ function countersContradict(out) {
   return false;
 }
 
+function independentlyAttestedComplete(out) {
+  return out.programStatus === 'COMPLETE'
+    && out.scenarioVerified === true
+    && out.signatureAlgorithm === 'ed25519'
+    && out.signerKid === 'S2_B6_OWNED_SCENARIO_TRUST_V1'
+    && typeof out.signature === 'string'
+    && out.signature.length >= 32
+    && out.attestationRole === 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION'
+    && out.authenticLiveAcceptance === false
+    && out.grantsAuthority === false;
+}
+
+function downgradeVerifiedComplete(out) {
+  if (out.programStatus === 'COMPLETE') {
+    out.programStatus = 'FIXTURE_STRUCTURAL';
+  }
+  if (out.scenarioVerified === true) {
+    out.scenarioVerified = false;
+  }
+  out.acceptanceEvidenceIncomplete = true;
+}
+
+function applyProgramStatusFailClosed(out) {
+  if (out.programStatus !== 'COMPLETE') return;
+  if (out.acceptanceEvidenceIncomplete === true) {
+    downgradeVerifiedComplete(out);
+    return;
+  }
+  const attested = independentlyAttestedComplete(out);
+  const digestMatches = attested && out.contentSha256 === digestProjectedSealBody(out);
+  if (!attested || !digestMatches) {
+    downgradeVerifiedComplete(out);
+  }
+}
+
 function finalizeProjectedObject(out) {
   if (Object.prototype.hasOwnProperty.call(out, 'authenticLiveAcceptance')) {
     out.authenticLiveAcceptance = false;
@@ -372,10 +407,8 @@ function finalizeProjectedObject(out) {
   if (containsReservedAuthenticToken(out.acceptanceClass)) {
     out.acceptanceClass = NON_AUTHENTIC_ACCEPTANCE_CLASS;
   }
-  if (out.programStatus === 'COMPLETE') {
-    out.programStatus = 'FIXTURE_STRUCTURAL';
-    out.acceptanceEvidenceIncomplete = true;
-  }
+  const bodyBefore = digestProjectedSealBody(out);
+  applyProgramStatusFailClosed(out);
   if (countersContradict(out)) out.acceptanceEvidenceIncomplete = true;
   if (!isSealShaped(out)) return out;
   out.authenticLiveAcceptance = false;
@@ -383,7 +416,16 @@ function finalizeProjectedObject(out) {
   for (const key of REQUIRED_SEAL_FIELDS) {
     if (out[key] === undefined) out.acceptanceEvidenceIncomplete = true;
   }
+  const bodyAfterMutation = digestProjectedSealBody(out);
+  // Recomputing contentSha256 is not enough: a changed canonical body cannot
+  // keep programStatus COMPLETE or scenarioVerified true.
+  if (bodyAfterMutation !== bodyBefore || out.acceptanceEvidenceIncomplete === true) {
+    if (out.programStatus === 'COMPLETE' || out.scenarioVerified === true) {
+      downgradeVerifiedComplete(out);
+    }
+  }
   out.contentSha256 = digestProjectedSealBody(out);
+  applyProgramStatusFailClosed(out);
   return out;
 }
 
@@ -530,9 +572,11 @@ function withRedactionStatus(projected) {
   };
   if (Object.prototype.hasOwnProperty.call(next, 'authenticLiveAcceptance')) next.authenticLiveAcceptance = false;
   if (Object.prototype.hasOwnProperty.call(next, 'grantsAuthority')) next.grantsAuthority = false;
-  if (next.programStatus === 'COMPLETE') {
-    next.programStatus = 'FIXTURE_STRUCTURAL';
-    next.acceptanceEvidenceIncomplete = true;
+  // classification/redactionFinding are outside the seal canonical body; still
+  // refuse COMPLETE once incomplete evidence was recorded during projection.
+  applyProgramStatusFailClosed(next);
+  if (next.acceptanceEvidenceIncomplete === true && next.scenarioVerified === true) {
+    next.scenarioVerified = false;
   }
   if (containsReservedAuthenticToken(next.acceptanceClass)) next.acceptanceClass = NON_AUTHENTIC_ACCEPTANCE_CLASS;
   return sealGeneric(Object.freeze(next));

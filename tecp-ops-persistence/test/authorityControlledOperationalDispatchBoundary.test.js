@@ -649,6 +649,31 @@ describe('authority boundary R B S offline discriminators', () => {
     assert.equal(revokeDouble.revokeKeys().length, 0);
     const liveRevoke = await durableRevokeOuterJti(revokeSeam.session, { ...request, capabilityId: 'cap-not-the-key' });
     assert.equal(liveRevoke.decision, 'DENY_CALLER_AUTHORITY');
+    const boundaryLive = readFileSync(
+      fileURLToPath(new URL('../src/authorityControlledOperationalDispatchBoundary.js', import.meta.url)),
+      'utf8',
+    );
+    assert.equal(boundaryLive.includes('function liveScenarioRefused'), false);
+    for (const name of [
+      'committedOperationalReplaySeed',
+      'committedOperationalReplayProbe',
+      'failureRollbackBoundedMutation',
+      'triggerEmergencyStopBounded',
+      'durableRevokeOuterJti',
+    ]) {
+      const start = boundaryLive.indexOf(`export async function ${name}`);
+      assert.ok(start > 0, name);
+      const body = boundaryLive.slice(start, start + 500);
+      assert.equal(body.includes('liveScenarioRefused'), false, name);
+      assert.equal(body.includes('runDormantProductionScenario'), true, name);
+    }
+    assert.equal(boundaryLive.includes('privateCommittedReplaySeedBySession'), true);
+    assert.equal(boundaryLive.includes('executeSharedReplaySeed'), true);
+    const callerSeed = await committedOperationalReplaySeed(revokeSeam.session, {
+      ...request,
+      presentationId: 'caller-seed',
+    });
+    assert.equal(callerSeed.decision, 'DENY_CALLER_AUTHORITY');
     const testOnlyRevoked = createTestOnlyB6DispatchDouble({ revoked: true });
     const revokedSeam = createNonAuthenticB6SessionSeam(plan().plan, { seamKey: 'test-only-revoked' });
     const testOnly = await testOnlyRevoked.bind(revokedSeam.session, request);

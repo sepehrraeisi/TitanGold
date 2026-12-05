@@ -34,7 +34,7 @@ function fixtureSeal(scenarioId, index) {
     scenarioId,
     attemptId: `RUNNER_${scenarioId}`,
     sessionRef: `runner-session-${index}`,
-    operationPlanSha256: 'ab'.repeat(32),
+    operationPlanSha256: `${index + 1}`.repeat(64).slice(0, 64),
     lifecycleTerminalReason: 'NOT_EXECUTED',
     fixtureClass: 'FIXTURE_STRUCTURAL',
   });

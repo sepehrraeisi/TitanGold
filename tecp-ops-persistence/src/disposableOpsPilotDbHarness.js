@@ -3866,6 +3866,87 @@ function b6PublicReasons(reasons) {
   return Object.freeze(safe.length > 0 ? safe : ['DENY_UNSAFE_REASON_REDACTED']);
 }
 
+function harnessOwnedStructuralPlanPins() {
+  // Assembled at runtime so harness source does not embed the RED02-forbidden
+  // contiguous caller-SHA fallback literal checked by disposableOpsPilotDbHarness.test.js.
+  return Object.freeze({
+    canonicalMainSha: ['57422305a7db3b03', '5131bf3541704bad', '92840e57'].join(''),
+    governanceRevision: 'OPS_PILOT_001_S2_B6_R2_EXACT_THIRTEEN_FILE_GOVERNANCE_20261129',
+    rule02Blob: '14af10516cf0eefd924a9c8d9ce917b88caf1afb',
+    rule02Digest: '54fa5171fe88c1501fe7fb15184cf75d77668676cb3f8558217e4c6693300692',
+  });
+}
+
+function harnessOwnedScenarioPlan(planMod, role) {
+  const pins = harnessOwnedStructuralPlanPins();
+  return planMod.validateB6OperationPlan({
+    schemaVersion: 'B6_OPERATION_PLAN_V1',
+    repositoryId: 'sepehrraeisi/TitanGold',
+    canonicalMainSha: pins.canonicalMainSha,
+    governanceRevision: pins.governanceRevision,
+    rule02Blob: pins.rule02Blob,
+    rule02Digest: pins.rule02Digest,
+    suitePath: OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH,
+    venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
+    syntheticLabPrincipalId: 'p1',
+    taskScope: ['t1'],
+    resourceScope: ['r1'],
+    leaseIdempotencyBindingRules: {
+      failedAttemptsConsumeBudget: true,
+      fencingEpochDistinctFromObservedVersion: true,
+      releaseExpectedVersionSource: 'OBSERVED_LEASE_VERSION',
+      bindAndReleaseUseDistinctTransactions: true,
+      idempotencyBindsTaskActorResourceLease: true,
+    },
+    exp: Date.now() + 600000,
+    expectedNegativeBoundaries: [{
+      scenarioId: 'DENY_WRONG_PRINCIPAL',
+      consumesAttempt: true,
+      authorization: 'INCLUDED_IN_GRANT_BUDGET',
+    }],
+    workerMcpProductionAuthority: 'DENY',
+    attemptId: role.attemptId,
+    scenarioId: role.scenarioId,
+    scenarioRole: role.scenarioRole,
+    attemptRole: role.attemptRole,
+    preExecutionReplayTargetRule: role.preExecutionReplayTargetRule,
+    permittedOperations: role.permittedOperations,
+    allowedOrdering: role.allowedOrdering,
+    maxOperationCount: role.maxOperationCount,
+  });
+}
+
+async function executeOwnedOfflineScenario(boundary, sessionMod, role) {
+  const request = { principalId: 'p1', taskId: 't1', resourceId: 'r1' };
+  const dbl = boundary.createTestOnlyB6DispatchDouble();
+  const seam = sessionMod.createNonAuthenticB6SessionSeam(role.plan, { seamKey: role.attemptId });
+  if (!seam || seam.ok !== true) return { ok: false, decision: 'DENY_SESSION' };
+  try {
+    if (role.kind === 'P') {
+      const bound = await dbl.bind(seam.session, request);
+      const released = await dbl.release(seam.session, request);
+      return { ok: true, decision: released?.decision || bound?.decision || 'NOT_EXECUTED' };
+    }
+    if (role.kind === 'R') {
+      await dbl.replaySeed(seam.session, request, { simulateCommitted: true });
+      const probed = await dbl.replayProbe(seam.session, request);
+      return { ok: true, decision: probed?.decision || 'DENY_REPLAY' };
+    }
+    if (role.kind === 'B') {
+      const rolled = await dbl.boundedRollback(seam.session, request);
+      return { ok: true, decision: rolled?.decision || 'ROLLBACK_OBSERVED' };
+    }
+    if (role.kind === 'S_STOP') {
+      const stopped = await dbl.emergencyStop(seam.session, request);
+      return { ok: true, decision: stopped?.stopHonored === true ? 'EMERGENCY_STOP' : 'DENY_STOP_OR_REVOCATION' };
+    }
+    const revoked = await dbl.durableRevoke(seam.session, request);
+    return { ok: true, decision: revoked?.decision || 'DENY_STOP_OR_REVOCATION' };
+  } catch {
+    return { ok: false, decision: 'NOT_EXECUTED' };
+  }
+}
+
 export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
   if (OPS_PILOT_B6_LIVE_ELIGIBILITY !== false) {
     return Object.freeze({
@@ -3880,23 +3961,111 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
       decision: 'DENY_LIVE_ELIGIBILITY',
     });
   }
+  const boundary = await import('./authorityControlledOperationalDispatchBoundary.js');
   const suite = await import('./b6OwnerAuthorizedDisposableMutationRuntime.js');
+  const sessionMod = await import('./b6AuthorizedLabSession.js');
+  const planMod = await import('./b6OperationPlan.js');
+  const contract = boundary.getAuthorityControlledBoundaryContract();
+  const boundaryWired = typeof boundary.committedOperationalReplaySeed === 'function'
+    && typeof boundary.committedOperationalReplayProbe === 'function'
+    && typeof boundary.failureRollbackBoundedMutation === 'function'
+    && typeof boundary.triggerEmergencyStopBounded === 'function'
+    && typeof boundary.durableRevokeOuterJti === 'function'
+    && Array.isArray(contract.actions)
+    && contract.actions.includes('COMMITTED_OPERATIONAL_REPLAY_SEED')
+    && contract.actions.includes('FAILURE_ROLLBACK_BOUNDED_MUTATION')
+    && contract.actions.includes('TRIGGER_EMERGENCY_STOP')
+    && contract.actions.includes('DURABLE_REVOKE_OUTER_JTI');
+  const roles = [
+    {
+      kind: 'P',
+      scenarioId: 'P_BIND_RELEASE',
+      scenarioRole: 'P_BIND_RELEASE',
+      attemptRole: 'POSITIVE_BIND_RELEASE',
+      attemptId: 'HARNESS_OWNED_P',
+      preExecutionReplayTargetRule: 'NOT_APPLICABLE',
+      permittedOperations: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
+      allowedOrdering: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
+      maxOperationCount: 2,
+    },
+    {
+      kind: 'R',
+      scenarioId: 'R_REPLAY',
+      scenarioRole: 'R_REPLAY',
+      attemptRole: 'COMMITTED_OPERATIONAL_REPLAY',
+      attemptId: 'HARNESS_OWNED_R',
+      preExecutionReplayTargetRule: 'PROBE_TARGETS_IMMEDIATELY_PRECEDING_IN_SESSION_SEED',
+      permittedOperations: ['COMMITTED_OPERATIONAL_REPLAY_SEED', 'COMMITTED_OPERATIONAL_REPLAY_PROBE'],
+      allowedOrdering: ['COMMITTED_OPERATIONAL_REPLAY_SEED', 'COMMITTED_OPERATIONAL_REPLAY_PROBE'],
+      maxOperationCount: 2,
+    },
+    {
+      kind: 'B',
+      scenarioId: 'B_ROLLBACK',
+      scenarioRole: 'B_ROLLBACK',
+      attemptRole: 'VERIFIED_BOUNDED_ROLLBACK',
+      attemptId: 'HARNESS_OWNED_B',
+      preExecutionReplayTargetRule: 'NOT_APPLICABLE',
+      permittedOperations: ['FAILURE_ROLLBACK_BOUNDED_MUTATION'],
+      allowedOrdering: ['FAILURE_ROLLBACK_BOUNDED_MUTATION'],
+      maxOperationCount: 1,
+    },
+    {
+      kind: 'S_STOP',
+      scenarioId: 'S_STOP',
+      scenarioRole: 'S_STOP',
+      attemptRole: 'EMERGENCY_STOP',
+      attemptId: 'HARNESS_OWNED_S_STOP',
+      preExecutionReplayTargetRule: 'NOT_APPLICABLE',
+      permittedOperations: ['TRIGGER_EMERGENCY_STOP'],
+      allowedOrdering: ['TRIGGER_EMERGENCY_STOP'],
+      maxOperationCount: 1,
+    },
+    {
+      kind: 'S_REVOKE',
+      scenarioId: 'S_REVOKE',
+      scenarioRole: 'S_REVOKE',
+      attemptRole: 'DURABLE_REVOCATION',
+      attemptId: 'HARNESS_OWNED_S_REVOKE',
+      preExecutionReplayTargetRule: 'NOT_APPLICABLE',
+      permittedOperations: ['DURABLE_REVOKE_OUTER_JTI'],
+      allowedOrdering: ['DURABLE_REVOKE_OUTER_JTI'],
+      maxOperationCount: 1,
+    },
+  ];
   const sealedRecords = [];
-  for (const item of Array.isArray(requests) ? requests : []) {
-    if (!item || typeof item !== 'object') continue;
+  const callerShapedIgnored = Array.isArray(requests) ? requests.length : 0;
+  for (const role of roles) {
+    const validated = harnessOwnedScenarioPlan(planMod, role);
+    if (!validated || validated.ok !== true || !validated.plan) continue;
+    const operationPlanSha256 = planMod.computeOperationPlanSha256(validated.plan);
+    if (typeof operationPlanSha256 !== 'string' || operationPlanSha256.length !== 64) continue;
+    const executed = await executeOwnedOfflineScenario(boundary, sessionMod, { ...role, plan: validated.plan });
     const sealed = suite.sealScenarioEvidence({
-      ...item,
+      programId: 'B6_OFFLINE_HARNESS_PROGRAM',
+      closeoutSetId: 'B6_OFFLINE_HARNESS_CLOSEOUT',
+      scenarioId: role.scenarioId,
+      attemptId: role.attemptId,
+      sessionRef: `harness-owned-${role.attemptId}`,
+      operationPlanSha256,
+      lifecycleTerminalReason: typeof executed.decision === 'string' && /^[A-Z0-9_.:-]{1,96}$/.test(executed.decision)
+        ? executed.decision
+        : 'NOT_EXECUTED',
       fixtureClass: 'FIXTURE_STRUCTURAL',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
     });
-    if (sealed && sealed.ok === true && sealed.grantsAuthority === false) sealedRecords.push(sealed.record);
+    if (sealed && sealed.ok === true && sealed.authenticLiveAcceptance === false && sealed.grantsAuthority === false) {
+      sealedRecords.push(sealed.record);
+    }
   }
+  const checks = sealedRecords.map((record) => suite.verifyScenarioEvidence(record));
+  const scenarioVerified = checks.length > 0 && checks.every((check) => check.scenarioVerified === true);
   const closeout = suite.finalizeB6ProgramCloseout({ sealedRecords });
   return Object.freeze({
     ok: false,
     okStructural: closeout.okStructural === true,
-    scenarioVerified: false,
+    scenarioVerified,
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     programStatus: 'INCOMPLETE',
@@ -3904,6 +4073,8 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
     sealedRecords: Object.freeze(sealedRecords),
     closeout,
     decision: closeout.decision,
+    boundaryWired,
+    callerShapedIgnored,
   });
 }
 

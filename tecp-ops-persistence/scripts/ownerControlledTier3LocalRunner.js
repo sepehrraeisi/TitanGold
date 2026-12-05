@@ -582,6 +582,7 @@ export function retainSealedScenarioEvidence(b6Route) {
         : []));
   const retained = [];
   const rejectedReasons = [];
+  const verificationFlags = [];
   for (const record of offered) {
     const check = verifyScenarioEvidence(record);
     if (
@@ -598,11 +599,15 @@ export function retainSealedScenarioEvidence(b6Route) {
       continue;
     }
     retained.push(check.record);
+    verificationFlags.push(check.scenarioVerified === true);
   }
+  const scenarioVerified = retained.length > 0
+    && rejectedReasons.length === 0
+    && verificationFlags.every((flag) => flag === true);
   return Object.freeze({
     ok: false,
     okStructural: retained.length > 0,
-    scenarioVerified: false,
+    scenarioVerified,
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     programStatus: 'INCOMPLETE',
@@ -840,7 +845,7 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
       reasons: b6Route.reasons || [],
       authenticLiveAcceptance: retained.authenticLiveAcceptance === true,
       okStructural: scenarioRetained.okStructural === true,
-      scenarioVerified: false,
+      scenarioVerified: scenarioRetained.scenarioVerified === true,
       scenarioEvidence: scenarioRetained,
       grantsAuthority: false,
       programStatus: 'INCOMPLETE',

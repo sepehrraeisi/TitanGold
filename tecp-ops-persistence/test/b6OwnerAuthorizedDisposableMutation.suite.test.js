@@ -874,4 +874,124 @@ describe('S2 B6 exact-16 offline M discriminators', () => {
     assert.equal(channel.authenticLiveAcceptance, false);
     assert.equal(channel.grantsAuthority, false);
   });
+
+  it('F03 AND proof rejects bind-only release-only and incomplete observations', async () => {
+    const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
+    const phase = {
+      attemptId: 'ATTEMPT_AND',
+      sessionRef: 'ab'.repeat(32),
+      operationPlanSha256: 'cd'.repeat(32),
+    };
+    const lifecycle = {
+      clientEndValidated: true,
+      stopValidated: true,
+      cleanupValidated: true,
+      terminalBindingRetained: true,
+      attemptId: phase.attemptId,
+      sessionRef: phase.sessionRef,
+      operationPlanSha256: phase.operationPlanSha256,
+    };
+    const surfaces = {
+      task: { present: true },
+      claim: { present: true },
+      lease: { present: true },
+      audit: { present: true },
+      evidence: { present: true },
+    };
+    function committed(caseId, overrides = {}) {
+      const row = {
+        caseId,
+        transactionOutcome: 'COMMITTED',
+        passed: true,
+        sqlAttempted: 2,
+        sqlObservedSuccess: 2,
+        attemptId: phase.attemptId,
+        sessionRef: phase.sessionRef,
+        operationPlanSha256: phase.operationPlanSha256,
+        ownedTransactionId: caseId === 'AUTHORIZED_BIND_COMMITTED' ? 'txn-bind' : 'txn-release',
+        fencingEpoch: 4,
+        observedLeaseVersion: caseId === 'AUTHORIZED_BIND_COMMITTED' ? 3 : 4,
+        privateObservations: surfaces,
+        ...overrides,
+      };
+      row.receipt = overrides.receipt === undefined ? {
+        action: row.caseId,
+        committed: true,
+        transactionOutcome: 'COMMITTED',
+        attemptId: row.attemptId,
+        sessionRef: row.sessionRef,
+        operationPlanSha256: row.operationPlanSha256,
+      } : overrides.receipt;
+      return row;
+    }
+    const bind = committed('AUTHORIZED_BIND_COMMITTED');
+    const release = committed('FRESH_CONTEXT_RELEASE');
+    const bindOnly = runtime.evaluateAuthenticBindReleaseProof({ ...phase, cases: [bind] }, lifecycle);
+    assert.equal(bindOnly.liveExecuted, false);
+    assert.ok(bindOnly.reasons.includes('BIND_ONLY'));
+    assert.equal(bindOnly.authenticLiveAcceptance, false);
+    const releaseOnly = runtime.evaluateAuthenticBindReleaseProof({ ...phase, cases: [release] }, lifecycle);
+    assert.equal(releaseOnly.liveExecuted, false);
+    assert.ok(releaseOnly.reasons.includes('RELEASE_ONLY'));
+    const noReceipt = runtime.evaluateAuthenticBindReleaseProof({
+      ...phase,
+      cases: [committed('AUTHORIZED_BIND_COMMITTED', { receipt: null }), committed('FRESH_CONTEXT_RELEASE', { receipt: null })],
+    }, lifecycle);
+    assert.equal(noReceipt.liveExecuted, false);
+    assert.ok(noReceipt.reasons.includes('BOTH_CASE_IDS_WITHOUT_COMMITTED_RECEIPTS'));
+    const missing = runtime.evaluateAuthenticBindReleaseProof({
+      ...phase,
+      cases: [
+        committed('AUTHORIZED_BIND_COMMITTED', { sqlAttempted: undefined, sqlObservedSuccess: undefined }),
+        release,
+      ],
+    }, lifecycle);
+    assert.equal(missing.liveExecuted, false);
+    assert.equal(missing.sqlAttempted, null);
+    assert.ok(missing.reasons.includes('MISSING_SQL_COUNTS'));
+    const fabricated = runtime.evaluateAuthenticBindReleaseProof({
+      ...phase,
+      cases: [committed('AUTHORIZED_BIND_COMMITTED', { sqlAttempted: 0, sqlObservedSuccess: 0 }), release],
+    }, lifecycle);
+    assert.ok(fabricated.reasons.includes('FABRICATED_ZERO'));
+    const uncertain = runtime.evaluateAuthenticBindReleaseProof({
+      ...phase,
+      cases: [committed('AUTHORIZED_BIND_COMMITTED', { transactionOutcome: 'COMMIT_OUTCOME_UNCERTAIN' }), release],
+    }, lifecycle);
+    assert.ok(uncertain.reasons.includes('UNCERTAIN_COMMIT'));
+    const mismatched = runtime.evaluateAuthenticBindReleaseProof({
+      ...phase,
+      cases: [committed('AUTHORIZED_BIND_COMMITTED', { attemptId: 'OTHER_ATTEMPT' }), release],
+    }, lifecycle);
+    assert.ok(mismatched.reasons.includes('IDENTITY_MISMATCH'));
+    const incomplete = runtime.evaluateAuthenticBindReleaseProof(
+      { ...phase, cases: [bind, release] },
+      { ...lifecycle, clientEndValidated: false },
+    );
+    assert.ok(incomplete.reasons.includes('INCOMPLETE_MANDATORY_PROOF'));
+    const both = runtime.evaluateAuthenticBindReleaseProof({ ...phase, cases: [bind, release] }, lifecycle);
+    assert.equal(both.mandatoryComplete, true);
+    assert.equal(both.liveExecuted, false);
+    assert.ok(both.reasons.includes('MISSING_PRIVATE_PROVENANCE'));
+    assert.equal(both.authenticLiveAcceptance, false);
+    assert.equal(both.grantsAuthority, false);
+    const records = runtime.ownedFiveRoleCompleteCapabilityRecords();
+    const capable = runtime.assessB6GenuineProgramComplete(records);
+    assert.equal(capable.programStatus, 'COMPLETE');
+    assert.equal(capable.authenticLiveAcceptance, false);
+    assert.equal(capable.grantsAuthority, false);
+    const offlineCapable = runtime.finalizeB6ProgramCloseout({ sealedRecords: records });
+    assert.equal(offlineCapable.programStatus, 'INCOMPLETE');
+    assert.equal(offlineCapable.genuineProgramComplete, 'NOT_EXECUTED');
+    assert.equal(offlineCapable.programCompleteCapability, 'COMPLETE');
+    assert.equal(offlineCapable.authenticLiveAcceptance, false);
+    assert.equal(offlineCapable.grantsAuthority, false);
+    const wrongDomain = runtime.verifyScenarioEvidence({ ...records[0], attestationRole: 'OTHER_DOMAIN' });
+    assert.equal(wrongDomain.decision, 'DENY_WRONG_DOMAIN');
+    const badSignature = runtime.verifyScenarioEvidence({ ...records[0], signature: 'A'.repeat(44) });
+    assert.equal(badSignature.decision, 'DENY_INVALID_SIGNATURE');
+    const callerKey = runtime.verifyScenarioEvidence({ ...records[0], publicKey: 'caller-supplied' });
+    assert.equal(callerKey.decision, 'DENY_WRONG_ANCHOR');
+    assert.equal(runtime.isAuthenticLiveB6Acceptance(records[0]), false);
+  });
 });

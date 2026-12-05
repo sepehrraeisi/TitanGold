@@ -395,7 +395,8 @@ describe('S2 B6 public seal schema and redaction', () => {
     assert.equal(projected.redactionFinding, 'S2_EVIDENCE_REDACTION_001_OPEN');
     assert.equal(projected.ok, false);
     assert.equal(projected.okStructural, true);
-    assert.equal(projected.scenarioVerified, true);
+    // Canonical body changed (incomplete + digest rewrite) clears verified status.
+    assert.equal(projected.scenarioVerified, false);
     assert.equal(projected.aggregate.okStructural, false);
     assert.equal(projected.aggregate.scenarioVerified, true);
     assert.equal(projected.programRole, 'R_REPLAY');
@@ -493,5 +494,66 @@ describe('S2 B6 public seal schema and redaction', () => {
     const limited = projectSanitizedOperationalEvidence(deep);
     assert.equal(JSON.stringify(limited).includes(CANARY), false);
     assert.equal(limited.acceptanceEvidenceIncomplete, true);
+  });
+
+  it('keeps COMPLETE only when an attested digest survives unchanged projection', () => {
+    const attested = {
+      programStatus: 'COMPLETE',
+      scenarioVerified: true,
+      signatureAlgorithm: 'ed25519',
+      signerKid: 'S2_B6_OWNED_SCENARIO_TRUST_V1',
+      signature: 'A'.repeat(88),
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      programId: 'B6_OFFLINE_PROGRAM',
+      scenarioId: 'R_REPLAY',
+      closeoutSetId: 'closeout-set-1',
+      sessionRefCommitment: SHA,
+      presentationIdCommitment: SHA_B,
+      presentationBindingCommitment: SHA,
+      observationDigest: SHA_B,
+    };
+    attested.contentSha256 = digestProjectedSealBody(attested);
+    const kept = projectSanitizedOperationalEvidence(attested);
+    assert.equal(kept.programStatus, 'COMPLETE');
+    assert.equal(kept.authenticLiveAcceptance, false);
+    assert.equal(kept.grantsAuthority, false);
+    assert.equal(kept.scenarioVerified, true);
+    assert.notEqual(kept.acceptanceEvidenceIncomplete, true);
+    assert.equal(kept.contentSha256, digestProjectedSealBody(kept));
+
+    const forged = projectSanitizedOperationalEvidence({
+      ...attested,
+      contentSha256: 'ab'.repeat(32),
+    });
+    assert.equal(forged.programStatus, 'FIXTURE_STRUCTURAL');
+    assert.equal(forged.scenarioVerified, false);
+    assert.equal(forged.acceptanceEvidenceIncomplete, true);
+    assert.equal(forged.authenticLiveAcceptance, false);
+
+    const incompleteBody = {
+      programStatus: 'COMPLETE',
+      scenarioVerified: true,
+      signatureAlgorithm: 'ed25519',
+      signerKid: 'S2_B6_OWNED_SCENARIO_TRUST_V1',
+      signature: 'A'.repeat(88),
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      programId: 'B6_OFFLINE_PROGRAM',
+      scenarioId: 'R_REPLAY',
+      closeoutSetId: 'closeout-set-1',
+      // Missing required seal commitments — projection must not keep COMPLETE.
+    };
+    incompleteBody.contentSha256 = digestProjectedSealBody(incompleteBody);
+    const changed = projectSanitizedOperationalEvidence(incompleteBody);
+    assert.equal(changed.programStatus, 'FIXTURE_STRUCTURAL');
+    assert.equal(changed.scenarioVerified, false);
+    assert.equal(changed.acceptanceEvidenceIncomplete, true);
+    assert.equal(changed.authenticLiveAcceptance, false);
+    assert.equal(changed.grantsAuthority, false);
   });
 });
