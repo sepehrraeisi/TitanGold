@@ -11,14 +11,23 @@ import {
   classifyB6IdentityReconciliation,
   createTestOnlyB6DispatchDouble,
   enforceFinalPreCommitCheckpoint,
+  committedOperationalReplaySeed,
+  durableRevokeOuterJti,
+  failureRollbackBoundedMutation,
   getAuthorityControlledBoundaryContract,
   isTestOnlyB6DispatchDouble,
   releaseTaskClaimLeaseWithAudit,
+  selectB6RevokeKey,
+  bindAuthorizedTerminalStatement,
+  revokeOuterJtiInOwnedTransaction,
 } from '../src/authorityControlledOperationalDispatchBoundary.js';
+import { createOfflineTestOnlyDurableRegistryDoubles } from '../src/durableAuthorityRegistries.js';
 import {
   createNonAuthenticB6SessionSeam,
+  getCommittedOperationalReplaySeedRecord,
   isB6SessionInFlight,
   isLiveB6AuthorizedLabSession,
+  isNonAuthenticB6SessionSeam,
   triggerB6SessionEmergencyStop,
 } from '../src/b6AuthorizedLabSession.js';
 import { validateB6OperationPlan } from '../src/b6OperationPlan.js';
@@ -34,6 +43,10 @@ function plan() {
     suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
     venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
     attemptId: 'b6-boundary-001',
+    scenarioId: 'P_BIND_RELEASE',
+    scenarioRole: 'P_BIND_RELEASE',
+    attemptRole: 'POSITIVE_BIND_RELEASE',
+    preExecutionReplayTargetRule: 'NOT_APPLICABLE',
     syntheticLabPrincipalId: 'p1',
     taskScope: ['t1'],
     resourceScope: ['r1'],
@@ -264,6 +277,10 @@ describe('S2 B6 R6 reconciliation identity retention', () => {
       suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
       venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
       attemptId: 'r6-identity-collision',
+      scenarioId: 'P_BIND_RELEASE',
+      scenarioRole: 'P_BIND_RELEASE',
+      attemptRole: 'POSITIVE_BIND_RELEASE',
+      preExecutionReplayTargetRule: 'NOT_APPLICABLE',
       syntheticLabPrincipalId: 'p-r6',
       taskScope: ['t-r6'],
       resourceScope: ['r-r6'],
@@ -427,5 +444,322 @@ describe('S2 B6 R7 operation reconciliation discriminators', () => {
       { fencingEpoch: 4, observedLeaseVersion: 3, leaseKey: 'lease-1' },
     ));
     assert.equal(released, B6_COMMIT_OUTCOMES.COMMITTED);
+  });
+});
+
+function scenarioPlan(overrides) {
+  return validateB6OperationPlan({
+    schemaVersion: 'B6_OPERATION_PLAN_V1',
+    repositoryId: 'sepehrraeisi/TitanGold',
+    canonicalMainSha: '57422305a7db3b035131bf3541704bad92840e57',
+    governanceRevision: 'OPS_PILOT_001_S2_B6_R2_EXACT_THIRTEEN_FILE_GOVERNANCE_20261129',
+    rule02Blob: '14af10516cf0eefd924a9c8d9ce917b88caf1afb',
+    rule02Digest: '54fa5171fe88c1501fe7fb15184cf75d77668676cb3f8558217e4c6693300692',
+    suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
+    venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
+    syntheticLabPrincipalId: 'p1',
+    taskScope: ['t1'],
+    resourceScope: ['r1'],
+    leaseIdempotencyBindingRules: {
+      failedAttemptsConsumeBudget: true,
+      fencingEpochDistinctFromObservedVersion: true,
+      releaseExpectedVersionSource: 'OBSERVED_LEASE_VERSION',
+      bindAndReleaseUseDistinctTransactions: true,
+      idempotencyBindsTaskActorResourceLease: true,
+    },
+    exp: Date.now() + 600000,
+    expectedNegativeBoundaries: [{
+      scenarioId: 'DENY_WRONG_PRINCIPAL',
+      consumesAttempt: true,
+      authorization: 'INCLUDED_IN_GRANT_BUDGET',
+    }],
+    workerMcpProductionAuthority: 'DENY',
+    ...overrides,
+  });
+}
+
+describe('authority boundary R B S offline discriminators', () => {
+  it('R1 rollback is not a pass and R2 fail-closes without consume until DENY_REPLAY', async () => {
+    const replay = scenarioPlan({
+      attemptId: 'b6-boundary-r',
+      scenarioId: 'R_REPLAY',
+      scenarioRole: 'R_REPLAY',
+      attemptRole: 'COMMITTED_OPERATIONAL_REPLAY',
+      preExecutionReplayTargetRule: 'PROBE_TARGETS_IMMEDIATELY_PRECEDING_IN_SESSION_SEED',
+      permittedOperations: [
+        'COMMITTED_OPERATIONAL_REPLAY_SEED',
+        'COMMITTED_OPERATIONAL_REPLAY_PROBE',
+      ],
+      allowedOrdering: [
+        'COMMITTED_OPERATIONAL_REPLAY_SEED',
+        'COMMITTED_OPERATIONAL_REPLAY_PROBE',
+      ],
+      maxOperationCount: 2,
+    });
+    assert.equal(replay.ok, true);
+    const rollbackSeam = createNonAuthenticB6SessionSeam(replay.plan, { seamKey: 'r-rollback' });
+    const rollbackDouble = createTestOnlyB6DispatchDouble();
+    const rolled = await rollbackDouble.replaySeed(rollbackSeam.session, request);
+    assert.equal(rolled.decision, B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED);
+    assert.equal(rolled.seedRetained, false);
+    assert.equal(rolled.genuineDurableReplay, false);
+    assert.equal(rolled.authenticLiveAcceptance, false);
+    assert.equal(rollbackDouble.consumeCalls(), 0);
+    const missing = await rollbackDouble.replayProbe(rollbackSeam.session, request);
+    assert.equal(missing.ok, false);
+    assert.notEqual(missing.decision, 'ALLOW');
+    assert.equal(rollbackDouble.consumeCalls(), 0);
+
+    const commitPlan = scenarioPlan({
+      attemptId: 'b6-boundary-r-commit',
+      scenarioId: 'R_REPLAY',
+      scenarioRole: 'R_REPLAY',
+      attemptRole: 'COMMITTED_OPERATIONAL_REPLAY',
+      preExecutionReplayTargetRule: 'PROBE_TARGETS_IMMEDIATELY_PRECEDING_IN_SESSION_SEED',
+      permittedOperations: [
+        'COMMITTED_OPERATIONAL_REPLAY_SEED',
+        'COMMITTED_OPERATIONAL_REPLAY_PROBE',
+      ],
+      allowedOrdering: [
+        'COMMITTED_OPERATIONAL_REPLAY_SEED',
+        'COMMITTED_OPERATIONAL_REPLAY_PROBE',
+      ],
+      maxOperationCount: 2,
+    });
+    const commitSeam = createNonAuthenticB6SessionSeam(commitPlan.plan, { seamKey: 'r-commit' });
+    const commitDouble = createTestOnlyB6DispatchDouble();
+    const callerTarget = await commitDouble.replaySeed(commitSeam.session, {
+      ...request,
+      presentationId: 'caller-typed',
+    });
+    assert.equal(callerTarget.decision, 'DENY_CALLER_AUTHORITY');
+    const seeded = await commitDouble.replaySeed(commitSeam.session, request, { simulateCommitted: true });
+    assert.equal(seeded.seedRetained, true);
+    assert.equal(seeded.authenticLiveAcceptance, false);
+    assert.equal(seeded.genuineDurableReplay, false);
+    assert.equal(seeded.transactionOutcome, 'COMMITTED');
+    assert.equal(Object.prototype.hasOwnProperty.call(seeded, 'presentationId'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(seeded.publicCommitments, 'presentationId'), false);
+    const privateSeed = getCommittedOperationalReplaySeedRecord(commitSeam.session);
+    assert.equal(typeof privateSeed.presentationId, 'string');
+    assert.equal(JSON.stringify(seeded).includes(privateSeed.presentationId), false);
+    const beforeProbe = commitDouble.consumeCalls();
+    const notPresented = await commitDouble.replayProbe(commitSeam.session, request, { forceNotPresented: true });
+    assert.equal(notPresented.reasons.includes('NOT_PRESENTED'), true);
+    assert.equal(notPresented.reasons.includes('NO_CONSUME'), true);
+    assert.equal(commitDouble.consumeCalls(), beforeProbe);
+    assert.equal(isNonAuthenticB6SessionSeam(commitSeam.session), true);
+
+    const probePlan = scenarioPlan({
+      attemptId: 'b6-boundary-r-probe',
+      scenarioId: 'R_REPLAY',
+      scenarioRole: 'R_REPLAY',
+      attemptRole: 'COMMITTED_OPERATIONAL_REPLAY',
+      preExecutionReplayTargetRule: 'PROBE_TARGETS_IMMEDIATELY_PRECEDING_IN_SESSION_SEED',
+      permittedOperations: [
+        'COMMITTED_OPERATIONAL_REPLAY_SEED',
+        'COMMITTED_OPERATIONAL_REPLAY_PROBE',
+      ],
+      allowedOrdering: [
+        'COMMITTED_OPERATIONAL_REPLAY_SEED',
+        'COMMITTED_OPERATIONAL_REPLAY_PROBE',
+      ],
+      maxOperationCount: 2,
+    });
+    const probeSeam = createNonAuthenticB6SessionSeam(probePlan.plan, { seamKey: 'r-probe' });
+    const probeDouble = createTestOnlyB6DispatchDouble();
+    const seededProbe = await probeDouble.replaySeed(probeSeam.session, request, { simulateCommitted: true });
+    assert.equal(seededProbe.seedRetained, true);
+    const callsAfterSeed = probeDouble.consumeCalls();
+    const probed = await probeDouble.replayProbe(probeSeam.session, request);
+    assert.equal(probed.replayProbeMatched, true);
+    assert.equal(probed.decision, 'DENY_REPLAY');
+    assert.equal(probed.genuineDurableReplay, false);
+    assert.equal(probed.authenticLiveAcceptance, false);
+    assert.ok(probeDouble.consumeCalls() > callsAfterSeed);
+    assert.equal(isNonAuthenticB6SessionSeam(probeSeam.session), false);
+    const liveSeed = await committedOperationalReplaySeed(probeSeam.session, request);
+    assert.equal(liveSeed.decision, 'DENY_SESSION');
+  });
+
+  it('B terminalizes on ROLLBACK_OBSERVED and S stop and revoke stay independent', async () => {
+    const boundarySrc = readFileSync(
+      fileURLToPath(new URL('../src/authorityControlledOperationalDispatchBoundary.js', import.meta.url)),
+      'utf8',
+    );
+    assert.equal(boundarySrc.includes("invalidateB6AuthorizedLabSession(session, 'RELEASE_COMPLETE')"), true);
+    assert.equal(boundarySrc.includes('durableAuthorityRegistries.js'), true);
+    const rollbackPlan = scenarioPlan({
+      attemptId: 'b6-boundary-b',
+      scenarioId: 'B_ROLLBACK',
+      scenarioRole: 'B_ROLLBACK',
+      attemptRole: 'VERIFIED_BOUNDED_ROLLBACK',
+      preExecutionReplayTargetRule: 'NOT_APPLICABLE',
+      permittedOperations: ['FAILURE_ROLLBACK_BOUNDED_MUTATION'],
+      allowedOrdering: ['FAILURE_ROLLBACK_BOUNDED_MUTATION'],
+      maxOperationCount: 1,
+    });
+    const rollbackSeam = createNonAuthenticB6SessionSeam(rollbackPlan.plan, { seamKey: 'b-rollback' });
+    const rollbackDouble = createTestOnlyB6DispatchDouble();
+    const observed = await rollbackDouble.boundedRollback(rollbackSeam.session, request);
+    assert.equal(observed.decision, B6_COMMIT_OUTCOMES.ROLLBACK_OBSERVED);
+    assert.equal(observed.terminalized, true);
+    assert.equal(observed.reconciliationIdentityExact, true);
+    assert.equal(observed.boundParameterCount, 4);
+    assert.equal(observed.malformedSql, false);
+    assert.equal(observed.seedTxnShared, false);
+    assert.equal(observed.authenticLiveAcceptance, false);
+    assert.equal(isNonAuthenticB6SessionSeam(rollbackSeam.session), false);
+    const again = await failureRollbackBoundedMutation(rollbackSeam.session, request);
+    assert.notEqual(again.decision, 'ALLOW');
+
+    const stopPlan = scenarioPlan({
+      attemptId: 'b6-boundary-s-stop',
+      scenarioId: 'S_STOP',
+      scenarioRole: 'S_STOP',
+      attemptRole: 'EMERGENCY_STOP',
+      preExecutionReplayTargetRule: 'NOT_APPLICABLE',
+      permittedOperations: ['TRIGGER_EMERGENCY_STOP'],
+      allowedOrdering: ['TRIGGER_EMERGENCY_STOP'],
+      maxOperationCount: 1,
+    });
+    const revokePlan = scenarioPlan({
+      attemptId: 'b6-boundary-s-revoke',
+      scenarioId: 'S_REVOKE',
+      scenarioRole: 'S_REVOKE',
+      attemptRole: 'DURABLE_REVOCATION',
+      preExecutionReplayTargetRule: 'NOT_APPLICABLE',
+      permittedOperations: ['DURABLE_REVOKE_OUTER_JTI'],
+      allowedOrdering: ['DURABLE_REVOKE_OUTER_JTI'],
+      maxOperationCount: 1,
+    });
+    assert.notEqual(stopPlan.operationPlanSha256, revokePlan.operationPlanSha256);
+    const stopSeam = createNonAuthenticB6SessionSeam(stopPlan.plan, { seamKey: 's-stop' });
+    const revokeSeam = createNonAuthenticB6SessionSeam(revokePlan.plan, { seamKey: 's-revoke' });
+    const stopDouble = createTestOnlyB6DispatchDouble();
+    const stopped = await stopDouble.emergencyStop(stopSeam.session, request);
+    assert.equal(stopped.stopHonored, true);
+    assert.equal(stopped.revocationHonored, false);
+    assert.equal(stopped.checkpointReason, 'EMERGENCY_STOP');
+    assert.equal(stopped.subsequentMutationDenied, true);
+    assert.equal(isNonAuthenticB6SessionSeam(stopSeam.session), false);
+    assert.equal(isNonAuthenticB6SessionSeam(revokeSeam.session), true);
+    const outer = 'ab'.repeat(32);
+    const selected = selectB6RevokeKey({ jtiSha256: outer, capabilityId: 'cap-not-the-key' });
+    assert.equal(selected.ok, true);
+    assert.equal(selected.key, outer);
+    assert.notEqual(selected.key, 'cap-not-the-key');
+    assert.equal(selectB6RevokeKey({ capabilityId: 'cap-not-the-key' }).ok, false);
+    const revokeDouble = createTestOnlyB6DispatchDouble();
+    const revoked = await revokeDouble.durableRevoke(revokeSeam.session, request);
+    assert.equal(revoked.revocationHonored, false);
+    assert.equal(revoked.stopHonored, false);
+    assert.equal(revokeDouble.revokeKeys().length, 0);
+    const liveRevoke = await durableRevokeOuterJti(revokeSeam.session, { ...request, capabilityId: 'cap-not-the-key' });
+    assert.equal(liveRevoke.decision, 'DENY_CALLER_AUTHORITY');
+    const boundaryLive = readFileSync(
+      fileURLToPath(new URL('../src/authorityControlledOperationalDispatchBoundary.js', import.meta.url)),
+      'utf8',
+    );
+    assert.equal(boundaryLive.includes('function liveScenarioRefused'), false);
+    for (const name of [
+      'committedOperationalReplaySeed',
+      'committedOperationalReplayProbe',
+      'failureRollbackBoundedMutation',
+      'triggerEmergencyStopBounded',
+      'durableRevokeOuterJti',
+    ]) {
+      const start = boundaryLive.indexOf(`export async function ${name}`);
+      assert.ok(start > 0, name);
+      const body = boundaryLive.slice(start, start + 500);
+      assert.equal(body.includes('liveScenarioRefused'), false, name);
+      assert.equal(body.includes('runDormantProductionScenario'), true, name);
+    }
+    assert.equal(boundaryLive.includes('privateCommittedReplaySeedBySession'), true);
+    assert.equal(boundaryLive.includes('executeSharedReplaySeed'), true);
+    const callerSeed = await committedOperationalReplaySeed(revokeSeam.session, {
+      ...request,
+      presentationId: 'caller-seed',
+    });
+    assert.equal(callerSeed.decision, 'DENY_CALLER_AUTHORITY');
+    const testOnlyRevoked = createTestOnlyB6DispatchDouble({ revoked: true });
+    const revokedSeam = createNonAuthenticB6SessionSeam(plan().plan, { seamKey: 'test-only-revoked' });
+    const testOnly = await testOnlyRevoked.bind(revokedSeam.session, request);
+    assert.notEqual(testOnly.revocationHonored, true);
+  });
+});
+
+describe('PR361 residual D09-D15 offline discriminators', () => {
+  it('does not treat malformed SQL or an unrelated task identity as rollback proof', () => {
+    const missing = bindAuthorizedTerminalStatement({ principalId: 'p1', resourceId: 'r1' }, { attemptId: 'missing-task' });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.malformedSql, true);
+    assert.equal(missing.unrelatedFixedTaskRejected, true);
+    assert.equal(classifyB6CommitOutcome({
+      helperReturned: false,
+      workCompleted: false,
+      readOnlyObservation: 'ABSENT',
+      malformedSql: true,
+      sqlBound: false,
+      reconciliationIdentityExact: false,
+    }), B6_COMMIT_OUTCOMES.ROLLBACK_UNVERIFIED);
+    assert.equal(classifyB6CommitOutcome({
+      helperReturned: false,
+      workCompleted: false,
+      readOnlyObservation: 'ABSENT',
+      reconciliationIdentityExact: false,
+    }), B6_COMMIT_OUTCOMES.RECONCILIATION_UNRESOLVED);
+    const bound = bindAuthorizedTerminalStatement(request, { attemptId: 'owned-terminal' });
+    assert.equal(bound.ok, true);
+    assert.equal(bound.params[0], 't1');
+    assert.equal(bound.params[1], 'r1');
+    assert.equal(bound.params.includes('b6-owned-observation'), false);
+    assert.equal(bound.sql.includes('VALUES ($1, $2, $3, $4)'), true);
+    assert.equal(bound.reconcileSql.includes('FROM dlp_task WHERE task_id = $1'), true);
+  });
+
+  it('revokes only the outer jti inside an owned transaction and requires attributable denial', async () => {
+    function ownedTxnDouble() {
+      return {
+        async query(sql) {
+          const text = String(sql || '');
+          if (text.startsWith('SAVEPOINT ')) {
+            const error = new Error('INERT_IDLE');
+            error.code = '25P01';
+            throw error;
+          }
+          if (text.includes('current_setting')) {
+            return { rowCount: 1, rows: [{ owner: 'TECP_DLP_WRITE_LEASE_TXN_OWNER_V1' }] };
+          }
+          return { rowCount: 0, rows: [] };
+        },
+      };
+    }
+    const registries = createOfflineTestOnlyDurableRegistryDoubles();
+    const plan = {
+      venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_RESIDUAL_EXECUTABLE_CONTRACT_CLOSURE_GOVERNANCE_20261205',
+    };
+    const outer = 'cd'.repeat(32);
+    const same = await revokeOuterJtiInOwnedTransaction(ownedTxnDouble(), registries, {
+      jtiSha256: outer,
+      capabilityId: outer,
+    }, plan);
+    assert.equal(same.revocationHonored, false);
+    assert.equal(same.reason, 'CAPABILITY_ID_IS_NOT_REVOKE_KEY');
+    const missingRevision = await revokeOuterJtiInOwnedTransaction(ownedTxnDouble(), registries, {
+      jtiSha256: outer,
+      capabilityId: 'cap-not-the-key',
+    }, { venue: plan.venue });
+    assert.equal(missingRevision.revocationHonored, false);
+    assert.equal(missingRevision.reason, 'GOVERNANCE_REVISION_REQUIRED');
+    const honored = await revokeOuterJtiInOwnedTransaction(ownedTxnDouble(), registries, {
+      jtiSha256: outer,
+      capabilityId: 'cap-not-the-key',
+    }, plan);
+    assert.equal(honored.revocationHonored, true);
+    assert.equal(honored.stopHonored, false);
+    assert.equal(honored.ownedTxn, true);
+    assert.equal(honored.subsequentDecision, 'DENY_REVOKED');
   });
 });

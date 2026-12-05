@@ -1,0 +1,162 @@
+/**
+ * Path 16 — SCENARIO retention regressions.
+ * DB-free. Sealed records are not authentic acceptance and are not grants.
+ */
+
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  OPS_PILOT_B6_LIVE_ELIGIBILITY,
+  orchestrateOfflineB6ScenarioAttempts,
+} from '../src/disposableOpsPilotDbHarness.js';
+import {
+  finalizeB6ProgramCloseout,
+  isAuthenticLiveB6Acceptance,
+  sealScenarioEvidence,
+} from '../src/b6OwnerAuthorizedDisposableMutationRuntime.js';
+import {
+  retainSealedScenarioEvidence,
+  retainTrustedB6RouteEvidence,
+} from '../scripts/ownerControlledTier3LocalRunner.js';
+
+const SCENARIOS = Object.freeze([
+  'P_BIND_RELEASE',
+  'R_REPLAY',
+  'B_ROLLBACK',
+  'S_STOP',
+  'S_REVOKE',
+]);
+
+function fixtureSeal(scenarioId, index) {
+  return sealScenarioEvidence({
+    programId: 'B6_OFFLINE_PROGRAM',
+    closeoutSetId: 'B6_OFFLINE_CLOSEOUT',
+    scenarioId,
+    attemptId: `RUNNER_${scenarioId}`,
+    sessionRef: `runner-session-${index}`,
+    operationPlanSha256: `${index + 1}`.repeat(64).slice(0, 64),
+    lifecycleTerminalReason: 'NOT_EXECUTED',
+    fixtureClass: 'FIXTURE_STRUCTURAL',
+  });
+}
+
+describe('ownerControlledTier3LocalRunner SCENARIO retention', () => {
+  it('retains sealed scenario evidence without authentic promotion', () => {
+    assert.equal(OPS_PILOT_B6_LIVE_ELIGIBILITY, false);
+    const sealed = SCENARIOS.map((scenarioId, index) => {
+      const result = fixtureSeal(scenarioId, index);
+      assert.equal(result.ok, true);
+      assert.equal(result.record.grantsAuthority, false);
+      assert.equal(result.record.authenticLiveAcceptance, false);
+      assert.equal(isAuthenticLiveB6Acceptance(result.record), false);
+      return result.record;
+    });
+    const route = {
+      ok: false,
+      authenticLiveAcceptance: false,
+      sealedRecords: sealed,
+      aggregate: { aggregate: { authenticLiveAcceptance: true, ok: true } },
+    };
+    const scenario = retainSealedScenarioEvidence(route);
+    assert.equal(scenario.ok, false);
+    assert.equal(scenario.okStructural, true);
+    assert.equal(scenario.scenarioVerified, false);
+    assert.equal(scenario.authenticLiveAcceptance, false);
+    assert.equal(scenario.grantsAuthority, false);
+    assert.equal(scenario.programStatus, 'INCOMPLETE');
+    assert.equal(scenario.sealedRecords.length, 5);
+    assert.equal(isAuthenticLiveB6Acceptance(scenario), false);
+    assert.equal(isAuthenticLiveB6Acceptance(scenario.sealedRecords[0]), false);
+
+    const trusted = retainTrustedB6RouteEvidence(route, {
+      attemptId: 'COPIED',
+      sessionRef: 'cd'.repeat(32),
+      operationPlanSha256: 'ef'.repeat(32),
+    });
+    assert.equal(trusted.authenticLiveAcceptance, false);
+    assert.equal(trusted.liveExecuted, false);
+    assert.equal(trusted.sqlProven, false);
+
+    const closeout = finalizeB6ProgramCloseout({ sealedRecords: scenario.sealedRecords });
+    assert.equal(closeout.programStatus, 'INCOMPLETE');
+    assert.equal(closeout.authenticLiveAcceptance, false);
+    assert.equal(closeout.scenarioVerified, false);
+    assert.equal(closeout.okStructural, true);
+    assert.equal(isAuthenticLiveB6Acceptance(closeout), false);
+  });
+
+  it('refuses tampered seals and grant-shaped records', () => {
+    const sealed = fixtureSeal('P_BIND_RELEASE', 0);
+    const tampered = { ...sealed.record, grantsAuthority: true };
+    const retained = retainSealedScenarioEvidence({ sealedRecords: [tampered, { ok: true }] });
+    assert.equal(retained.ok, false);
+    assert.equal(retained.okStructural, false);
+    assert.equal(retained.authenticLiveAcceptance, false);
+    assert.equal(retained.grantsAuthority, false);
+    assert.equal(retained.sealedRecords.length, 0);
+    assert.ok(retained.rejectedReasons.length >= 1);
+    assert.equal(isAuthenticLiveB6Acceptance(tampered), false);
+
+    const asGrant = retainSealedScenarioEvidence({
+      scenarioEvidence: {
+        contentSha256: 'ab'.repeat(32),
+        grantsAuthority: true,
+        authenticLiveAcceptance: true,
+        attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      },
+    });
+    assert.equal(asGrant.ok, false);
+    assert.equal(asGrant.authenticLiveAcceptance, false);
+    assert.equal(asGrant.sealedRecords.length, 0);
+    assert.equal(asGrant.grantsAuthority, false);
+  });
+
+  it('orchestrates offline attempts on the scenario channel only', async () => {
+    const channel = await orchestrateOfflineB6ScenarioAttempts(SCENARIOS.map((scenarioId, index) => ({
+      programId: 'B6_OFFLINE_PROGRAM',
+      closeoutSetId: 'B6_OFFLINE_CLOSEOUT',
+      scenarioId,
+      attemptId: `ORCH_${scenarioId}`,
+      sessionRef: `orch-session-${index}`,
+      operationPlanSha256: 'cd'.repeat(32),
+      lifecycleTerminalReason: 'NOT_EXECUTED',
+    })));
+    assert.equal(OPS_PILOT_B6_LIVE_ELIGIBILITY, false);
+    assert.equal(channel.ok, false);
+    assert.equal(channel.liveEligibility, false);
+    assert.equal(channel.scenarioVerified, false);
+    assert.equal(channel.authenticLiveAcceptance, false);
+    assert.equal(channel.grantsAuthority, false);
+    assert.equal(channel.programStatus, 'INCOMPLETE');
+    assert.equal(channel.okStructural, true);
+    assert.equal(channel.sealedRecords.length, 5);
+    assert.equal(channel.closeout.programStatus, 'INCOMPLETE');
+    assert.equal(isAuthenticLiveB6Acceptance(channel), false);
+    assert.equal(isAuthenticLiveB6Acceptance(channel.closeout), false);
+  });
+
+  it('keeps an empty scenario channel when the route has no seals', () => {
+    const empty = retainSealedScenarioEvidence({ ok: true, authenticLiveAcceptance: true });
+    assert.equal(empty.ok, false);
+    assert.equal(empty.okStructural, false);
+    assert.equal(empty.scenarioVerified, false);
+    assert.equal(empty.authenticLiveAcceptance, false);
+    assert.equal(empty.sealedRecords.length, 0);
+  });
+});
+
+describe('PR361 residual runner scenario channel', () => {
+  it('keeps production scenario delivery non-accepting and separate from AUTH', async () => {
+    const harness = await import('../src/disposableOpsPilotDbHarness.js');
+    const channel = await harness.orchestrateOfflineB6ScenarioAttempts([]);
+    assert.equal(channel.testOnlyAcceptance, false);
+    assert.equal(channel.acceptanceChannel, 'SCENARIO');
+    assert.equal(channel.outcomeInvented, false);
+    assert.equal(channel.productionAcceptance, false);
+    assert.equal(channel.programStatus, 'INCOMPLETE');
+    assert.equal(channel.authenticLiveAcceptance, false);
+    const ids = channel.sealedRecords.map((row) => row.scenarioId);
+    assert.deepEqual(ids, ['P_BIND_RELEASE', 'R_REPLAY', 'B_ROLLBACK', 'S_STOP', 'S_REVOKE']);
+    assert.equal(harness.acceptOwnedScenarioEvidence('S_REVOKE', channel.sealedRecords.filter((row) => row.scenarioId === 'P_BIND_RELEASE')).decision, 'DENY_P_ONLY_SEAL');
+  });
+});
