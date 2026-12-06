@@ -1036,6 +1036,39 @@ describe('PR361 residual genuine COMPLETE branch', () => {
     });
     assert.equal(wrongPin.decision, 'DENY_WRONG_ANCHOR');
     const sha = (value) => createHash('sha256').update(value, 'utf8').digest('hex');
+    const roleObservationsInput = {
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      programId: 'B6_GENUINE_BRANCH_PROGRAM',
+      closeoutSetId: 'B6_GENUINE_BRANCH_CLOSEOUT',
+      scenarioId: 'P_BIND_RELEASE',
+      programRole: 'P',
+      attemptId: 'GENUINE_P_BIND_RELEASE',
+      sessionRefCommitment: sha('session-p'),
+      operationPlanSha256: sha('plan-p'),
+      canonicalMainSha: runtime.B6_APPROVED_CANONICAL_MAIN_SHA,
+      rule02Blob: runtime.B6_APPROVED_RULE02_BLOB,
+      rule02Digest: runtime.B6_APPROVED_RULE02_SHA256,
+      governanceRevision: runtime.B6_APPROVED_GOVERNANCE_REVISION,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      authorityConsumptionCommitment: sha('authority-p'),
+      lifecycleTerminalReason: 'LIFECYCLE_COMPLETE',
+      producerModule: 'authorityControlledOperationalDispatchBoundary',
+      observationSchemaVersion: 'S02_MATRIX_V1',
+      bindCommitted: true,
+      releaseCommitted: true,
+      bindTxnId: 'BIND_TXN_1',
+      releaseTxnId: 'RELEASE_TXN_2',
+      operationOrder: 'BIND_THEN_RELEASE',
+      identityExact: true,
+      fencingTokenObserved: true,
+      leaseVersionContinuity: true,
+      freshContextRelease: true,
+    };
+    const validatedObs = runtime.validateRoleObservations('P_BIND_RELEASE', roleObservationsInput);
+    assert.equal(validatedObs.ok, true);
+    const observationDigest = runtime.computeObservationDigest(validatedObs);
     const body = {
       schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
       attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
@@ -1046,7 +1079,7 @@ describe('PR361 residual genuine COMPLETE branch', () => {
       sessionRefCommitment: sha('session-p'),
       operationPlanSha256: sha('plan-p'),
       closeoutSetId: 'B6_GENUINE_BRANCH_CLOSEOUT',
-      observationDigest: sha('obs-p'),
+      observationDigest,
       presentationIdCommitment: sha('pres-p'),
       presentationBindingCommitment: sha('binding-p'),
       authorityConsumptionSha256: sha('authority-p'),
@@ -1068,6 +1101,7 @@ describe('PR361 residual genuine COMPLETE branch', () => {
       signature,
       signatureAlgorithm: 'ed25519',
       signerKid: kid,
+      roleObservations: validatedObs.observations,
     };
     const verified = runtime.verifyScenarioEvidence(resigned);
     assert.equal(verified.decision, 'DENY_TRUST_UNPROVISIONED');
@@ -1096,3 +1130,115 @@ describe('PR361 residual genuine COMPLETE branch', () => {
     assert.equal(runtime.assessB6GenuineProgramComplete(synthetic).programStatus, 'INCOMPLETE');
   });
 });
+
+
+describe('S01_PRIVATE_PRODUCER_DISCRIMINATORS_A_L', () => {
+  const runtimePath = '../src/b6OwnerAuthorizedDisposableMutationRuntime.js';
+
+  it('A: caller-shaped TRUSTED_ROUTE_PRODUCER never acquires genuine provenance', async () => {
+    const runtime = await import(runtimePath);
+    const label = runtime.trustedAuthorityConsumptionSha256({
+      source: 'TRUSTED_ROUTE_PRODUCER',
+      scenarioId: 'P_BIND_RELEASE',
+      attemptId: 'ATTEMPT_P',
+      operationPlanSha256: 'ab'.repeat(32),
+      decision: 'ALLOW',
+    });
+    assert.equal(label, null);
+  });
+
+  it('B: public receipt-shaped objects without WeakMap custody fail', async () => {
+    const runtime = await import(runtimePath);
+    assert.equal(runtime.trustedAuthorityConsumptionSha256({
+      kind: 'B6_PRIVATE_AUTHORITY_CONSUMPTION_RECEIPT',
+      source: 'AUTHORITY_CONSUMPTION_OWNER',
+    }), null);
+    assert.equal(runtime.peekOwnedAuthorityConsumptionCommitment({
+      kind: 'B6_PRIVATE_AUTHORITY_CONSUMPTION_RECEIPT',
+    }), null);
+  });
+
+  it('C: missing mandatory observation fields fail for semantic reason', async () => {
+    const runtime = await import(runtimePath);
+    const missing = runtime.validateRoleObservations('P_BIND_RELEASE', {
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      scenarioId: 'P_BIND_RELEASE',
+    });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.decision, 'DENY_MISSING_OBSERVATIONS');
+  });
+
+  it('D: contradictory observations fail even with recomputed digest shape', async () => {
+    const runtime = await import(runtimePath);
+    const bad = runtime.validateRoleObservations('P_BIND_RELEASE', {
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      programId: 'B6_OFFLINE_HARNESS_PROGRAM',
+      closeoutSetId: 'B6_OFFLINE_HARNESS_CLOSEOUT',
+      scenarioId: 'P_BIND_RELEASE',
+      programRole: 'P_BIND_RELEASE',
+      attemptId: 'ATTEMPT_P',
+      sessionRefCommitment: 'a'.repeat(64),
+      operationPlanSha256: 'b'.repeat(64),
+      canonicalMainSha: '853d0132322bbad2b62f2f00ab0d5b82cf3c93b4',
+      rule02Blob: '5351b1cd48802d48964eb4c96011f1831fbe8c20',
+      rule02Digest: 'ff89dc51258d9873d99ec7ab8591fec5f8c4bc00097a6949a6c6145ef27ae54e',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      authorityConsumptionCommitment: 'c'.repeat(64),
+      lifecycleTerminalReason: 'ALLOW',
+      producerModule: 'authorityControlledOperationalDispatchBoundary',
+      observationSchemaVersion: 'S02_MATRIX_V1',
+      bindCommitted: true,
+      releaseCommitted: true,
+      bindTxnId: 'SAME',
+      releaseTxnId: 'SAME',
+      operationOrder: 'BIND_THEN_RELEASE',
+      identityExact: true,
+      fencingTokenObserved: true,
+      leaseVersionContinuity: true,
+      freshContextRelease: true,
+    });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.decision, 'DENY_CONTRADICTORY_OBSERVATIONS');
+  });
+
+  it('E: wrong/synthetic authority commitments fail', async () => {
+    const runtime = await import(runtimePath);
+    assert.equal(runtime.issueOwnedAuthorityConsumptionReceipt({
+      source: 'AUTHORITY_CONSUMPTION_OWNER',
+      scenarioId: 'P_BIND_RELEASE',
+      attemptId: 'ATTEMPT_P',
+      operationPlanSha256: 'ab'.repeat(32),
+      sessionRefCommitment: 'cd'.repeat(32),
+      decision: 'ALLOW',
+      lifecyclePhase: 'OWNED_EXECUTION_COMPLETE',
+      synthetic: true,
+    }, { kind: 'B6_CONSUMED_PRIVATE_ROLE_OBSERVATION', consumed: true, authorityCommitment: 'ee'.repeat(32), scenarioId: 'P_BIND_RELEASE', attemptId: 'ATTEMPT_P', operationPlanSha256: 'ab'.repeat(32) }), null);
+  });
+
+  it('K: fixtures never establish genuine COMPLETE', async () => {
+    const runtime = await import(runtimePath);
+    const sealed = runtime.sealScenarioEvidence({
+      scenarioId: 'P_BIND_RELEASE',
+      attemptId: 'ATTEMPT_P',
+      sessionRef: 'session-p',
+      operationPlanSha256: 'ab'.repeat(32),
+      observationDigest: 'cd'.repeat(32),
+      authorityConsumptionSha256: 'ef'.repeat(32),
+      fixtureClass: 'FIXTURE_STRUCTURAL',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+    assert.equal(sealed.ok, true);
+    assert.equal(sealed.decision, 'ALLOW_FIXTURE_SEAL');
+    const verified = runtime.verifyScenarioEvidence(sealed.record);
+    assert.notEqual(verified.decision, 'ALLOW_INDEPENDENT_VERIFY');
+    assert.equal(verified.authenticLiveAcceptance, false);
+    const complete = runtime.assessB6GenuineProgramComplete([sealed.record]);
+    assert.notEqual(complete.programStatus, 'COMPLETE');
+  });
+});
+

@@ -320,6 +320,14 @@ export const REQUIRED_SIGNED_RETENTION_KEYS = Object.freeze([
   'signatureAlgorithm',
   'signerKid',
   'contentSha256',
+  'observationDigest',
+  'authorityConsumptionSha256',
+  'scenarioId',
+  'attemptId',
+  'operationPlanSha256',
+  'sessionRefCommitment',
+  'schemaVersion',
+  'attestationRole',
 ]);
 
 export function hasRetainedSignedMaterial(projected) {
@@ -328,6 +336,15 @@ export function hasRetainedSignedMaterial(projected) {
   if (projected.signatureAlgorithm !== 'ed25519') return false;
   if (typeof projected.signerKid !== 'string' || projected.signerKid.length === 0) return false;
   if (typeof projected.contentSha256 !== 'string' || !SHA256.test(projected.contentSha256)) return false;
+  if (typeof projected.observationDigest !== 'string' || !SHA256.test(projected.observationDigest)) return false;
+  if (typeof projected.authorityConsumptionSha256 !== 'string' || !SHA256.test(projected.authorityConsumptionSha256)) return false;
+  if (typeof projected.scenarioId !== 'string' || projected.scenarioId.length === 0) return false;
+  if (typeof projected.attemptId !== 'string' || projected.attemptId.length === 0) return false;
+  if (typeof projected.operationPlanSha256 !== 'string' || !SHA256.test(projected.operationPlanSha256)) return false;
+  if (typeof projected.sessionRefCommitment !== 'string' || !SHA256.test(projected.sessionRefCommitment)) return false;
+  if (typeof projected.schemaVersion !== 'string' || projected.schemaVersion.length === 0) return false;
+  if (typeof projected.attestationRole !== 'string' || projected.attestationRole.length === 0) return false;
+  if (projected.roleObservations != null && typeof projected.roleObservations !== 'object') return false;
   return true;
 }
 

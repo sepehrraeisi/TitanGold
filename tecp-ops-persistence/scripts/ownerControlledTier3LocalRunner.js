@@ -614,6 +614,18 @@ export function retainSealedScenarioEvidence(b6Route) {
       && retainedRecord.signerKid.length > 0
       && typeof retainedRecord.contentSha256 === 'string'
       && /^[0-9a-f]{64}$/.test(retainedRecord.contentSha256)
+      && typeof retainedRecord.observationDigest === 'string'
+      && /^[0-9a-f]{64}$/.test(retainedRecord.observationDigest)
+      && typeof retainedRecord.authorityConsumptionSha256 === 'string'
+      && /^[0-9a-f]{64}$/.test(retainedRecord.authorityConsumptionSha256)
+      && typeof retainedRecord.scenarioId === 'string'
+      && retainedRecord.scenarioId.length > 0
+      && typeof retainedRecord.attemptId === 'string'
+      && retainedRecord.attemptId.length > 0
+      && typeof retainedRecord.operationPlanSha256 === 'string'
+      && /^[0-9a-f]{64}$/.test(retainedRecord.operationPlanSha256)
+      && typeof retainedRecord.sessionRefCommitment === 'string'
+      && /^[0-9a-f]{64}$/.test(retainedRecord.sessionRefCommitment)
     );
     if ((hasAnySignedField || check.scenarioVerified === true) && !hasCompleteSignedMaterial) {
       rejectedReasons.push('DENY_SIGNATURE_RETENTION');

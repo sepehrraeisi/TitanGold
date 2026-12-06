@@ -203,3 +203,48 @@ describe('PR361 post-OS signature retention', () => {
     assert.equal(retained.scenarioVerified, false);
   });
 });
+
+
+describe('S04_COMPLETE_SIGNED_RETENTION_DISCRIMINATORS_I_J', () => {
+  it('I/J: complete signed material retains and field removal fails completeness', async () => {
+    const { hasRetainedSignedMaterial, projectSanitizedOperationalEvidence } = await import('../src/sanitizedOperationalEvidence.js');
+    const sealed = fixtureSeal('S_STOP', 3);
+    assert.equal(sealed.ok, true);
+    const signature = Buffer.alloc(64, 5).toString('base64');
+    const complete = {
+      ...sealed.record,
+      signature,
+      signatureAlgorithm: 'ed25519',
+      signerKid: 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE',
+      authorityConsumptionSha256: sealed.record.authorityConsumptionSha256 || 'ab'.repeat(32),
+      observationDigest: sealed.record.observationDigest,
+      sessionRefCommitment: sealed.record.sessionRefCommitment,
+      attemptId: sealed.record.attemptId,
+      scenarioId: sealed.record.scenarioId,
+      operationPlanSha256: sealed.record.operationPlanSha256,
+      schemaVersion: sealed.record.schemaVersion,
+      attestationRole: sealed.record.attestationRole,
+    };
+    const retained = retainSealedScenarioEvidence({ sealedRecords: [complete] });
+    assert.equal(retained.sealedRecords.length, 1);
+    assert.equal(retained.sealedRecords[0].signature, signature);
+    assert.equal(retained.sealedRecords[0].observationDigest, complete.observationDigest);
+    assert.equal(hasRetainedSignedMaterial(retained.sealedRecords[0]), true);
+    const projected = projectSanitizedOperationalEvidence(retained.sealedRecords[0]);
+    assert.equal(hasRetainedSignedMaterial(projected), true);
+    const removed = { ...complete };
+    delete removed.observationDigest;
+    assert.equal(hasRetainedSignedMaterial(removed), false);
+    const downgraded = retainSealedScenarioEvidence({ sealedRecords: [removed] });
+    assert.equal(downgraded.authenticLiveAcceptance, false);
+    assert.notEqual(downgraded.programStatus, 'COMPLETE');
+    const projectedRemoved = projectSanitizedOperationalEvidence({
+      ...removed,
+      programStatus: 'COMPLETE',
+      scenarioVerified: true,
+    });
+    assert.equal(hasRetainedSignedMaterial(projectedRemoved), false);
+    assert.notEqual(projectedRemoved.programStatus, 'COMPLETE');
+  });
+});
+

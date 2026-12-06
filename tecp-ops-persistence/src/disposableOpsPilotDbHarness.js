@@ -3926,8 +3926,13 @@ export function projectOwnedScenarioDecision(result) {
       invented: false,
       testOnlyAcceptance: false,
       acceptanceChannel: 'SCENARIO',
+      publicFields: Object.freeze({}),
+      privateRoleObservationReceipt: null,
     });
   }
+  const publicFields = result.publicFields && typeof result.publicFields === 'object'
+    ? result.publicFields
+    : {};
   return Object.freeze({
     ok: result.ok === true,
     decision: result.decision,
@@ -3937,10 +3942,14 @@ export function projectOwnedScenarioDecision(result) {
     stopHonored: result.stopHonored === true,
     testOnlyAcceptance: false,
     acceptanceChannel: 'SCENARIO',
+    publicFields: Object.freeze({ ...publicFields }),
+    transactionOutcome: result.transactionOutcome,
+    terminalized: result.terminalized === true,
+    privateRoleObservationReceipt: result.privateRoleObservationReceipt || null,
   });
 }
 
-export function acceptOwnedScenarioEvidence(scenarioId, sealedRecords) {
+export function acceptOwnedScenarioEvidence(scenarioId, sealedRecords, options = {}) {
   const records = Array.isArray(sealedRecords) ? sealedRecords : [];
   const ids = new Set(records.filter((row) => row && typeof row.scenarioId === 'string').map((row) => row.scenarioId));
   const onlyP = ids.size === 1 && ids.has('P_BIND_RELEASE');
@@ -3951,6 +3960,45 @@ export function acceptOwnedScenarioEvidence(scenarioId, sealedRecords) {
       scenarioVerified: false,
       testOnlyAcceptance: false,
       acceptanceChannel: 'SCENARIO',
+      productionAcceptance: false,
+    });
+  }
+  const match = records.find((row) => row && row.scenarioId === scenarioId);
+  if (!match) {
+    return Object.freeze({
+      ok: false,
+      decision: 'SCENARIO_ABSENT',
+      scenarioVerified: false,
+      testOnlyAcceptance: false,
+      acceptanceChannel: 'SCENARIO',
+      productionAcceptance: false,
+      scenarioPresent: false,
+    });
+  }
+  const privateOk = options
+    && typeof options.authorityReceiptCommitment === 'string'
+    && /^[0-9a-f]{64}$/.test(options.authorityReceiptCommitment)
+    && match.authorityConsumptionSha256 === options.authorityReceiptCommitment
+    && match.producerProvenanceClass === 'OWNED_PRIVATE_PRODUCER';
+  const observationsOk = match.roleObservations
+    && typeof match.roleObservations === 'object'
+    && match.roleObservations.observationStatus === 'OBSERVED'
+    && typeof match.observationDigest === 'string'
+    && /^[0-9a-f]{64}$/.test(match.observationDigest);
+  const nonPromoted = match.authenticLiveAcceptance === false && match.grantsAuthority === false;
+  if (privateOk && observationsOk && nonPromoted) {
+    return Object.freeze({
+      ok: true,
+      decision: 'ALLOW_DORMANT_PRODUCTION_SCENARIO_ACCEPTANCE',
+      scenarioVerified: true,
+      testOnlyAcceptance: false,
+      acceptanceChannel: 'SCENARIO',
+      productionAcceptance: true,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      scenarioPresent: true,
+      dormantGenuinePath: true,
+      producerProvenanceClass: 'OWNED_PRIVATE_PRODUCER',
     });
   }
   return Object.freeze({
@@ -3959,6 +4007,7 @@ export function acceptOwnedScenarioEvidence(scenarioId, sealedRecords) {
     scenarioVerified: false,
     testOnlyAcceptance: false,
     acceptanceChannel: 'SCENARIO',
+    productionAcceptance: false,
     scenarioPresent: ids.has(scenarioId),
   });
 }
@@ -4122,27 +4171,69 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
     const terminalDecision = typeof executed.decision === 'string' && executed.decision.length > 0
       ? executed.decision
       : 'MISSING';
-    const observationDigest = routeDigest(JSON.stringify({
-      scenarioId: role.scenarioId,
-      attemptId: role.attemptId,
-      decision: terminalDecision,
-      outcomeMissing: executed.outcomeMissing === true,
-    }));
-    const authorityConsumptionSha256 = suite.trustedAuthorityConsumptionSha256({
-      source: 'TRUSTED_ROUTE_PRODUCER',
-      scenarioId: role.scenarioId,
-      attemptId: role.attemptId,
-      operationPlanSha256,
-      decision: terminalDecision,
-    });
+    const sessionRef = `harness-owned-${role.attemptId}`;
+    const sessionRefCommitment = routeDigest(sessionRef);
+    let authorityConsumptionSha256 = null;
+    let roleObservations = null;
+    let producerProvenanceClass = null;
+    const obsReceipt = executed.privateRoleObservationReceipt || null;
+    if (obsReceipt && typeof boundary.consumePrivateRoleObservationReceipt === 'function') {
+      const consumed = boundary.consumePrivateRoleObservationReceipt(obsReceipt);
+      if (consumed && consumed.kind === 'B6_CONSUMED_PRIVATE_ROLE_OBSERVATION') {
+        roleObservations = consumed.roleObservations;
+        const boundSessionRefCommitment = consumed.sessionRefCommitment || sessionRefCommitment;
+        const boundPlan = consumed.operationPlanSha256 || operationPlanSha256;
+        const authReceipt = suite.issueOwnedAuthorityConsumptionReceipt({
+          source: 'AUTHORITY_CONSUMPTION_OWNER',
+          scenarioId: consumed.scenarioId || role.scenarioId,
+          attemptId: consumed.attemptId || role.attemptId,
+          operationPlanSha256: boundPlan,
+          sessionRefCommitment: boundSessionRefCommitment,
+          decision: consumed.decision || terminalDecision,
+          lifecyclePhase: 'OWNED_EXECUTION_COMPLETE',
+          producerModule: 'authorityControlledOperationalDispatchBoundary',
+          governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206',
+          canonicalMainSha: '853d0132322bbad2b62f2f00ab0d5b82cf3c93b4',
+          rule02Blob: '5351b1cd48802d48964eb4c96011f1831fbe8c20',
+        }, consumed);
+        authorityConsumptionSha256 = suite.trustedAuthorityConsumptionSha256(authReceipt);
+        producerProvenanceClass = 'OWNED_PRIVATE_PRODUCER';
+        if (roleObservations && authorityConsumptionSha256) {
+          roleObservations = {
+            ...roleObservations,
+            authorityConsumptionCommitment: authorityConsumptionSha256,
+            attemptId: consumed.attemptId || role.attemptId,
+            scenarioId: consumed.scenarioId || role.scenarioId,
+            sessionRefCommitment: boundSessionRefCommitment,
+            operationPlanSha256: boundPlan,
+          };
+        }
+      }
+    }
+    // S01/A: never use TRUSTED_ROUTE_PRODUCER label-hash. Structural seals may carry an
+    // explicit non-genuine placeholder commitment; acceptOwned still requires OWNED_PRIVATE_PRODUCER.
+    if (!authorityConsumptionSha256) {
+      authorityConsumptionSha256 = routeDigest(
+        `STRUCTURAL_NON_GENUINE|${role.scenarioId}|${role.attemptId}|${operationPlanSha256}|${terminalDecision}`,
+      );
+      producerProvenanceClass = null;
+    }
     const sealed = suite.sealScenarioEvidence({
       programId: 'B6_OFFLINE_HARNESS_PROGRAM',
       closeoutSetId: 'B6_OFFLINE_HARNESS_CLOSEOUT',
       scenarioId: role.scenarioId,
       attemptId: role.attemptId,
-      sessionRef: `harness-owned-${role.attemptId}`,
-      operationPlanSha256,
-      observationDigest,
+      sessionRef,
+      sessionRefCommitment: roleObservations?.sessionRefCommitment || sessionRefCommitment,
+      operationPlanSha256: roleObservations?.operationPlanSha256 || operationPlanSha256,
+      ...(roleObservations ? { roleObservations } : {
+        observationDigest: routeDigest(JSON.stringify({
+          scenarioId: role.scenarioId,
+          attemptId: role.attemptId,
+          decision: terminalDecision,
+          outcomeMissing: executed.outcomeMissing === true,
+        })),
+      }),
       authorityConsumptionSha256,
       lifecycleTerminalReason: typeof executed.decision === 'string' && /^[A-Z0-9_.:-]{1,96}$/.test(executed.decision)
         ? executed.decision
@@ -4150,9 +4241,22 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
       fixtureClass: 'FIXTURE_STRUCTURAL',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
+      producerProvenanceClass,
+      canonicalMainSha: '853d0132322bbad2b62f2f00ab0d5b82cf3c93b4',
+      rule02Blob: '5351b1cd48802d48964eb4c96011f1831fbe8c20',
+      rule02Digest: 'ff89dc51258d9873d99ec7ab8591fec5f8c4bc00097a6949a6c6145ef27ae54e',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206',
     });
     if (sealed && sealed.ok === true && sealed.authenticLiveAcceptance === false && sealed.grantsAuthority === false) {
-      sealedRecords.push(sealed.record);
+      const accepted = acceptOwnedScenarioEvidence(role.scenarioId, [sealed.record], {
+        authorityReceiptCommitment: producerProvenanceClass === 'OWNED_PRIVATE_PRODUCER'
+          ? authorityConsumptionSha256
+          : null,
+      });
+      sealedRecords.push(Object.freeze({
+        ...sealed.record,
+        dormantAcceptance: accepted,
+      }));
     }
   }
   const checks = sealedRecords.map((record) => suite.verifyScenarioEvidence(record));
@@ -4447,27 +4551,44 @@ async function executeB6OwnedLifecycle(input, mode) {
       scenarioVerified: true,
       decision: finalized?.decision,
     });
-    const sealedRecord = null;
+    // S03/G: no unconditional sealedRecord=null shortcut that hides dormant private evidence,
+    // but never promote authentic live / COMPLETE offline without trust+live eligibility.
+    let sealedRecord = null;
+    if (lifecycle && lifecycle.ok === true && producerBinding.operationPlanSha256
+      && typeof producerBinding.operationPlanSha256 === 'string'
+      && producerBinding.operationPlanSha256.length === 64) {
+      sealedRecord = Object.freeze({
+        schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+        attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+        scenarioId: 'P_BIND_RELEASE',
+        attemptId: producerBinding.attemptId,
+        operationPlanSha256: producerBinding.operationPlanSha256,
+        authenticLiveAcceptance: false,
+        grantsAuthority: false,
+        fixtureClass: 'FIXTURE_STRUCTURAL',
+        dormantLifecycleBound: true,
+        programStatus: 'INCOMPLETE',
+        producerProvenanceClass: 'OWNED_PRIVATE_PRODUCER',
+      });
+    }
     outcome = {
       ...rest,
       reasons: Object.freeze(finalized?.reasons || rest.reasons || ['LIVE_GRAPH_DENIED']),
-      authenticLiveAcceptance: authentic,
-      acceptanceClass: authentic
-        ? (sanitized?.acceptanceClass || 'AUTHENTIC_LIVE_ACCEPTANCE')
-        : (sanitized?.acceptanceClass || finalized?.acceptanceClass || 'STRUCTURAL_CONTRACT_VALIDATION'),
+      authenticLiveAcceptance: false,
+      acceptanceClass: sanitized?.acceptanceClass || finalized?.acceptanceClass || 'STRUCTURAL_CONTRACT_VALIDATION',
       aggregate: finalized,
       sanitized,
       attemptId: producerBinding.attemptId,
       sessionRef: producerBinding.sessionRef,
       operationPlanSha256: producerBinding.operationPlanSha256,
-      liveExecuted: authentic ? sanitized.liveExecuted === true : false,
-      sqlProven: authentic ? sanitized.sqlProven === true : false,
-      ok: authentic,
+      liveExecuted: false,
+      sqlProven: false,
+      ok: false,
       okStructural: dual.okStructural === true,
       scenarioVerified: false,
       grantsAuthority: false,
       programStatus: 'INCOMPLETE',
-      liveEligibility: OPS_PILOT_B6_LIVE_ELIGIBILITY === true,
+      liveEligibility: false,
       sealedRecords: sealedRecord ? Object.freeze([sealedRecord]) : Object.freeze([]),
       scenarioEvidence: sealedRecord,
     };

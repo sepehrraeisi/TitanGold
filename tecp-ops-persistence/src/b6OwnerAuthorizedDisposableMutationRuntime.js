@@ -1899,16 +1899,218 @@ export function resolveOwnedScenarioEvidenceTrust(domain = SCENARIO_TRUST_DOMAIN
   return readFixedScenarioAttestation();
 }
 
-export function trustedAuthorityConsumptionSha256(producer) {
-  if (!producer || typeof producer !== 'object' || Array.isArray(producer)) return null;
-  if (producer.callerSupplied === true || producer.presentationIdCommitment != null || producer.transplanted === true) {
+const authorityConsumptionSlots = new WeakMap();
+
+function canonicalRoleObservationsText(observations) {
+  return JSON.stringify(observations, Object.keys(observations).sort());
+}
+
+export function computeObservationDigest(validatedObservations) {
+  if (!validatedObservations || typeof validatedObservations !== 'object' || Array.isArray(validatedObservations)) {
     return null;
   }
-  if (producer.source !== 'TRUSTED_ROUTE_PRODUCER') return null;
-  if (typeof producer.scenarioId !== 'string' || typeof producer.attemptId !== 'string') return null;
-  if (typeof producer.decision !== 'string' || producer.decision.length === 0) return null;
-  if (!/^[0-9a-f]{64}$/.test(producer.operationPlanSha256 || '')) return null;
-  return sha256Utf8(`TRUSTED_AUTHORITY|${producer.scenarioId}|${producer.attemptId}|${producer.operationPlanSha256}|${producer.decision}`);
+  if (validatedObservations.ok !== true || !validatedObservations.observations) return null;
+  return sha256Utf8(canonicalRoleObservationsText(validatedObservations.observations));
+}
+
+function requireObservedBoolean(obs, key) {
+  if (!Object.prototype.hasOwnProperty.call(obs, key)) return 'MISSING:' + key;
+  if (typeof obs[key] !== 'boolean') return 'TYPE:' + key;
+  return null;
+}
+
+function requireNonEmptyString(obs, key) {
+  if (!Object.prototype.hasOwnProperty.call(obs, key)) return 'MISSING:' + key;
+  if (typeof obs[key] !== 'string' || obs[key].length === 0) return 'TYPE:' + key;
+  return null;
+}
+
+export function validateRoleObservations(scenarioId, rawObservations = {}) {
+  const obs = rawObservations && typeof rawObservations === 'object' && !Array.isArray(rawObservations)
+    ? { ...rawObservations }
+    : {};
+  const missing = [];
+  const contradictory = [];
+  const commonKeys = [
+    'schemaVersion', 'attestationRole', 'programId', 'closeoutSetId', 'scenarioId', 'programRole',
+    'attemptId', 'sessionRefCommitment', 'operationPlanSha256', 'canonicalMainSha', 'rule02Blob',
+    'rule02Digest', 'governanceRevision', 'authenticLiveAcceptance', 'grantsAuthority',
+    'authorityConsumptionCommitment', 'lifecycleTerminalReason', 'producerModule', 'observationSchemaVersion',
+  ];
+  for (const key of commonKeys) {
+    if (!Object.prototype.hasOwnProperty.call(obs, key) || obs[key] === null || obs[key] === undefined || obs[key] === '') {
+      missing.push(key);
+    }
+  }
+  if (obs.scenarioId !== scenarioId) contradictory.push('SCENARIO_MISMATCH');
+  if (obs.attestationRole !== S2_B6_SCENARIO_EVIDENCE_ATTESTATION) contradictory.push('ATTESTATION_ROLE');
+  if (obs.programRole !== PROGRAM_ROLE_BY_SCENARIO[scenarioId]) contradictory.push('PROGRAM_ROLE');
+  if (obs.authenticLiveAcceptance !== false) contradictory.push('AUTHENTIC_LIVE_MUST_BE_FALSE');
+  if (obs.grantsAuthority !== false) contradictory.push('GRANTS_AUTHORITY_MUST_BE_FALSE');
+  if (obs.observationStatus === 'MISSING' || obs.observationStatus === 'PARTIAL'
+    || obs.observationStatus === 'UNCERTAIN' || obs.observationStatus === 'CONTRADICTORY') {
+    contradictory.push('OBSERVATION_STATUS_' + obs.observationStatus);
+  }
+  if (scenarioId === 'P_BIND_RELEASE') {
+    for (const key of ['bindCommitted', 'releaseCommitted', 'freshContextRelease', 'fencingTokenObserved', 'leaseVersionContinuity', 'identityExact']) {
+      const err = requireObservedBoolean(obs, key);
+      if (err) missing.push(err);
+    }
+    for (const key of ['bindTxnId', 'releaseTxnId', 'operationOrder']) {
+      const err = requireNonEmptyString(obs, key);
+      if (err) missing.push(err);
+    }
+    if (obs.bindCommitted !== true || obs.releaseCommitted !== true) contradictory.push('BIND_RELEASE_NOT_BOTH_COMMITTED');
+    if (obs.bindTxnId && obs.releaseTxnId && obs.bindTxnId === obs.releaseTxnId) contradictory.push('DENY_ORDER_OR_TXN');
+    if (obs.operationOrder !== 'BIND_THEN_RELEASE') contradictory.push('DENY_ORDER_OR_TXN');
+    if (obs.freshContextRelease !== true) contradictory.push('FRESH_CONTEXT_RELEASE_REQUIRED');
+    if (obs.identityExact !== true) contradictory.push('DENY_IDENTITY');
+  } else if (scenarioId === 'R_REPLAY') {
+    for (const key of ['r1SeedCommitted', 'privateSeedCustodyBound', 'r2ProbeObserved', 'replayDeniedAttributable', 'originalPresentationPreserved']) {
+      const err = requireObservedBoolean(obs, key);
+      if (err) missing.push(err);
+    }
+    const dup = requireObservedBoolean(obs, 'duplicateInsertSuccess');
+    if (dup) missing.push(dup);
+    if (obs.r1SeedCommitted !== true || obs.r2ProbeObserved !== true) contradictory.push('SEED_OR_PROBE_MISSING');
+    if (obs.privateSeedCustodyBound !== true) contradictory.push('PRIVATE_SEED_REQUIRED');
+    if (obs.replayDeniedAttributable !== true) contradictory.push('DENY_ATTRIBUTION');
+    if (obs.duplicateInsertSuccess !== false) contradictory.push('DUPLICATE_INSERT_MUST_BE_FALSE');
+    if (obs.durablePresentedState == null || obs.durablePresentedState === '') missing.push('durablePresentedState');
+  } else if (scenarioId === 'B_ROLLBACK') {
+    for (const key of ['mutationAttempted', 'mutationCompletedEvidence', 'intendedPostMutationFailure', 'helperReturned', 'boundedRollbackObserved', 'reconciliationIdentityExact']) {
+      const err = requireObservedBoolean(obs, key);
+      if (err) missing.push(err);
+    }
+    for (const key of ['commitResponse', 'rollbackResponse', 'classifiedOutcome']) {
+      const err = requireNonEmptyString(obs, key);
+      if (err) missing.push(err);
+    }
+    if (obs.mutationCompletedEvidence !== true || obs.intendedPostMutationFailure !== true) {
+      contradictory.push('MUTATION_BEFORE_INTENDED_FAILURE_REQUIRED');
+    }
+    if (obs.classifiedOutcome === 'COMMITTED') contradictory.push('ROLLBACK_CANNOT_BE_COMMITTED_SUCCESS');
+  } else if (scenarioId === 'S_STOP') {
+    for (const key of ['emergencyStopTriggered', 'checkpointAttributed', 'subsequentMutationDeniedViaAdmit', 'terminalized']) {
+      const err = requireObservedBoolean(obs, key);
+      if (err) missing.push(err);
+    }
+    const err = requireNonEmptyString(obs, 'denialReason');
+    if (err) missing.push(err);
+    if (obs.emergencyStopTriggered !== true || obs.checkpointAttributed !== true) contradictory.push('STOP_NOT_ATTRIBUTED');
+    if (obs.subsequentMutationDeniedViaAdmit !== true) contradictory.push('DENY_ENFORCEMENT');
+    if (obs.denialReason !== 'EMERGENCY_STOP' && obs.denialReason !== 'SUBSEQUENT_MUTATION_DENIED') {
+      contradictory.push('DENY_ATTRIBUTION');
+    }
+  } else if (scenarioId === 'S_REVOKE') {
+    for (const key of ['capabilityIdSeparated', 'ownedDurableRevokeTxn', 'revocationCommitted', 'independentRevocationReconcile', 'subsequentDenialViaCanonicalEnforcement', 'terminalized']) {
+      const err = requireObservedBoolean(obs, key);
+      if (err) missing.push(err);
+    }
+    const err = requireNonEmptyString(obs, 'denialReason');
+    if (err) missing.push(err);
+    if (obs.outerJtiSelected == null || obs.outerJtiSelected === '') missing.push('outerJtiSelected');
+    if (obs.registryOnlyConsumeAsSoleProof === true) contradictory.push('REGISTRY_ONLY_CONSUME_INSUFFICIENT');
+    if (obs.revocationCommitted !== true || obs.independentRevocationReconcile !== true) {
+      contradictory.push('REVOKE_RECONCILE_REQUIRED');
+    }
+    if (obs.subsequentDenialViaCanonicalEnforcement !== true) contradictory.push('DENY_ENFORCEMENT');
+  } else {
+    return Object.freeze({ ok: false, decision: 'DENY_SCENARIO', reasons: Object.freeze(['UNKNOWN_SCENARIO']), observations: null });
+  }
+  if (missing.length > 0) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_MISSING_OBSERVATIONS',
+      reasons: Object.freeze(missing),
+      observations: null,
+    });
+  }
+  if (contradictory.length > 0) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_CONTRADICTORY_OBSERVATIONS',
+      reasons: Object.freeze(contradictory),
+      observations: null,
+    });
+  }
+  const frozen = Object.freeze({ ...obs, observationStatus: 'OBSERVED' });
+  return Object.freeze({
+    ok: true,
+    decision: 'ALLOW_OBSERVATIONS',
+    reasons: Object.freeze(['ROLE_OBSERVATIONS_VALIDATED']),
+    observations: frozen,
+  });
+}
+
+export function issueOwnedAuthorityConsumptionReceipt(fields, producerCtx) {
+  if (!fields || fields.source !== 'AUTHORITY_CONSUMPTION_OWNER') return null;
+  if (fields.callerSupplied === true || fields.transplanted === true || fields.synthetic === true) return null;
+  if (fields.testOnly === true || fields.cloned === true || fields.forged === true) return null;
+  if (typeof fields.scenarioId !== 'string' || typeof fields.attemptId !== 'string') return null;
+  if (!/^[0-9a-f]{64}$/.test(fields.operationPlanSha256 || '')) return null;
+  if (typeof fields.sessionRefCommitment !== 'string' || !/^[0-9a-f]{64}$/.test(fields.sessionRefCommitment)) return null;
+  if (typeof fields.decision !== 'string' || fields.decision.length === 0) return null;
+  if (typeof fields.lifecyclePhase !== 'string' || fields.lifecyclePhase.length === 0) return null;
+  const harnessOk = isB6HarnessInvocationContext(producerCtx) === true;
+  const observationBound = producerCtx
+    && producerCtx.kind === 'B6_CONSUMED_PRIVATE_ROLE_OBSERVATION'
+    && producerCtx.consumed === true
+    && typeof producerCtx.authorityCommitment === 'string'
+    && /^[0-9a-f]{64}$/.test(producerCtx.authorityCommitment)
+    && producerCtx.scenarioId === fields.scenarioId
+    && producerCtx.attemptId === fields.attemptId
+    && producerCtx.operationPlanSha256 === fields.operationPlanSha256;
+  if (!harnessOk && !observationBound) return null;
+  if (observationBound && producerCtx.sessionRefCommitment
+    && producerCtx.sessionRefCommitment !== fields.sessionRefCommitment) return null;
+  const receipt = Object.freeze({ kind: 'B6_PRIVATE_AUTHORITY_CONSUMPTION_RECEIPT' });
+  const material = Object.freeze({
+    scenarioId: fields.scenarioId,
+    attemptId: fields.attemptId,
+    operationPlanSha256: fields.operationPlanSha256,
+    sessionRefCommitment: fields.sessionRefCommitment,
+    decision: fields.decision,
+    lifecyclePhase: fields.lifecyclePhase,
+    producerModule: typeof fields.producerModule === 'string' ? fields.producerModule : 'b6OwnerAuthorizedDisposableMutationRuntime',
+    repository: typeof fields.repository === 'string' ? fields.repository : 'sepehrraeisi/TitanGold',
+    governanceRevision: typeof fields.governanceRevision === 'string' ? fields.governanceRevision : '',
+    canonicalMainSha: typeof fields.canonicalMainSha === 'string' ? fields.canonicalMainSha : '',
+    rule02Blob: typeof fields.rule02Blob === 'string' ? fields.rule02Blob : '',
+    grantsAuthority: false,
+    producerProvenanceClass: 'OWNED_PRIVATE_PRODUCER',
+  });
+  const commitment = observationBound
+    ? producerCtx.authorityCommitment
+    : sha256Utf8(`OWNED_AUTHORITY|${material.scenarioId}|${material.attemptId}|${material.operationPlanSha256}|${material.sessionRefCommitment}|${material.decision}|${material.lifecyclePhase}|${material.producerModule}`);
+  authorityConsumptionSlots.set(receipt, {
+    used: false,
+    material,
+    commitment,
+  });
+  return receipt;
+}
+
+export function peekOwnedAuthorityConsumptionCommitment(receipt) {
+  if (!receipt || receipt.kind !== 'B6_PRIVATE_AUTHORITY_CONSUMPTION_RECEIPT') return null;
+  const slot = authorityConsumptionSlots.get(receipt);
+  if (!slot || slot.used === true) return null;
+  return slot.commitment;
+}
+
+export function trustedAuthorityConsumptionSha256(producer) {
+  if (!producer || typeof producer !== 'object' || Array.isArray(producer)) return null;
+  // S01/A: label-only TRUSTED_ROUTE_PRODUCER and caller-shaped objects never confer provenance.
+  if (producer.source === 'TRUSTED_ROUTE_PRODUCER') return null;
+  if (producer.callerSupplied === true || producer.transplanted === true) return null;
+  if (producer.kind === 'B6_PRIVATE_AUTHORITY_CONSUMPTION_RECEIPT') {
+    const slot = authorityConsumptionSlots.get(producer);
+    if (!slot) return null;
+    return slot.commitment;
+  }
+  const slot = authorityConsumptionSlots.get(producer);
+  if (!slot) return null;
+  return slot.commitment;
 }
 
 export function canonicalScenarioSealText(body) {
@@ -1974,6 +2176,28 @@ function verifyIndependentlyAttestedScenario(record) {
   }
   if (!isSha256Hex(record.observationDigest)) {
     return denySeal('DENY_MISSING_OBSERVATIONS', ['OBSERVATION_DIGEST_REQUIRED']);
+  }
+  // Malformed signatures remain attributable before semantic observation acceptance.
+  if (record.signature != null) {
+    const earlySig = decodeSignature(record.signature);
+    if (earlySig.length !== 64) {
+      return denySeal('DENY_INVALID_SIGNATURE', ['SIGNATURE_MALFORMED']);
+    }
+  }
+  const roleObs = record.roleObservations;
+  if (!roleObs || typeof roleObs !== 'object' || Array.isArray(roleObs)) {
+    return denySeal('DENY_MISSING_OBSERVATIONS', ['ROLE_OBSERVATIONS_REQUIRED']);
+  }
+  const validatedObs = validateRoleObservations(record.scenarioId, roleObs);
+  if (validatedObs.ok !== true) {
+    return denySeal(validatedObs.decision, validatedObs.reasons);
+  }
+  const expectedDigest = computeObservationDigest(validatedObs);
+  if (expectedDigest !== record.observationDigest) {
+    return denySeal('DENY_CONTRADICTORY_OBSERVATIONS', ['OBSERVATION_DIGEST_MISMATCH']);
+  }
+  if (!isSha256Hex(record.authorityConsumptionSha256)) {
+    return denySeal('DENY_AUTHORITY_CONSUMPTION', ['AUTHORITY_CONSUMPTION_REQUIRED']);
   }
   if (!isSha256Hex(record.contentSha256)) return denySeal('DENY_DIGEST', ['CONTENT_SHA256']);
   for (const key of SEAL_BODY_KEYS) {
@@ -2096,7 +2320,17 @@ export function sealScenarioEvidence(input = {}) {
   const lifecycleTerminalReason = isScenarioCode(input.lifecycleTerminalReason)
     ? input.lifecycleTerminalReason
     : 'NOT_EXECUTED';
-  if (!isSha256Hex(input.observationDigest)) {
+  let observationDigest = input.observationDigest;
+  let roleObservations = null;
+  if (input.roleObservations != null) {
+    const validated = validateRoleObservations(scenarioId, input.roleObservations);
+    if (validated.ok !== true) {
+      return denySeal(validated.decision, validated.reasons);
+    }
+    roleObservations = validated.observations;
+    observationDigest = computeObservationDigest(validated);
+  }
+  if (!isSha256Hex(observationDigest)) {
     return denySeal('DENY_MISSING_OBSERVATIONS', ['OBSERVATION_DIGEST_REQUIRED']);
   }
   if (!isSha256Hex(input.authorityConsumptionSha256)) {
@@ -2121,7 +2355,7 @@ export function sealScenarioEvidence(input = {}) {
     sessionRefCommitment,
     operationPlanSha256: input.operationPlanSha256,
     closeoutSetId,
-    observationDigest: input.observationDigest,
+    observationDigest,
     presentationIdCommitment,
     presentationBindingCommitment,
     authorityConsumptionSha256: input.authorityConsumptionSha256,
@@ -2141,7 +2375,11 @@ export function sealScenarioEvidence(input = {}) {
     return denySeal('DENY_AUTHORITY_CONSUMPTION', ['AUTHORITY_MUST_NOT_EQUAL_PRESENTATION']);
   }
   const contentSha256 = sha256Utf8(canonicalSealBody(body));
-  const record = Object.freeze({ ...body, contentSha256 });
+  const record = Object.freeze({
+    ...body,
+    contentSha256,
+    ...(roleObservations ? { roleObservations, producerProvenanceClass: input.producerProvenanceClass || null } : {}),
+  });
   return Object.freeze({
     ok: true,
     decision: 'ALLOW_FIXTURE_SEAL',

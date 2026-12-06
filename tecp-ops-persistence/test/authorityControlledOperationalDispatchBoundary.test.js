@@ -818,3 +818,44 @@ describe('PR361 residual D09-D15 offline discriminators', () => {
     assert.equal(honored.subsequentDecision, 'DENY_REVOKED');
   });
 });
+
+
+describe('S05_OUTER_JTI_MUTATION_GATE_DISCRIMINATORS_H', () => {
+  it('H: registry-only consume is insufficient; outer gate attribution is required', async () => {
+    const boundary = await import('../src/authorityControlledOperationalDispatchBoundary.js');
+    const { createOfflineTestOnlyDurableRegistryDoubles } = await import('../src/durableAuthorityRegistries.js');
+    assert.equal(typeof boundary.enforceOuterJtiRevocationGate, 'function');
+    assert.equal(typeof boundary.selectB6RevokeKey, 'function');
+    const registries = createOfflineTestOnlyDurableRegistryDoubles();
+    const outer = 'ab'.repeat(32);
+    const identity = { jtiSha256: outer, capabilityId: 'cap-distinct' };
+    const plan = { governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206', venue: 'TEST', attemptId: 'S_REVOKE' };
+    const before = await boundary.enforceOuterJtiRevocationGate(registries, identity, plan);
+    assert.equal(before.ok, true);
+    await registries.revoke(outer, 'S_REVOKE', { governanceRevision: plan.governanceRevision });
+    const after = await boundary.enforceOuterJtiRevocationGate(registries, identity, plan);
+    assert.equal(after.ok, false);
+    assert.equal(after.decision, 'DENY_REVOKED');
+    assert.equal(after.attributedRevocation, true);
+    assert.ok(after.reasons.includes('JTI_REVOKED'));
+    assert.ok(after.reasons.includes('OUTER_JTI_REVOKED'));
+    // Unavailable must not be attributed as JTI_REVOKED
+    registries.setAvailable(false);
+    const unavailable = await boundary.enforceOuterJtiRevocationGate(registries, identity, plan);
+    assert.equal(unavailable.attributedRevocation, false);
+    assert.ok(!unavailable.reasons.includes('JTI_REVOKED') || unavailable.decision !== 'DENY_REVOKED' || unavailable.attributedRevocation === false);
+  });
+
+  it('A/E: caller-shaped observation receipts have no private slot and mint is not public', async () => {
+    const boundary = await import('../src/authorityControlledOperationalDispatchBoundary.js');
+    assert.equal(typeof boundary.mintPrivateRoleObservationReceipt, 'undefined');
+    assert.equal(boundary.consumePrivateRoleObservationReceipt({
+      kind: 'B6_PRIVATE_ROLE_OBSERVATION_RECEIPT',
+      scenarioId: 'S_REVOKE',
+    }), null);
+    assert.equal(boundary.peekPrivateRoleObservationReceipt({
+      kind: 'B6_PRIVATE_ROLE_OBSERVATION_RECEIPT',
+    }), null);
+  });
+});
+

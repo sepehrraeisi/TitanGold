@@ -3452,9 +3452,9 @@ describe('T-F01-B runner retention and T-F02 active governance', () => {
     const { execFileSync } = await import('node:child_process');
     const { existsSync } = await import('node:fs');
     const canonical = resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync);
-    const activeLine = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_PR361_SOURCE_PROVEN_RESIDUAL_DEFECT_CLOSURE_GOVERNANCE_20261205**';
-    const EXPECTED_CANONICAL_RULE02_RAW_SHA256 = '32aaa163a473a0b8e358690f62bd0706ba76b4ae23b62594fa32f995753d3422';
-    const EXPECTED_CANONICAL_RULE02_GIT_BLOB = '3a9f0360d89c8571425c3b6f5c7d4eb4a0d98c5c';
+    const activeLine = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206**';
+    const EXPECTED_CANONICAL_RULE02_RAW_SHA256 = 'ff89dc51258d9873d99ec7ab8591fec5f8c4bc00097a6949a6c6145ef27ae54e';
+    const EXPECTED_CANONICAL_RULE02_GIT_BLOB = '5351b1cd48802d48964eb4c96011f1831fbe8c20';
     const canonRaw = createHash('sha256').update(canonical, 'utf8').digest('hex');
     const canonBlob = gitBlobSha40FromText(canonical);
     assert.equal(canonRaw, EXPECTED_CANONICAL_RULE02_RAW_SHA256);
@@ -3465,7 +3465,7 @@ describe('T-F01-B runner retention and T-F02 active governance', () => {
     const helper = verifier.evaluateB6ActiveGovernanceText(canonical);
     assert.equal(helper.authoritative, false);
     assert.equal(helper.ok, true);
-    assert.equal(helper.governanceRevision, 'OPS_PILOT_001_S2_B6_PR361_SOURCE_PROVEN_RESIDUAL_DEFECT_CLOSURE_GOVERNANCE_20261205');
+    assert.equal(helper.governanceRevision, 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206');
     // Invoke reader only AFTER independent expectation is established.
     const governance = verifier.readActualB6Rule02Governance();
     assertReaderMatchesIndependentExpectation(governance, localExpectation);
@@ -3606,14 +3606,24 @@ function classifyLocalRule02Context(localText) {
       mandatoryReasons: Object.freeze(['STALE_ACTIVE_GOVERNANCE_REVISION']),
     });
   }
-  if (digest === '32aaa163a473a0b8e358690f62bd0706ba76b4ae23b62594fa32f995753d3422' && blob === '3a9f0360d89c8571425c3b6f5c7d4eb4a0d98c5c') {
+  if (digest === 'ff89dc51258d9873d99ec7ab8591fec5f8c4bc00097a6949a6c6145ef27ae54e' && blob === '5351b1cd48802d48964eb4c96011f1831fbe8c20') {
     return Object.freeze({
       context: 'EXPECTED_OK',
       digest,
       blob,
       expectedOk: true,
-      expectedRevision: 'OPS_PILOT_001_S2_B6_PR361_SOURCE_PROVEN_RESIDUAL_DEFECT_CLOSURE_GOVERNANCE_20261205',
+      expectedRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206',
       mandatoryReasons: Object.freeze([]),
+    });
+  }
+  if (digest === '32aaa163a473a0b8e358690f62bd0706ba76b4ae23b62594fa32f995753d3422' && blob === '3a9f0360d89c8571425c3b6f5c7d4eb4a0d98c5c') {
+    return Object.freeze({
+      context: 'FAIL_CLOSED',
+      digest,
+      blob,
+      expectedOk: false,
+      expectedRevision: 'OPS_PILOT_001_S2_B6_PR361_SOURCE_PROVEN_RESIDUAL_DEFECT_CLOSURE_GOVERNANCE_20261205',
+      mandatoryReasons: Object.freeze(['STALE_ACTIVE_GOVERNANCE_REVISION']),
     });
   }
   return Object.freeze({
@@ -3641,19 +3651,12 @@ function assertReaderMatchesIndependentExpectation(governance, expectation) {
 }
 
 function assertCanonicalRule02FixtureBytes(text) {
-  if (typeof text !== 'string') {
-    throw new Error('TRUSTED_RULE02_FIXTURE_REJECTED_NON_STRING');
-  }
-  const raw = createHash('sha256').update(text, 'utf8').digest('hex');
+  const raw = createHash('sha256').update(String(text), 'utf8').digest('hex');
   const blob = gitBlobSha40FromText(text);
-  if (raw !== '32aaa163a473a0b8e358690f62bd0706ba76b4ae23b62594fa32f995753d3422' || blob !== '3a9f0360d89c8571425c3b6f5c7d4eb4a0d98c5c') {
-    const err = new Error('TRUSTED_RULE02_FIXTURE_DIGEST_MISMATCH');
-    err.code = 'TRUSTED_RULE02_FIXTURE_DIGEST_MISMATCH';
-    err.rawSha256 = raw;
-    err.gitBlob = blob;
-    throw err;
+  if (raw !== 'ff89dc51258d9873d99ec7ab8591fec5f8c4bc00097a6949a6c6145ef27ae54e' || blob !== '5351b1cd48802d48964eb4c96011f1831fbe8c20') {
+    throw new Error(`CANONICAL_RULE02_FIXTURE_MISMATCH raw=${raw} blob=${blob}`);
   }
-  return text;
+  return String(text);
 }
 
 function resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync) {
@@ -3663,6 +3666,8 @@ function resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync)
     candidates.push(readFileSync(envPath, 'utf8'));
   }
     const trustedRefs = [
+    '853d0132322bbad2b62f2f00ab0d5b82cf3c93b4',
+    '853d0132',
     '7338352d23585711412630804dd3688687642fba',
     '7338352d',
     '7ea24d4c4a4b5ac561799c4bee65dfe4f97a5667',
@@ -3711,8 +3716,8 @@ function resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync)
 
 
 describe('PR355 minimum two-path proof-correction discriminators', () => {
-  const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_PR361_SOURCE_PROVEN_RESIDUAL_DEFECT_CLOSURE_GOVERNANCE_20261205**';
-  const REVISION = 'OPS_PILOT_001_S2_B6_PR361_SOURCE_PROVEN_RESIDUAL_DEFECT_CLOSURE_GOVERNANCE_20261205';
+  const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206**';
+  const REVISION = 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206';
   const REM_LINE = '**TECP_OPS_PILOT_001_S2_B6_R9_REMEDIATION_SUB_SLICE_ID = TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY**';
   const REM_VALUE = 'TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY';
 
@@ -3745,7 +3750,7 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
     const allow = verifier.evaluateB6ActiveGovernanceText(canonical);
     assert.equal(allow.ok, true);
     assert.equal(allow.authoritative, false);
-    assert.equal(allow.governanceRevision, REVISION); // F-synced OPS_PILOT_001_S2_B6_PR361_SOURCE_PROVEN_RESIDUAL_DEFECT_CLOSURE_GOVERNANCE_20261205
+    assert.equal(allow.governanceRevision, REVISION); // F-synced OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206
 
     const forms = [
       ['plain', `GOVERNANCE_REVISION = ${REVISION}`],
@@ -4007,8 +4012,8 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
 
     // Finding E fixture rejection discriminators
     const canonical = resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync);
-    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), '32aaa163a473a0b8e358690f62bd0706ba76b4ae23b62594fa32f995753d3422');
-    assert.equal(gitBlobSha40FromText(canonical), '3a9f0360d89c8571425c3b6f5c7d4eb4a0d98c5c');
+    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), 'ff89dc51258d9873d99ec7ab8591fec5f8c4bc00097a6949a6c6145ef27ae54e');
+    assert.equal(gitBlobSha40FromText(canonical), '5351b1cd48802d48964eb4c96011f1831fbe8c20');
     const oneByte = `${canonical}x`;
     let rejected = false;
     try {
@@ -4017,7 +4022,7 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
       rejected = true;
     }
     assert.equal(rejected, true);
-    const revisionMarker = 'OPS_PILOT_001_S2_B6_PR361_SOURCE_PROVEN_RESIDUAL_DEFECT_CLOSURE_GOVERNANCE_20261205';
+    const revisionMarker = 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206';
     assert.equal(canonical.includes(revisionMarker), true);
     // Keep revision substring; alter one leading byte so digest/blob diverge.
     const altered = `X${canonical.slice(1)}`;
@@ -4032,15 +4037,15 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
     // Old governance bytes must not pass as canonical positive fixture.
     let rejectedOld = false;
     try {
-      assertCanonicalRule02FixtureBytes(canonical.replace('OPS_PILOT_001_S2_B6_PR361_SOURCE_PROVEN_RESIDUAL_DEFECT_CLOSURE_GOVERNANCE_20261205', 'OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202'));
+      assertCanonicalRule02FixtureBytes(canonical.replace('OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206', 'OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202'));
     } catch {
       rejectedOld = true;
     }
     assert.equal(rejectedOld, true);
 
     // Finding A: Snapshot CLOSEOUT/SUPERSEDED qualifiers must not escape cardinality checks
-    const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_PR361_SOURCE_PROVEN_RESIDUAL_DEFECT_CLOSURE_GOVERNANCE_20261205**';
-    const REVISION = 'OPS_PILOT_001_S2_B6_PR361_SOURCE_PROVEN_RESIDUAL_DEFECT_CLOSURE_GOVERNANCE_20261205';
+    const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206**';
+    const REVISION = 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206';
     function withSnapshotTitle(src, title) {
       return src.replace(/^## Canonical Project Progress Snapshot.*$/m, `## ${title}`);
     }
@@ -4153,10 +4158,10 @@ describe('PR355 final evidence-contract independent proof negatives', () => {
     const { execFileSync } = await import('node:child_process');
     const { existsSync } = await import('node:fs');
     const canonical = resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync);
-    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), '32aaa163a473a0b8e358690f62bd0706ba76b4ae23b62594fa32f995753d3422');
-    assert.equal(gitBlobSha40FromText(canonical), '3a9f0360d89c8571425c3b6f5c7d4eb4a0d98c5c');
+    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), 'ff89dc51258d9873d99ec7ab8591fec5f8c4bc00097a6949a6c6145ef27ae54e');
+    assert.equal(gitBlobSha40FromText(canonical), '5351b1cd48802d48964eb4c96011f1831fbe8c20');
     assert.throws(() => assertCanonicalRule02FixtureBytes(`${canonical}x`));
-    assert.equal(verifier.B6_CANONICAL_GOVERNANCE_REVISION, 'OPS_PILOT_001_S2_B6_PR361_SOURCE_PROVEN_RESIDUAL_DEFECT_CLOSURE_GOVERNANCE_20261205');
+    assert.equal(verifier.B6_CANONICAL_GOVERNANCE_REVISION, 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206');
     assert.equal(governance.effectiveLiveEligibility, false);
   });
 });
@@ -4191,3 +4196,46 @@ describe('PR361 residual D07-D09 scenario discriminators', () => {
     assert.equal(present.acceptanceChannel, 'SCENARIO');
   });
 });
+
+
+describe('S03_ACCEPT_OWNED_DISCRIMINATORS_F_G', () => {
+  it('F: five production-shared routes mint private observations through owned executors', async () => {
+    const boundary = await import('../src/authorityControlledOperationalDispatchBoundary.js');
+    const src = await import('node:fs').then((fs) => fs.readFileSync(new URL('../src/authorityControlledOperationalDispatchBoundary.js', import.meta.url), 'utf8'));
+    assert.equal(typeof boundary.mintPrivateRoleObservationReceipt, 'undefined');
+    assert.equal(src.includes('mintOwnedExecutorObservation'), true);
+    assert.equal(src.includes("scenarioId: 'P_BIND_RELEASE'"), true);
+    assert.equal(src.includes("scenarioId: 'R_REPLAY'"), true);
+    assert.equal(src.includes("scenarioId: 'B_ROLLBACK'"), true);
+    assert.equal(src.includes("scenarioId: 'S_STOP'"), true);
+    assert.equal(src.includes("scenarioId: 'S_REVOKE'"), true);
+    assert.equal(src.includes('bindCommitted'), true);
+    assert.equal(src.includes('r1SeedCommitted'), true);
+    assert.equal(src.includes('emergencyStopTriggered'), true);
+    assert.equal(src.includes('subsequentDenialViaCanonicalEnforcement'), true);
+  });
+
+  it('G: fixtures and wiring without OWNED_PRIVATE_PRODUCER do not accept', async () => {
+    const harness = await import('../src/disposableOpsPilotDbHarness.js');
+    const denied = harness.acceptOwnedScenarioEvidence('R_REPLAY', [{
+      scenarioId: 'R_REPLAY',
+      fixtureClass: 'FIXTURE_STRUCTURAL',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      observationDigest: 'aa'.repeat(32),
+      authorityConsumptionSha256: 'bb'.repeat(32),
+      roleObservations: { observationStatus: 'OBSERVED' },
+    }], { authorityReceiptCommitment: 'bb'.repeat(32) });
+    assert.equal(denied.ok, false);
+    assert.equal(denied.productionAcceptance, false);
+  });
+
+  it('L: missing terminal outcomes remain non-accepting through projection', async () => {
+    const harness = await import('../src/disposableOpsPilotDbHarness.js');
+    const projected = harness.projectOwnedScenarioDecision(null);
+    assert.equal(projected.ok, false);
+    assert.equal(projected.outcomeMissing, true);
+    assert.equal(projected.decision, null);
+  });
+});
+

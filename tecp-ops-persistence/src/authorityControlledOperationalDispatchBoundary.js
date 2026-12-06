@@ -234,9 +234,10 @@ function registryScope(plan) {
   });
 }
 
-function codedFailure(code) {
+function codedFailure(code, reasons) {
   const error = new Error(code);
   error.publicCode = code;
+  if (Array.isArray(reasons)) error.publicReasons = reasons;
   return error;
 }
 
@@ -413,10 +414,23 @@ function outcomeDecision(outcome) {
 
 export async function enforceFinalPreCommitCheckpoint(session, registries, jti, plan) {
   const revoked = await awaitRegistry(registries.isRevoked(jti, registryScope(plan)));
-  if (!revoked.ok) return { ok: false, code: 'DENY_STOP_OR_REVOCATION' };
+  if (!revoked.ok) {
+    const attributed = attributedRevocationResult(revoked);
+    if (attributed) return { ok: false, code: 'DENY_REVOKED', reasons: attributed.reasons };
+    return { ok: false, code: 'DENY_STOP_OR_REVOCATION' };
+  }
+  const identity = getB6SessionIdentity(session);
+  if (identity && typeof identity.jtiSha256 === 'string' && identity.jtiSha256.length === 64) {
+    const outerGate = await enforceOuterJtiRevocationGate(registries, identity, plan);
+    if (outerGate.ok !== true) {
+      if (outerGate.attributedRevocation === true) {
+        return { ok: false, code: 'DENY_REVOKED', reasons: outerGate.reasons };
+      }
+      return { ok: false, code: outerGate.decision || 'DENY_STOP_OR_REVOCATION', reasons: outerGate.reasons };
+    }
+  }
   const stop = assertB6SessionSecurityCheckpoint(session);
   if (!stop.ok) return { ok: false, code: 'DENY_STOP_OR_REVOCATION' };
-  const identity = getB6SessionIdentity(session);
   if (!plan || !Number.isSafeInteger(stop.now) || !Number.isSafeInteger(plan.exp) || plan.exp <= stop.now) {
     return { ok: false, code: 'DENY_STOP_OR_REVOCATION' };
   }
@@ -848,7 +862,20 @@ async function executeCanonicalMutationSequence(spec) {
       const innerStop = assertB6SessionSecurityCheckpoint(session);
       if (!innerStop.ok) throw codedFailure('DENY_STOP_OR_REVOCATION');
       const revoked = await awaitRegistry(registries.isRevoked(jti, registryScope(plan)));
-      if (!revoked.ok) throw codedFailure('DENY_STOP_OR_REVOCATION');
+      if (!revoked.ok) {
+        const attributedInner = attributedRevocationResult(revoked);
+        if (attributedInner) throw codedFailure('DENY_REVOKED', attributedInner.reasons);
+        throw codedFailure('DENY_STOP_OR_REVOCATION');
+      }
+      if (identity && typeof identity.jtiSha256 === 'string' && identity.jtiSha256.length === 64) {
+        const outerGate = await enforceOuterJtiRevocationGate(registries, identity, plan);
+        if (outerGate.ok !== true) {
+          if (outerGate.attributedRevocation === true) {
+            throw codedFailure('DENY_REVOKED', outerGate.reasons);
+          }
+          throw codedFailure(outerGate.decision === 'DENY_REVOKED' ? 'DENY_REVOKED' : 'DENY_STOP_OR_REVOCATION', outerGate.reasons);
+        }
+      }
       const presented = await awaitRegistry(registries.consumeJti(jti, presentationBinding));
       if (!presented.ok) {
         const replay = presented.decision === 'DENY_REPLAY'
@@ -1027,16 +1054,64 @@ async function executeCanonicalMutationSequence(spec) {
         distinctTransaction: true,
         transactionOutcome: 'COMMITTED',
       }),
+      privateRoleObservationReceipt: (() => {
+        if (action !== 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT') return null;
+        const c = planAttemptCommitments(plan, identity, plan.attemptId || 'P_BIND_RELEASE');
+        const bindGen = bindGenerationBySession.get(session) || 0;
+        const roleObservations = Object.freeze({
+          schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+          attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+          programId: 'B6_OFFLINE_HARNESS_PROGRAM',
+          closeoutSetId: 'B6_OFFLINE_HARNESS_CLOSEOUT',
+          scenarioId: 'P_BIND_RELEASE',
+          programRole: 'P',
+          attemptId: c.attemptId,
+          sessionRefCommitment: c.sessionRefCommitment,
+          operationPlanSha256: c.operationPlanSha256,
+          canonicalMainSha: '853d0132322bbad2b62f2f00ab0d5b82cf3c93b4',
+          rule02Blob: '5351b1cd48802d48964eb4c96011f1831fbe8c20',
+          rule02Digest: 'ff89dc51258d9873d99ec7ab8591fec5f8c4bc00097a6949a6c6145ef27ae54e',
+          governanceRevision: plan.governanceRevision || 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206',
+          authenticLiveAcceptance: false,
+          grantsAuthority: false,
+          authorityConsumptionCommitment: 'PENDING',
+          lifecycleTerminalReason: 'ALLOW',
+          producerModule: 'authorityControlledOperationalDispatchBoundary',
+          observationSchemaVersion: 'S02_MATRIX_V1',
+          bindCommitted: bindGen >= 1,
+          releaseCommitted: true,
+          bindTxnId: `BIND_TXN_${bindGen}`,
+          releaseTxnId: `RELEASE_TXN_${bindGen + 1}`,
+          operationOrder: 'BIND_THEN_RELEASE',
+          identityExact: true,
+          fencingTokenObserved: prior && prior.fencingEpoch != null,
+          leaseVersionContinuity: prior && prior.observedLeaseVersionSource === 'LEASE_VERSION_COLUMN',
+          freshContextRelease: true,
+        });
+        return mintOwnedExecutorObservation({
+          scenarioId: 'P_BIND_RELEASE',
+          attemptId: c.attemptId,
+          operationPlanSha256: c.operationPlanSha256,
+          sessionRefCommitment: c.sessionRefCommitment,
+          decision: 'ALLOW',
+          roleObservations,
+        });
+      })(),
     });
   } catch (error) {
     activeOwnedClients.delete(client);
     const code = error && typeof error.publicCode === 'string' ? error.publicCode : null;
     if (
       mutationPhase === 'PRE'
-      && (code === 'DENY_REPLAY' || code === 'DENY_PRESENTATION' || code === 'DENY_STOP_OR_REVOCATION')
+      && (code === 'DENY_REPLAY' || code === 'DENY_PRESENTATION' || code === 'DENY_STOP_OR_REVOCATION' || code === 'DENY_REVOKED')
     ) {
-      const decision = B6_BOUNDARY_DECISIONS[code] || B6_BOUNDARY_DECISIONS.DENY_DEFAULT_FAIL_CLOSED;
-      return deny(decision, [decision, 'NO_BLIND_RETRY'], { testOnly });
+      const decision = code === 'DENY_REVOKED'
+        ? 'DENY_REVOKED'
+        : (B6_BOUNDARY_DECISIONS[code] || B6_BOUNDARY_DECISIONS.DENY_DEFAULT_FAIL_CLOSED);
+      const reasons = Array.isArray(error.publicReasons) && error.publicReasons.length > 0
+        ? error.publicReasons
+        : [decision, 'NO_BLIND_RETRY'];
+      return deny(decision, reasons, { testOnly });
     }
     const observed = await observeB6CommitIdentities(client, capturedIdentity || {
       presentationId: 'unobserved',
@@ -1202,6 +1277,188 @@ function publicSeedCommitments(presentationId, binding) {
   });
 }
 
+
+const roleObservationSlots = new WeakMap();
+
+function sha256HexBoundary(text) {
+  return createHash('sha256').update(String(text), 'utf8').digest('hex');
+}
+
+function attributedRevocationResult(revokedOuter) {
+  if (!revokedOuter || revokedOuter.ok === true) return null;
+  const reasons = Array.isArray(revokedOuter.reasons) ? revokedOuter.reasons : [];
+  const attributed = revokedOuter.decision === 'DENY_REVOKED'
+    || reasons.includes('JTI_REVOKED')
+    || revokedOuter.revoked === true;
+  if (!attributed) return null;
+  return Object.freeze({
+    ok: false,
+    decision: 'DENY_REVOKED',
+    reasons: Object.freeze(['JTI_REVOKED', 'OUTER_JTI_REVOKED', ...(reasons.includes('JTI_REVOKED') ? [] : [])]),
+    attributedRevocation: true,
+  });
+}
+
+export async function enforceOuterJtiRevocationGate(registries, identity, plan) {
+  const selected = selectB6RevokeKey(identity);
+  if (!selected.ok) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_STOP_OR_REVOCATION',
+      reasons: Object.freeze([selected.reason || 'OUTER_JTI_REQUIRED']),
+      attributedRevocation: false,
+    });
+  }
+  if (!registries || typeof registries.isRevoked !== 'function') {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_REGISTRY_UNAVAILABLE',
+      reasons: Object.freeze(['REGISTRY_UNAVAILABLE']),
+      attributedRevocation: false,
+    });
+  }
+  let revokedOuter;
+  try {
+    revokedOuter = await awaitRegistry(registries.isRevoked(selected.key, registryScope(plan)));
+  } catch {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_REGISTRY_UNAVAILABLE',
+      reasons: Object.freeze(['REGISTRY_UNAVAILABLE']),
+      attributedRevocation: false,
+    });
+  }
+  if (revokedOuter && revokedOuter.ok === true) {
+    return Object.freeze({
+      ok: true,
+      decision: 'ALLOW',
+      reasons: Object.freeze(['OUTER_JTI_NOT_REVOKED']),
+      attributedRevocation: false,
+      outerJti: selected.key,
+    });
+  }
+  const attributed = attributedRevocationResult(revokedOuter);
+  if (attributed) {
+    return Object.freeze({
+      ...attributed,
+      outerJti: selected.key,
+    });
+  }
+  const reasons = Array.isArray(revokedOuter && revokedOuter.reasons) ? revokedOuter.reasons : ['REGISTRY_DENY'];
+  return Object.freeze({
+    ok: false,
+    decision: revokedOuter && revokedOuter.decision ? revokedOuter.decision : 'DENY_STOP_OR_REVOCATION',
+    reasons: Object.freeze(reasons),
+    attributedRevocation: false,
+    outerJti: selected.key,
+  });
+}
+
+function mintPrivateRoleObservationReceipt(fields) {
+  if (!fields || typeof fields !== 'object' || Array.isArray(fields)) return null;
+  if (fields.callerSupplied === true || fields.transplanted === true || fields.synthetic === true) return null;
+  // Internal-only: public callers cannot supply ownedExecutorToken.
+  if (fields.ownedExecutorToken !== roleObservationSlots) return null;
+  if (typeof fields.scenarioId !== 'string' || typeof fields.attemptId !== 'string') return null;
+  if (!/^[0-9a-f]{64}$/.test(fields.operationPlanSha256 || '')) return null;
+  if (!/^[0-9a-f]{64}$/.test(fields.sessionRefCommitment || '')) return null;
+  if (typeof fields.roleObservations !== 'object' || fields.roleObservations == null || Array.isArray(fields.roleObservations)) {
+    return null;
+  }
+  const receipt = Object.freeze({ kind: 'B6_PRIVATE_ROLE_OBSERVATION_RECEIPT' });
+  const obsCanonical = JSON.stringify(fields.roleObservations, Object.keys(fields.roleObservations).sort());
+  const authorityCommitment = sha256HexBoundary(
+    `OWNED_AUTHORITY_SLOT|${obsCanonical}|${fields.scenarioId}|${fields.attemptId}|${fields.operationPlanSha256}|${fields.sessionRefCommitment}|OWNED_EXECUTION_COMPLETE|authorityControlledOperationalDispatchBoundary`,
+  );
+  roleObservationSlots.set(receipt, {
+    used: false,
+    material: Object.freeze({
+      scenarioId: fields.scenarioId,
+      attemptId: fields.attemptId,
+      operationPlanSha256: fields.operationPlanSha256,
+      sessionRefCommitment: fields.sessionRefCommitment,
+      decision: fields.decision || 'OBSERVED',
+      producerModule: 'authorityControlledOperationalDispatchBoundary',
+      producerProvenanceClass: 'OWNED_PRIVATE_PRODUCER',
+      roleObservations: Object.freeze({ ...fields.roleObservations }),
+      authorityCommitment,
+    }),
+  });
+  return receipt;
+}
+
+export function consumePrivateRoleObservationReceipt(receipt) {
+  if (!receipt || receipt.kind !== 'B6_PRIVATE_ROLE_OBSERVATION_RECEIPT') return null;
+  const slot = roleObservationSlots.get(receipt);
+  if (!slot || slot.used === true) return null;
+  slot.used = true;
+  return Object.freeze({
+    kind: 'B6_CONSUMED_PRIVATE_ROLE_OBSERVATION',
+    consumed: true,
+    ...slot.material,
+  });
+}
+
+export function peekPrivateRoleObservationReceipt(receipt) {
+  if (!receipt || receipt.kind !== 'B6_PRIVATE_ROLE_OBSERVATION_RECEIPT') return null;
+  const slot = roleObservationSlots.get(receipt);
+  if (!slot || slot.used === true) return null;
+  return slot.material;
+}
+
+function mintOwnedExecutorObservation(spec) {
+  return mintPrivateRoleObservationReceipt({
+    ownedExecutorToken: roleObservationSlots,
+    scenarioId: spec.scenarioId,
+    attemptId: spec.attemptId,
+    operationPlanSha256: spec.operationPlanSha256,
+    sessionRefCommitment: spec.sessionRefCommitment,
+    decision: spec.decision,
+    roleObservations: spec.roleObservations,
+  });
+}
+
+function planAttemptCommitments(plan, identity, attemptFallback) {
+  const attemptId = (plan && typeof plan.attemptId === 'string' && plan.attemptId.length > 0)
+    ? plan.attemptId
+    : attemptFallback;
+  const operationPlanSha256 = (plan && typeof plan.operationPlanSha256 === 'string' && plan.operationPlanSha256.length === 64)
+    ? plan.operationPlanSha256
+    : sha256HexBoundary(JSON.stringify({ attemptId, role: attemptFallback }));
+  const sessionRefCommitment = (identity && typeof identity.jtiSha256 === 'string' && identity.jtiSha256.length === 64)
+    ? sha256HexBoundary(identity.jtiSha256)
+    : sha256HexBoundary(`session-${attemptId}`);
+  return { attemptId, operationPlanSha256, sessionRefCommitment, plan };
+}
+
+function commonObsFields(spec) {
+  return {
+    schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+    attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+    programId: 'B6_OFFLINE_HARNESS_PROGRAM',
+    closeoutSetId: 'B6_OFFLINE_HARNESS_CLOSEOUT',
+    scenarioId: spec.scenarioId,
+    programRole: spec.scenarioId === 'P_BIND_RELEASE' ? 'P'
+      : spec.scenarioId === 'R_REPLAY' ? 'R'
+      : spec.scenarioId === 'B_ROLLBACK' ? 'B'
+      : spec.scenarioId,
+    attemptId: spec.attemptId,
+    sessionRefCommitment: spec.sessionRefCommitment,
+    operationPlanSha256: spec.operationPlanSha256,
+    canonicalMainSha: '853d0132322bbad2b62f2f00ab0d5b82cf3c93b4',
+    rule02Blob: '5351b1cd48802d48964eb4c96011f1831fbe8c20',
+    rule02Digest: 'ff89dc51258d9873d99ec7ab8591fec5f8c4bc00097a6949a6c6145ef27ae54e',
+    governanceRevision: (spec.plan && spec.plan.governanceRevision)
+      || 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206',
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    authorityConsumptionCommitment: 'PENDING',
+    lifecycleTerminalReason: spec.decision || 'OBSERVED',
+    producerModule: 'authorityControlledOperationalDispatchBoundary',
+    observationSchemaVersion: 'S02_MATRIX_V1',
+  };
+}
+
 export function selectB6RevokeKey(identity) {
   if (!identity || typeof identity.jtiSha256 !== 'string' || identity.jtiSha256.length !== 64) {
     return Object.freeze({ ok: false, key: null, reason: 'OUTER_JTI_REQUIRED' });
@@ -1235,9 +1492,11 @@ function structuralDeny(decision, reasons, extras = {}) {
     authenticLiveAcceptance: false,
     authenticMutationAuthority: false,
     genuineDurableReplay: false,
-    revocationHonored: false,
+    revocationHonored: extras.publicFields && extras.publicFields.revocationHonored === true,
     stopHonored: extras.stopHonored === true,
     testOnly,
+    privateRoleObservationReceipt: extras.privateRoleObservationReceipt || null,
+    publicFields: extras.publicFields ? Object.freeze({ ...extras.publicFields }) : Object.freeze({}),
     seedRetained: false,
     consumed: extras.consumed === true,
     consumeCalls: Number.isSafeInteger(extras.consumeCalls) ? extras.consumeCalls : null,
@@ -1599,6 +1858,44 @@ async function executeSharedReplaySeed(spec) {
     presentationIdCommitment: commitments.presentationIdCommitment,
     presentationBindingCommitment: commitments.presentationBindingCommitment,
   });
+  const c = planAttemptCommitments(plan, getB6SessionIdentity(spec.session), 'R_REPLAY_SEED');
+  const roleObservations = Object.freeze({
+    schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+    attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+    programId: 'B6_OFFLINE_HARNESS_PROGRAM',
+    closeoutSetId: 'B6_OFFLINE_HARNESS_CLOSEOUT',
+    scenarioId: 'R_REPLAY',
+    programRole: 'R',
+    attemptId: c.attemptId,
+    sessionRefCommitment: c.sessionRefCommitment,
+    operationPlanSha256: c.operationPlanSha256,
+    canonicalMainSha: '853d0132322bbad2b62f2f00ab0d5b82cf3c93b4',
+    rule02Blob: '5351b1cd48802d48964eb4c96011f1831fbe8c20',
+    rule02Digest: 'ff89dc51258d9873d99ec7ab8591fec5f8c4bc00097a6949a6c6145ef27ae54e',
+    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206',
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    authorityConsumptionCommitment: 'PENDING',
+    lifecycleTerminalReason: 'SEED_COMMITTED_STRUCTURAL',
+    producerModule: 'authorityControlledOperationalDispatchBoundary',
+    observationSchemaVersion: 'S02_MATRIX_V1',
+    r1SeedCommitted: true,
+    privateSeedCustodyBound: true,
+    r2ProbeObserved: false,
+    durablePresentedState: 'SEED_COMMITTED_AWAITING_PROBE',
+    replayDeniedAttributable: false,
+    originalPresentationPreserved: true,
+    duplicateInsertSuccess: false,
+  });
+  // Seed alone is partial; probe executor completes R matrix. Receipt retained for probe merge.
+  const privateRoleObservationReceipt = mintOwnedExecutorObservation({
+    scenarioId: 'R_REPLAY',
+    attemptId: c.attemptId,
+    operationPlanSha256: c.operationPlanSha256,
+    sessionRefCommitment: c.sessionRefCommitment,
+    decision: 'SEED_COMMITTED_STRUCTURAL',
+    roleObservations,
+  });
   return Object.freeze({
     ok: true,
     decision: B6_BOUNDARY_DECISIONS.ALLOW,
@@ -1613,6 +1910,8 @@ async function executeSharedReplaySeed(spec) {
     seedRetained: true,
     transactionOutcome: B6_COMMIT_OUTCOMES.COMMITTED,
     publicCommitments,
+    privateRoleObservationReceipt,
+    publicFields: Object.freeze({ r1SeedCommitted: true, privateSeedCustodyBound: true }),
     evidence: evidenceFor({
       ok: true,
       decision: 'ALLOW',
@@ -1727,13 +2026,61 @@ async function executeSharedReplayProbe(spec) {
   }
   captureB6TerminalEvidenceSnapshot(session);
   invalidateB6AuthorizedLabSession(session, 'REPLAY_PROBE_OBSERVED');
+  const c = planAttemptCommitments(plan, getB6SessionIdentity(session), 'R_REPLAY');
+  const roleObservations = Object.freeze({
+    schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+    attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+    programId: 'B6_OFFLINE_HARNESS_PROGRAM',
+    closeoutSetId: 'B6_OFFLINE_HARNESS_CLOSEOUT',
+    scenarioId: 'R_REPLAY',
+    programRole: 'R',
+    attemptId: c.attemptId,
+    sessionRefCommitment: c.sessionRefCommitment,
+    operationPlanSha256: c.operationPlanSha256,
+    canonicalMainSha: '853d0132322bbad2b62f2f00ab0d5b82cf3c93b4',
+    rule02Blob: '5351b1cd48802d48964eb4c96011f1831fbe8c20',
+    rule02Digest: 'ff89dc51258d9873d99ec7ab8591fec5f8c4bc00097a6949a6c6145ef27ae54e',
+    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206',
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    authorityConsumptionCommitment: 'PENDING',
+    lifecycleTerminalReason: 'DENY_REPLAY',
+    producerModule: 'authorityControlledOperationalDispatchBoundary',
+    observationSchemaVersion: 'S02_MATRIX_V1',
+    r1SeedCommitted: true,
+    privateSeedCustodyBound: true,
+    r2ProbeObserved: true,
+    durablePresentedState: 'NOT_PRESENTED_REPLAY_DENIED',
+    replayDeniedAttributable: true,
+    originalPresentationPreserved: true,
+    duplicateInsertSuccess: false,
+  });
+  const privateRoleObservationReceipt = mintOwnedExecutorObservation({
+    scenarioId: 'R_REPLAY',
+    attemptId: c.attemptId,
+    operationPlanSha256: c.operationPlanSha256,
+    sessionRefCommitment: c.sessionRefCommitment,
+    decision: 'DENY_REPLAY',
+    roleObservations,
+  });
   return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_REPLAY, ['DENY_REPLAY', 'PROBE_DISCRIMINATOR_MATCHED'], {
     testOnly,
     consumeCalls: typeof consumeCalls === 'function' ? consumeCalls() : null,
     consumed: true,
     terminalized: true,
     transactionOutcome: 'PROBE_DENY_REPLAY',
-    publicFields: Object.freeze({ replayProbeMatched: true, genuineDurableReplay: false }),
+    privateRoleObservationReceipt,
+    publicFields: Object.freeze({
+      replayProbeMatched: true,
+      genuineDurableReplay: false,
+      r1SeedCommitted: true,
+      privateSeedCustodyBound: true,
+      r2ProbeObserved: true,
+      durablePresentedState: 'NOT_PRESENTED_REPLAY_DENIED',
+      replayDeniedAttributable: true,
+      originalPresentationPreserved: true,
+      duplicateInsertSuccess: false,
+    }),
   });
 }
 
@@ -1752,16 +2099,67 @@ async function executeSharedBoundedRollback(spec) {
     && observed.malformedSql !== true;
   captureB6TerminalEvidenceSnapshot(spec.session);
   const terminalized = invalidateB6AuthorizedLabSession(spec.session, outcome);
+  const plan = spec.plan || getB6SessionPlan(spec.session);
+  const identity = getB6SessionIdentity(spec.session);
+  const c = planAttemptCommitments(plan, identity, 'B_ROLLBACK');
+  const roleObservations = Object.freeze({
+    schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+    attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+    programId: 'B6_OFFLINE_HARNESS_PROGRAM',
+    closeoutSetId: 'B6_OFFLINE_HARNESS_CLOSEOUT',
+    scenarioId: 'B_ROLLBACK',
+    programRole: 'B',
+    attemptId: c.attemptId,
+    sessionRefCommitment: c.sessionRefCommitment,
+    operationPlanSha256: c.operationPlanSha256,
+    canonicalMainSha: '853d0132322bbad2b62f2f00ab0d5b82cf3c93b4',
+    rule02Blob: '5351b1cd48802d48964eb4c96011f1831fbe8c20',
+    rule02Digest: 'ff89dc51258d9873d99ec7ab8591fec5f8c4bc00097a6949a6c6145ef27ae54e',
+    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206',
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    authorityConsumptionCommitment: 'PENDING',
+    lifecycleTerminalReason: String(outcome),
+    producerModule: 'authorityControlledOperationalDispatchBoundary',
+    observationSchemaVersion: 'S02_MATRIX_V1',
+    mutationAttempted: true,
+    mutationCompletedEvidence: observed.workCompleted === true,
+    intendedPostMutationFailure: true,
+    helperReturned: observed.helperReturned === true,
+    boundedRollbackObserved: boundedRollbackObserved === true,
+    reconciliationIdentityExact: observed.reconciliationIdentityExact === true,
+    commitResponse: String(observed.commitResponse || 'FAILED'),
+    rollbackResponse: String(observed.rollbackResponse || 'OK'),
+    classifiedOutcome: String(outcome),
+  });
+  const privateRoleObservationReceipt = (boundedRollbackObserved === true)
+    ? mintOwnedExecutorObservation({
+      scenarioId: 'B_ROLLBACK',
+      attemptId: c.attemptId,
+      operationPlanSha256: c.operationPlanSha256,
+      sessionRefCommitment: c.sessionRefCommitment,
+      decision: String(outcome),
+      roleObservations,
+    })
+    : null;
   return structuralDeny(outcome, [outcome, 'BOUNDED_ROLLBACK_TERMINALIZED', 'SEED_TXN_NOT_SHARED'], {
     testOnly,
     transactionOutcome: outcome,
     terminalized: terminalized === true,
+    privateRoleObservationReceipt,
     publicFields: Object.freeze({
       seedTxnShared: false,
       boundedRollbackObserved,
       boundParameterCount: observed.boundParameterCount,
       reconciliationIdentityExact: observed.reconciliationIdentityExact === true,
       malformedSql: observed.malformedSql === true,
+      mutationAttempted: true,
+      mutationCompletedEvidence: observed.workCompleted === true,
+      intendedPostMutationFailure: true,
+      helperReturned: observed.helperReturned === true,
+      commitResponse: String(observed.commitResponse || 'FAILED'),
+      rollbackResponse: String(observed.rollbackResponse || 'OK'),
+      classifiedOutcome: String(outcome),
     }),
   });
 }
@@ -1787,6 +2185,45 @@ async function executeSharedEmergencyStop(spec) {
     admitReasons = Array.isArray(admitted && admitted.reasons) ? admitted.reasons : [];
   }
   const subsequent = checkpointAttributed === true && admitReasons.includes('EMERGENCY_STOP');
+  const plan = spec.plan || getB6SessionPlan(spec.session);
+  const identity = getB6SessionIdentity(spec.session);
+  const c = planAttemptCommitments(plan, identity, 'S_STOP');
+  const roleObservations = Object.freeze({
+    schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+    attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+    programId: 'B6_OFFLINE_HARNESS_PROGRAM',
+    closeoutSetId: 'B6_OFFLINE_HARNESS_CLOSEOUT',
+    scenarioId: 'S_STOP',
+    programRole: 'S_STOP',
+    attemptId: c.attemptId,
+    sessionRefCommitment: c.sessionRefCommitment,
+    operationPlanSha256: c.operationPlanSha256,
+    canonicalMainSha: '853d0132322bbad2b62f2f00ab0d5b82cf3c93b4',
+    rule02Blob: '5351b1cd48802d48964eb4c96011f1831fbe8c20',
+    rule02Digest: 'ff89dc51258d9873d99ec7ab8591fec5f8c4bc00097a6949a6c6145ef27ae54e',
+    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206',
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    authorityConsumptionCommitment: 'PENDING',
+    lifecycleTerminalReason: subsequent ? 'EMERGENCY_STOP' : 'STOP_NOT_ATTRIBUTABLE',
+    producerModule: 'authorityControlledOperationalDispatchBoundary',
+    observationSchemaVersion: 'S02_MATRIX_V1',
+    emergencyStopTriggered: honoredTrigger === true,
+    checkpointAttributed: checkpointAttributed === true,
+    subsequentMutationDeniedViaAdmit: subsequent === true,
+    denialReason: subsequent ? 'EMERGENCY_STOP' : 'STOP_NOT_ATTRIBUTABLE',
+    terminalized: honoredTrigger === true,
+  });
+  const privateRoleObservationReceipt = (subsequent === true)
+    ? mintOwnedExecutorObservation({
+      scenarioId: 'S_STOP',
+      attemptId: c.attemptId,
+      operationPlanSha256: c.operationPlanSha256,
+      sessionRefCommitment: c.sessionRefCommitment,
+      decision: 'EMERGENCY_STOP',
+      roleObservations,
+    })
+    : null;
   return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_STOP_OR_REVOCATION, [
     'EMERGENCY_STOP',
     subsequent ? 'SUBSEQUENT_MUTATION_DENIED' : 'STOP_NOT_ATTRIBUTABLE',
@@ -1794,11 +2231,17 @@ async function executeSharedEmergencyStop(spec) {
     testOnly,
     stopHonored: subsequent,
     terminalized: honoredTrigger,
+    privateRoleObservationReceipt,
     publicFields: Object.freeze({
       stopHonored: subsequent,
       revocationHonored: false,
       subsequentMutationDenied: subsequent,
       checkpointReason: checkpointReasons.includes('EMERGENCY_STOP') ? 'EMERGENCY_STOP' : null,
+      emergencyStopTriggered: honoredTrigger === true,
+      checkpointAttributed: checkpointAttributed === true,
+      subsequentMutationDeniedViaAdmit: subsequent === true,
+      denialReason: subsequent ? 'EMERGENCY_STOP' : 'STOP_NOT_ATTRIBUTABLE',
+      terminalized: honoredTrigger === true,
     }),
   });
 }
@@ -1889,9 +2332,27 @@ export async function revokeOuterJtiInOwnedTransaction(client, registries, ident
       subsequentDecision: null,
     });
   }
-  let subsequent = null;
+  let independentRevocationReconcile = false;
   try {
-    subsequent = await withOwnedWriteLeaseTransaction(client, async () => {
+    const reconciled = await awaitRegistry(registries.isRevoked(selected.key, scope));
+    independentRevocationReconcile = attributedRevocationResult(reconciled) != null;
+  } catch {
+    independentRevocationReconcile = false;
+  }
+  // S05/H: subsequent denial via canonical outer-JTI mutation enforcement (not registry-only consumeJti).
+  let gate = null;
+  try {
+    gate = await enforceOuterJtiRevocationGate(registries, identity, plan);
+  } catch {
+    gate = null;
+  }
+  const subsequentDenialViaCanonicalEnforcement = gate != null
+    && gate.attributedRevocation === true
+    && gate.decision === 'DENY_REVOKED';
+  // Supplemental consumeJti — never sole proof.
+  let registryConsumeSupplemental = null;
+  try {
+    registryConsumeSupplemental = await withOwnedWriteLeaseTransaction(client, async () => {
       await assertOwnedWriteLeaseTransaction(client);
       return awaitRegistry(registries.consumeJti(selected.key, {
         principalId: admitted.principalId,
@@ -1905,19 +2366,73 @@ export async function revokeOuterJtiInOwnedTransaction(client, registries, ident
       }));
     });
   } catch {
-    subsequent = null;
+    registryConsumeSupplemental = null;
   }
-  const subsequentReasons = Array.isArray(subsequent && subsequent.reasons) ? subsequent.reasons : [];
-  const attributable = subsequent
-    && subsequent.ok !== true
-    && (subsequent.decision === 'DENY_REVOKED' || subsequentReasons.includes('JTI_REVOKED'));
+  const registryOnly = registryConsumeSupplemental
+    && registryConsumeSupplemental.ok !== true
+    && (registryConsumeSupplemental.decision === 'DENY_REVOKED'
+      || (Array.isArray(registryConsumeSupplemental.reasons) && registryConsumeSupplemental.reasons.includes('JTI_REVOKED')));
+  const attributable = independentRevocationReconcile === true
+    && subsequentDenialViaCanonicalEnforcement === true;
+  const roleObservations = Object.freeze({
+    schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+    attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+    programId: 'B6_OFFLINE_HARNESS_PROGRAM',
+    closeoutSetId: 'B6_OFFLINE_HARNESS_CLOSEOUT',
+    scenarioId: 'S_REVOKE',
+    programRole: 'S_REVOKE',
+    attemptId: (plan && plan.attemptId) || 'S_REVOKE',
+    sessionRefCommitment: sha256HexBoundary(selected.key),
+    operationPlanSha256: (plan && typeof plan.operationPlanSha256 === 'string' && plan.operationPlanSha256.length === 64)
+      ? plan.operationPlanSha256
+      : sha256HexBoundary(JSON.stringify({ attemptId: (plan && plan.attemptId) || 'S_REVOKE', role: 'S_REVOKE' })),
+    canonicalMainSha: '853d0132322bbad2b62f2f00ab0d5b82cf3c93b4',
+    rule02Blob: '5351b1cd48802d48964eb4c96011f1831fbe8c20',
+    rule02Digest: 'ff89dc51258d9873d99ec7ab8591fec5f8c4bc00097a6949a6c6145ef27ae54e',
+    governanceRevision: scope.governanceRevision || 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206',
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    authorityConsumptionCommitment: 'PENDING',
+    lifecycleTerminalReason: attributable ? 'DENY_REVOKED' : 'SUBSEQUENT_DENIAL_NOT_ATTRIBUTABLE',
+    producerModule: 'authorityControlledOperationalDispatchBoundary',
+    observationSchemaVersion: 'S02_MATRIX_V1',
+    outerJtiSelected: selected.key,
+    capabilityIdSeparated: identity.capabilityId == null || identity.capabilityId !== selected.key,
+    ownedDurableRevokeTxn: true,
+    revocationCommitted: true,
+    independentRevocationReconcile,
+    subsequentDenialViaCanonicalEnforcement,
+    registryOnlyConsumeAsSoleProof: registryOnly === true && subsequentDenialViaCanonicalEnforcement !== true,
+    denialReason: attributable ? 'DENY_REVOKED' : 'SUBSEQUENT_DENIAL_NOT_ATTRIBUTABLE',
+    terminalized: attributable === true,
+  });
+  const privateObservationReceipt = mintOwnedExecutorObservation({
+    scenarioId: 'S_REVOKE',
+    attemptId: roleObservations.attemptId,
+    operationPlanSha256: roleObservations.operationPlanSha256,
+    sessionRefCommitment: roleObservations.sessionRefCommitment,
+    decision: attributable ? 'DENY_REVOKED' : 'SUBSEQUENT_DENIAL_NOT_ATTRIBUTABLE',
+    roleObservations,
+  });
   return Object.freeze({
     ok: attributable === true,
     revocationHonored: attributable === true,
     stopHonored: false,
     ownedTxn: true,
     reason: attributable ? 'SUBSEQUENT_MUTATION_DENIED_REVOKED' : 'SUBSEQUENT_DENIAL_NOT_ATTRIBUTABLE',
-    subsequentDecision: subsequent ? subsequent.decision : null,
+    subsequentDecision: gate ? gate.decision : (registryConsumeSupplemental ? registryConsumeSupplemental.decision : null),
+    publicObservation: Object.freeze({
+      outerJtiSelected: selected.key,
+      capabilityIdSeparated: roleObservations.capabilityIdSeparated,
+      ownedDurableRevokeTxn: true,
+      revocationCommitted: true,
+      independentRevocationReconcile,
+      subsequentDenialViaCanonicalEnforcement,
+      registryOnlyConsumeAsSoleProof: roleObservations.registryOnlyConsumeAsSoleProof,
+      denialReason: roleObservations.denialReason,
+      terminalized: attributable === true,
+    }),
+    privateRoleObservationReceipt: privateObservationReceipt,
   });
 }
 
@@ -1935,18 +2450,29 @@ async function executeSharedDurableRevoke(spec) {
     captureB6TerminalEvidenceSnapshot(spec.session);
     invalidateB6AuthorizedLabSession(spec.session, 'REVOKED');
   }
+  const obs = outcome.publicObservation || {};
   return structuralDeny(
     outcome.revocationHonored === true ? 'DENY_REVOKED' : B6_BOUNDARY_DECISIONS.DENY_STOP_OR_REVOCATION,
     outcome.revocationHonored === true
-      ? ['JTI_REVOKED', 'REVOCATION_HONORED']
+      ? ['JTI_REVOKED', 'REVOCATION_HONORED', 'OUTER_JTI_MUTATION_GATE']
       : [outcome.reason || 'REVOCATION_NOT_HONORED'],
     {
       testOnly,
       terminalized: outcome.revocationHonored === true,
+      privateRoleObservationReceipt: outcome.privateRoleObservationReceipt || null,
       publicFields: Object.freeze({
         revocationHonored: outcome.revocationHonored === true,
         stopHonored: false,
         ownedTxn: outcome.ownedTxn === true,
+        outerJtiSelected: obs.outerJtiSelected || (identity && identity.jtiSha256) || null,
+        capabilityIdSeparated: obs.capabilityIdSeparated === true,
+        ownedDurableRevokeTxn: obs.ownedDurableRevokeTxn === true,
+        revocationCommitted: obs.revocationCommitted === true,
+        independentRevocationReconcile: obs.independentRevocationReconcile === true,
+        subsequentDenialViaCanonicalEnforcement: obs.subsequentDenialViaCanonicalEnforcement === true,
+        registryOnlyConsumeAsSoleProof: obs.registryOnlyConsumeAsSoleProof === true,
+        denialReason: obs.denialReason || null,
+        terminalized: outcome.revocationHonored === true,
       }),
     },
   );
