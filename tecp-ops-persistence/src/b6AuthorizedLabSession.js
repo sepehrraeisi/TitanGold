@@ -99,8 +99,17 @@ function copyFrozenPlan(plan) {
     allowedOrdering: Object.freeze([...plan.allowedOrdering]),
     leaseIdempotencyBindingRules: Object.freeze({ ...plan.leaseIdempotencyBindingRules }),
     exp: plan.exp,
-    expectedNegativeBoundaries: Object.freeze([...plan.expectedNegativeBoundaries]),
+    expectedNegativeBoundaries: Object.freeze(
+      Array.isArray(plan.expectedNegativeBoundaries)
+        ? plan.expectedNegativeBoundaries.map((item) => Object.freeze({ ...item }))
+        : [],
+    ),
     workerMcpProductionAuthority: plan.workerMcpProductionAuthority,
+    scenarioRole: plan.scenarioRole,
+    attemptRole: plan.attemptRole,
+    scenarioId: plan.scenarioId,
+    // Pre-execution rule only — never a post-execution R1 seal/hash.
+    preExecutionReplayTargetRule: plan.preExecutionReplayTargetRule,
   });
 }
 
@@ -329,6 +338,7 @@ export function createB6AuthorizedLabSession(input) {
     stopController: stop.stopController,
     attempted: 0,
     nextOrderIndex: 0,
+    committedReplaySeedRecord: null,
     terminal: false,
     terminalReason: null,
     terminalStopLatch: false,
@@ -444,6 +454,27 @@ export function admitB6SessionAction(session, request, options = {}) {
     if (!priv.resourceScope.has(request.resourceId)) {
       return deny(B6_LAB_SESSION_DECISIONS.DENY_SCOPE_VIOLATION, ['RESOURCE']);
     }
+    const admissionKind = (() => {
+      if (action === 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT') return 'BOOTSTRAP';
+      if (action === 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT') return 'LEASE_BOUND';
+      if (action === 'COMMITTED_OPERATIONAL_REPLAY_SEED') return 'REPLAY_SEED';
+      if (action === 'COMMITTED_OPERATIONAL_REPLAY_PROBE') return 'REPLAY_PROBE';
+      if (action === 'FAILURE_ROLLBACK_BOUNDED_MUTATION') return 'BOUNDED_ROLLBACK';
+      if (action === 'TRIGGER_EMERGENCY_STOP') return 'EMERGENCY_STOP';
+      if (action === 'DURABLE_REVOKE_OUTER_JTI') return 'DURABLE_REVOKE';
+      return 'OPERATION';
+    })();
+    // R2 requires the pre-execution rule that probe targets only the immediately
+    // preceding authorized in-session seed — never a caller-supplied commitment.
+    if (action === 'COMMITTED_OPERATIONAL_REPLAY_PROBE') {
+      if (priv.plan.preExecutionReplayTargetRule
+        !== 'PROBE_TARGETS_IMMEDIATELY_PRECEDING_IN_SESSION_SEED') {
+        return deny(B6_LAB_SESSION_DECISIONS.DENY_SCOPE_VIOLATION, ['REPLAY_TARGET_RULE']);
+      }
+      if (!priv.committedReplaySeedRecord) {
+        return deny(B6_LAB_SESSION_DECISIONS.DENY_DEFAULT_FAIL_CLOSED, ['MISSING_IN_SESSION_SEED']);
+      }
+    }
     const admission = Object.freeze({
       action,
       orderIndex: priv.nextOrderIndex,
@@ -452,7 +483,9 @@ export function admitB6SessionAction(session, request, options = {}) {
       resourceId: request.resourceId,
       attemptNumber: priv.attempted,
       operationPlanSha256: priv.digest,
-      kind: action === 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT' ? 'BOOTSTRAP' : 'LEASE_BOUND',
+      kind: admissionKind,
+      scenarioRole: priv.plan.scenarioRole,
+      attemptRole: priv.plan.attemptRole,
       inFlight: hold === true,
     });
     priv.nextOrderIndex += 1;
@@ -576,6 +609,62 @@ export function getB6SessionPlan(session) {
   return priv.plan;
 }
 
+/**
+ * Retain the private committed R1 seed record for authorized same-session R2.
+ * Execution evidence only — does not mutate the signed plan digest.
+ */
+export function retainCommittedOperationalReplaySeedRecord(session, record) {
+  const priv = sessionPriv.get(session);
+  if (!priv || priv.terminal === true) {
+    return Object.freeze({ ok: false, decision: 'DENY_SESSION_NOT_LIVE' });
+  }
+  if (priv.plan.scenarioRole !== 'R_REPLAY') {
+    return Object.freeze({ ok: false, decision: 'DENY_WRONG_SCENARIO' });
+  }
+  if (priv.committedReplaySeedRecord) {
+    return Object.freeze({ ok: false, decision: 'DENY_SEED_ALREADY_RETAINED' });
+  }
+  if (!isPlainObject(record)
+    || typeof record.presentationId !== 'string'
+    || record.presentationId.length === 0
+    || typeof record.presentationIdCommitment !== 'string'
+    || !/^[0-9a-f]{64}$/.test(record.presentationIdCommitment)
+    || record.committed !== true
+    || record.operationPlanSha256 !== priv.digest
+    || record.attemptId !== priv.plan.attemptId
+    || record.seedAction !== 'COMMITTED_OPERATIONAL_REPLAY_SEED') {
+    return Object.freeze({ ok: false, decision: 'DENY_MALFORMED_SEED_RECORD' });
+  }
+  // Lab-private immutable custody. Public commitments only leave via boundary.
+  priv.committedReplaySeedRecord = Object.freeze({
+    presentationId: record.presentationId,
+    presentationIdCommitment: record.presentationIdCommitment,
+    presentationBindingCommitment: typeof record.presentationBindingCommitment === 'string'
+      ? record.presentationBindingCommitment
+      : null,
+    presentationBinding: isPlainObject(record.presentationBinding)
+      ? Object.freeze({ ...record.presentationBinding })
+      : null,
+    operationPlanSha256: record.operationPlanSha256,
+    attemptId: record.attemptId,
+    sessionRef: typeof record.sessionRef === 'string' ? record.sessionRef : null,
+    seedAction: 'COMMITTED_OPERATIONAL_REPLAY_SEED',
+    committed: true,
+    retainedAtMs: Number.isSafeInteger(record.retainedAtMs) ? record.retainedAtMs : Date.now(),
+  });
+  return Object.freeze({ ok: true, decision: 'SEED_RETAINED' });
+}
+
+/**
+ * Retrieve the private committed seed for authorized R2. Does not expose to callers
+ * as a mutable object; returns a frozen copy for boundary-owned probe use.
+ */
+export function getCommittedOperationalReplaySeedRecord(session) {
+  const priv = sessionPriv.get(session);
+  if (!priv || priv.terminal === true) return null;
+  return priv.committedReplaySeedRecord || null;
+}
+
 export function triggerB6SessionEmergencyStop(session) {
   const priv = sessionPriv.get(session);
   if (!priv) return false;
@@ -650,6 +739,7 @@ export function createNonAuthenticB6SessionSeam(plan, options = {}) {
     stopController: stop.stopController,
     attempted: 0,
     nextOrderIndex: 0,
+    committedReplaySeedRecord: null,
     terminal: false,
     terminalReason: null,
     terminalStopLatch: false,

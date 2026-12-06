@@ -48,6 +48,7 @@ export const S2_OWNER_CAPABILITY_PURPOSE = 'S2_WSL_LAB_OWNER_CAPABILITY_V1';
 export const S2_OWNER_CAPABILITY_PURPOSE_WSL_LEGACY = S2_OWNER_CAPABILITY_PURPOSE;
 export const S2_OWNER_CAPABILITY_PURPOSE_SIMIN = 'S2_SIMIN_HYPERV_LAB_OWNER_CAPABILITY_V1';
 export const S2_OWNER_CAPABILITY_PURPOSE_B6 = 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1';
+export const S2_B6_SCENARIO_EVIDENCE_ATTESTATION_PURPOSE = 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION';
 export const S2_OWNER_CAPABILITY_ISSUER_B6 = 'titangold-owner-s2-b6-simin-hyperv-lab';
 export const S2_OWNER_CAPABILITY_REPOSITORY_ID = 'sepehrraeisi/TitanGold';
 export const S2_OWNER_CAPABILITY_ALG = 'Ed25519';
@@ -79,6 +80,7 @@ export const S2_TIER3_OWNER_CAPABILITY_DECISIONS = Object.freeze({
   DENY_OPERATIONAL_ISSUANCE_DISABLED: 'DENY_OPERATIONAL_ISSUANCE_DISABLED',
   DENY_DEFAULT_FAIL_CLOSED: 'DENY_DEFAULT_FAIL_CLOSED',
   DENY_LIVE_SPAWN_INELIGIBLE: 'DENY_LIVE_SPAWN_INELIGIBLE',
+  DENY_EVIDENCE_SIGNATURE_NOT_EXECUTION_CAPABILITY: 'DENY_EVIDENCE_SIGNATURE_NOT_EXECUTION_CAPABILITY',
   DENY_MISSING_TRUSTED_VERIFIER_DEPS: 'DENY_MISSING_TRUSTED_VERIFIER_DEPS',
   DENY_CALLER_SUPPLIED_TRUST_ANCHOR: 'DENY_CALLER_SUPPLIED_TRUST_ANCHOR',
   DENY_WRONG_VENUE: 'DENY_WRONG_VENUE',
@@ -385,7 +387,34 @@ function resolveReplay(deps = {}) {
   };
 }
 
+function isScenarioEvidenceAttestation(value) {
+  if (!isPlainObject(value)) return false;
+  return value.purpose === S2_B6_SCENARIO_EVIDENCE_ATTESTATION_PURPOSE
+    || value.attestationRole === S2_B6_SCENARIO_EVIDENCE_ATTESTATION_PURPOSE
+    || value.attestationPurpose === S2_B6_SCENARIO_EVIDENCE_ATTESTATION_PURPOSE;
+}
+
+function denyEvidenceSignatureAsExecutionCapability() {
+  return deny(
+    S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_EVIDENCE_SIGNATURE_NOT_EXECUTION_CAPABILITY,
+    ['EVIDENCE_SIGNATURE_NOT_EXECUTION_CAPABILITY'],
+    {
+      authorizesLifecycle: false,
+      authorizesSql: false,
+      consumed: false,
+      liveSpawnEligible: false,
+    },
+  );
+}
+
 function validateClaimShape(claims, expectation = {}) {
+  if (
+    claims.purpose === S2_B6_SCENARIO_EVIDENCE_ATTESTATION_PURPOSE
+    || expectation.purpose === S2_B6_SCENARIO_EVIDENCE_ATTESTATION_PURPOSE
+    || isScenarioEvidenceAttestation(claims)
+  ) {
+    return 'EVIDENCE_SIGNATURE_NOT_EXECUTION_CAPABILITY';
+  }
   if (claims.alg !== S2_OWNER_CAPABILITY_ALG) return 'UNSUPPORTED_ALGORITHM';
   if (claims.kind !== S2_OWNER_CAPABILITY_KIND) return 'WRONG_KIND';
   if (claims.repositoryId !== S2_OWNER_CAPABILITY_REPOSITORY_ID) return 'WRONG_REPOSITORY';
@@ -471,6 +500,9 @@ export function verifyS2Tier3OwnerCapabilityArtifact(token, expectation = {}, de
       'TRUST_ANCHOR_IN_EXPECTATION_FORBIDDEN',
     ]);
   }
+  if (isScenarioEvidenceAttestation(token) || isScenarioEvidenceAttestation(expectation)) {
+    return denyEvidenceSignatureAsExecutionCapability();
+  }
 
   const depsTrustDeny = rejectCallerTrustAnchorsInDeps(deps);
   if (depsTrustDeny) return depsTrustDeny;
@@ -503,6 +535,9 @@ export function verifyS2Tier3OwnerCapabilityArtifact(token, expectation = {}, de
     return deny(S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_MALFORMED, [parsed.reason]);
   }
   const claims = parsed.value;
+  if (isScenarioEvidenceAttestation(claims)) {
+    return denyEvidenceSignatureAsExecutionCapability();
+  }
   const keyOrder = claimKeyOrderForPurpose(claims.purpose);
   let canonical;
   try {
@@ -527,6 +562,8 @@ export function verifyS2Tier3OwnerCapabilityArtifact(token, expectation = {}, de
       EXCESSIVE_TTL: S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_EXCESSIVE_TTL,
       WRONG_VENUE: S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_WRONG_VENUE,
       LEGACY_WSL_PURPOSE_FOR_SIMIN: S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_LEGACY_WSL_PURPOSE_FOR_SIMIN,
+      EVIDENCE_SIGNATURE_NOT_EXECUTION_CAPABILITY:
+        S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_EVIDENCE_SIGNATURE_NOT_EXECUTION_CAPABILITY,
     };
     const decision = map[shapeErr] || S2_TIER3_OWNER_CAPABILITY_DECISIONS.DENY_MALFORMED;
     return deny(decision, [shapeErr]);
@@ -1104,13 +1141,16 @@ export function runS2Tier3OwnerCapabilityVerifierCli(argv = process.argv, deps =
 
 
 
-const B6_RULE02_ELIGIBILITY_NO = '**TECP_OPS_PILOT_001_S2_B6_LIVE_ELIGIBILITY = NO**';
-export const B6_CANONICAL_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_R9_PR355_FINAL_EVIDENCE_CONTRACT_COMPLETION_GOVERNANCE_20261203';
+const B6_RULE02_ELIGIBILITY_NO = '**TECP_OPS_PILOT_001_S2_B6_LIVE_ELIGIBILITY = NO / FALSE / NOT_ACTIVATED_BY_THIS_GOVERNANCE / GENUINE_LIVE_REQUIRES_SEPARATE_LIVE_PURPOSE_AUTHORIZATION_AFTER_INDEPENDENTLY_VERIFIED_READINESS**';
+export const B6_CANONICAL_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206';
+export const B6_CANONICAL_MAIN_SHA = '853d0132322bbad2b62f2f00ab0d5b82cf3c93b4';
 const B6_CANONICAL_GATE_PROGRAM_ID = 'TECP-OPS-PILOT-001-CONTROLLED-ONE-TO-FIVE-CURSOR';
 const B6_CANONICAL_REMEDIATION_CONTEXT = 'TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY';
 export const B6_GOVERNANCE_TEXT_EVALUATOR_AUTHORITATIVE = false;
 const EXPECTED_RULE01_GIT_BLOB = 'cb1b4b600c66b616af7f747f6bf107987a5a90a8';
 const EXPECTED_RULE01_SHA256 = '2b353abaf96d562198cbf62c4d100400b00e4768b75019c5f946625a44d87f88';
+export const EXPECTED_RULE02_GIT_BLOB = '5351b1cd48802d48964eb4c96011f1831fbe8c20';
+export const EXPECTED_RULE02_SHA256 = 'ff89dc51258d9873d99ec7ab8591fec5f8c4bc00097a6949a6c6145ef27ae54e';
 const B6_RULE02_ELIGIBILITY_YES = '**TECP_OPS_PILOT_001_S2_B6_LIVE_ELIGIBILITY = YES**';
 
 function b6Rule02Path() {
@@ -1119,6 +1159,25 @@ function b6Rule02Path() {
 
 function b6Rule01Path() {
   return resolve(dirname(VERIFIER_MODULE_PATH), '../../.cursor/rules/titangold-core-engineering-rules.mdc');
+}
+
+export function assertRule02ExactPins(bytes, expectedBlob = EXPECTED_RULE02_GIT_BLOB, expectedSha256 = EXPECTED_RULE02_SHA256) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 32) {
+    return Object.freeze({ ok: false, reasons: Object.freeze(['RULE02_UNREADABLE']), digest: null, blob: null });
+  }
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const header = Buffer.from(`blob ${bytes.length}\0`, 'utf8');
+  const blob = createHash('sha1').update(header).update(bytes).digest('hex');
+  const reasons = [];
+  if (digest !== expectedSha256) reasons.push('RULE02_DIGEST_MISMATCH');
+  if (blob !== expectedBlob) reasons.push('RULE02_BLOB_MISMATCH');
+  return Object.freeze({
+    ok: reasons.length === 0,
+    digest,
+    blob,
+    reasons: reasons.length ? Object.freeze(reasons) : undefined,
+    source: 'RULE02_EXACT_PIN_ASSERT',
+  });
 }
 
 export function assertRule01ExactPins(bytes, expectedBlob = EXPECTED_RULE01_GIT_BLOB, expectedSha256 = EXPECTED_RULE01_SHA256) {
@@ -1527,27 +1586,34 @@ export function readActualB6Rule02Governance() {
     return Object.freeze({ ok: false, reasons: Object.freeze(['RULE02_UNREADABLE']) });
   }
   const bytes = Buffer.from(ruleText, 'utf8');
-  const digest = createHash('sha256').update(bytes).digest('hex');
-  const header = Buffer.from(`blob ${bytes.length}\0`, 'utf8');
-  const blob = createHash('sha1').update(header).update(bytes).digest('hex');
+  const pinned = assertRule02ExactPins(bytes, EXPECTED_RULE02_GIT_BLOB, EXPECTED_RULE02_SHA256);
+  const digest = pinned.digest;
+  const blob = pinned.blob;
   const active = evaluateB6ActiveGovernanceText(ruleText);
   const fileYes = ruleText.includes(B6_RULE02_ELIGIBILITY_YES);
   const fileNo = ruleText.includes(B6_RULE02_ELIGIBILITY_NO);
   const constantOpen = OPS_PILOT_B6_LIVE_ELIGIBILITY === true;
-  const effectiveLiveEligibility = constantOpen === true && fileYes === true && fileNo === false;
+  const effectiveLiveEligibility = constantOpen === true && fileYes === true && fileNo === false
+    && pinned.ok === true
+    && active.ok === true;
+  const reasons = [];
+  if (!pinned.ok) reasons.push(...(pinned.reasons || ['RULE02_DIGEST_MISMATCH']));
+  if (active.ok !== true) {
+    reasons.push(...(active.reasons || ['GOVERNANCE_REVISION_NOT_IN_RULE02']));
+  }
   return Object.freeze({
-    ok: active.ok === true,
+    ok: reasons.length === 0,
     digest,
     blob,
     fileYes,
     fileNo,
     constantOpen,
     effectiveLiveEligibility,
-    governanceRevision: active.ok === true ? B6_CANONICAL_GOVERNANCE_REVISION : active.governanceRevision,
+    governanceRevision: reasons.length === 0 ? B6_CANONICAL_GOVERNANCE_REVISION : active.governanceRevision,
     gateProgramId: active.gateProgramId,
     remediationContext: active.remediationContext,
     source: 'CANONICAL_RULE02_FILE',
-    reasons: active.ok === true ? undefined : (active.reasons || Object.freeze(['GOVERNANCE_REVISION_NOT_IN_RULE02'])),
+    reasons: reasons.length ? Object.freeze(reasons) : undefined,
   });
 }
 
@@ -1743,6 +1809,9 @@ export function admitB6NonConsumingCapability(input = {}) {
     provenance: null,
   });
   if (!claims || typeof claims !== 'object') return fail('CLAIMS_REQUIRED');
+  if (claims.purpose === S2_B6_SCENARIO_EVIDENCE_ATTESTATION_PURPOSE || isScenarioEvidenceAttestation(claims)) {
+    return fail('EVIDENCE_SIGNATURE_NOT_EXECUTION_CAPABILITY');
+  }
   if (claims.purpose !== S2_OWNER_CAPABILITY_PURPOSE_B6) return fail('B6_PURPOSE_REQUIRED');
   if (claims.iss !== S2_OWNER_CAPABILITY_ISSUER_B6) return fail('B6_ISSUER_REQUIRED');
   const suitePath = normalizeB6ApprovedSuitePath(claims.suitePath);

@@ -11,6 +11,8 @@ import {
   createTestOnlyB6SessionFixture,
   getB6SessionIdentity,
   getB6SessionPlan,
+  getCommittedOperationalReplaySeedRecord,
+  retainCommittedOperationalReplaySeedRecord,
   invalidateB6AuthorizedLabSession,
   isB6SessionInFlight,
   isLiveB6AuthorizedLabSession,
@@ -38,6 +40,10 @@ const basePlan = () => ({
   suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
   venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
   attemptId: 'b6-offline-attempt-001',
+  scenarioId: 'P_BIND_RELEASE',
+  scenarioRole: 'P_BIND_RELEASE',
+  attemptRole: 'POSITIVE_BIND_RELEASE',
+  preExecutionReplayTargetRule: 'NOT_APPLICABLE',
   syntheticLabPrincipalId: 'synthetic-lab-principal-b6',
   taskScope: ['task-b6-1'],
   resourceScope: ['resource-b6-1'],
@@ -237,5 +243,101 @@ describe('b6AuthorizedLabSession security', () => {
     assert.equal(readB6TerminalEvidenceSnapshot(created.session), snap);
     assert.equal(captureB6TerminalEvidenceSnapshot(created.session), snap);
     assert.equal(readB6TerminalEvidenceSnapshot(created.session).attemptId, 'b6-terminal-snap');
+  });
+
+  it('frozen plan carries pre-execution scenario fields and private seed custody stays off the digest', () => {
+    const validated = plan();
+    const created = createNonAuthenticB6SessionSeam(validated.plan, { seamKey: 'frozen-fields' });
+    const frozen = getB6SessionPlan(created.session);
+    assert.equal(frozen.scenarioId, 'P_BIND_RELEASE');
+    assert.equal(frozen.scenarioRole, 'P_BIND_RELEASE');
+    assert.equal(frozen.attemptRole, 'POSITIVE_BIND_RELEASE');
+    assert.equal(frozen.preExecutionReplayTargetRule, 'NOT_APPLICABLE');
+    assert.equal(Object.prototype.hasOwnProperty.call(frozen, 'replayTargetPresentationCommitment'), false);
+    const digestBefore = validated.operationPlanSha256;
+    assert.equal(retainCommittedOperationalReplaySeedRecord(created.session, {
+      presentationId: 'seed-should-not-stick',
+      presentationIdCommitment: 'ab'.repeat(32),
+      committed: true,
+      operationPlanSha256: digestBefore,
+      attemptId: frozen.attemptId,
+      seedAction: 'COMMITTED_OPERATIONAL_REPLAY_SEED',
+    }).decision, 'DENY_WRONG_SCENARIO');
+    assert.equal(getB6SessionPlan(created.session).preExecutionReplayTargetRule, 'NOT_APPLICABLE');
+  });
+
+  it('R session admits seed then probe only after committed custody, and stop does not reactivate', () => {
+    const validated = validateB6OperationPlan({
+      ...basePlan(),
+      attemptId: 'b6-session-r',
+      scenarioId: 'R_REPLAY',
+      scenarioRole: 'R_REPLAY',
+      attemptRole: 'COMMITTED_OPERATIONAL_REPLAY',
+      preExecutionReplayTargetRule: 'PROBE_TARGETS_IMMEDIATELY_PRECEDING_IN_SESSION_SEED',
+      permittedOperations: [
+        'COMMITTED_OPERATIONAL_REPLAY_SEED',
+        'COMMITTED_OPERATIONAL_REPLAY_PROBE',
+      ],
+      allowedOrdering: [
+        'COMMITTED_OPERATIONAL_REPLAY_SEED',
+        'COMMITTED_OPERATIONAL_REPLAY_PROBE',
+      ],
+      maxOperationCount: 4,
+    });
+    assert.equal(validated.ok, true);
+    const created = createNonAuthenticB6SessionSeam(validated.plan, { seamKey: 'session-r' });
+    const seedRequest = {
+      action: 'COMMITTED_OPERATIONAL_REPLAY_SEED',
+      principalId: 'synthetic-lab-principal-b6',
+      taskId: 'task-b6-1',
+      resourceId: 'resource-b6-1',
+    };
+    assert.equal(admitB6SessionAction(created.session, {
+      ...seedRequest,
+      action: 'COMMITTED_OPERATIONAL_REPLAY_PROBE',
+    }).decision, 'DENY_ORDER_VIOLATION');
+    assert.equal(admitB6SessionAction(created.session, seedRequest).ok, true);
+    assert.equal(admitB6SessionAction(created.session, {
+      ...seedRequest,
+      action: 'COMMITTED_OPERATIONAL_REPLAY_PROBE',
+    }).decision, 'DENY_DEFAULT_FAIL_CLOSED');
+    const retained = retainCommittedOperationalReplaySeedRecord(created.session, {
+      presentationId: 'lab-private-preimage',
+      presentationIdCommitment: 'cd'.repeat(32),
+      presentationBindingCommitment: 'ef'.repeat(32),
+      presentationBinding: { action: 'COMMITTED_OPERATIONAL_REPLAY_SEED' },
+      committed: true,
+      operationPlanSha256: validated.operationPlanSha256,
+      attemptId: 'b6-session-r',
+      seedAction: 'COMMITTED_OPERATIONAL_REPLAY_SEED',
+    });
+    assert.equal(retained.decision, 'SEED_RETAINED');
+    const stored = getCommittedOperationalReplaySeedRecord(created.session);
+    assert.equal(stored.presentationId, 'lab-private-preimage');
+    assert.equal(stored.committed, true);
+    assert.equal(admitB6SessionAction(created.session, {
+      ...seedRequest,
+      action: 'COMMITTED_OPERATIONAL_REPLAY_PROBE',
+    }).ok, true);
+    const stopPlan = validateB6OperationPlan({
+      ...basePlan(),
+      attemptId: 'b6-session-stop',
+      scenarioId: 'S_STOP',
+      scenarioRole: 'S_STOP',
+      attemptRole: 'EMERGENCY_STOP',
+      permittedOperations: ['TRIGGER_EMERGENCY_STOP'],
+      allowedOrdering: ['TRIGGER_EMERGENCY_STOP'],
+      maxOperationCount: 1,
+    });
+    const stopped = createNonAuthenticB6SessionSeam(stopPlan.plan, { seamKey: 'session-stop' });
+    assert.equal(triggerB6SessionEmergencyStop(stopped.session), true);
+    assert.equal(isNonAuthenticB6SessionSeam(stopped.session), false);
+    assert.equal(admitB6SessionAction(stopped.session, {
+      action: 'TRIGGER_EMERGENCY_STOP',
+      principalId: 'synthetic-lab-principal-b6',
+      taskId: 'task-b6-1',
+      resourceId: 'resource-b6-1',
+    }).ok, false);
+    assert.equal(invalidateB6AuthorizedLabSession(stopped.session, 'REACTIVATE'), false);
   });
 });

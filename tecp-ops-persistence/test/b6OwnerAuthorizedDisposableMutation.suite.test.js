@@ -730,5 +730,515 @@ describe('PR355 independent execution binding negatives', () => {
     assert.equal(serialized.includes('"sqlProven":false'), true);
     assert.equal(serialized.includes('"acceptanceClass":"NOT_EXECUTED"'), true);
     assert.equal(serialized.includes('AUTHENTIC_LIVE_ACCEPTANCE'), false);
+    assert.equal(serialized.includes('"sqlAttemptCount":null'), true);
+    assert.equal(serialized.includes('"sqlAttemptCount":0'), false);
   });
 });
+
+describe('S2 B6 exact-16 offline M discriminators', () => {
+  const SCENARIOS = Object.freeze([
+    'P_BIND_RELEASE',
+    'R_REPLAY',
+    'B_ROLLBACK',
+    'S_STOP',
+    'S_REVOKE',
+  ]);
+
+  function sealSet(runtime, mutate) {
+    return SCENARIOS.map((scenarioId, index) => {
+      const input = {
+        programId: 'B6_OFFLINE_PROGRAM',
+        closeoutSetId: 'B6_OFFLINE_CLOSEOUT',
+        scenarioId,
+        attemptId: `ATTEMPT_${scenarioId}`,
+        sessionRef: `session-${scenarioId}-${index}`,
+        operationPlanSha256: `${index + 1}`.padStart(64, 'ab').slice(0, 64),
+        observationDigest: `${index + 3}`.padStart(64, 'cd').slice(0, 64),
+        authorityConsumptionSha256: `${index + 5}`.padStart(64, 'ef').slice(0, 64),
+        lifecycleTerminalReason: 'NOT_EXECUTED',
+      };
+      const sealed = runtime.sealScenarioEvidence(mutate ? mutate(input, scenarioId) : input);
+      assert.equal(sealed.ok, true, scenarioId);
+      assert.equal(sealed.record.authenticLiveAcceptance, false);
+      assert.equal(sealed.record.grantsAuthority, false);
+      assert.equal(sealed.record.attestationRole, 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION');
+      return sealed.record;
+    });
+  }
+
+  it('M04 M05 M06 missing SQL is not zero and contradictory counts fail closed', async () => {
+    const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
+    const missing = runtime.evaluateB6SqlCountObservation({});
+    assert.equal(missing.ok, false);
+    assert.equal(missing.decision, 'DENY_MISSING_SQL_COUNTS');
+    assert.equal(missing.sqlAttempted, null);
+    assert.equal(missing.sqlObservedSuccess, null);
+    const partial = runtime.evaluateB6SqlCountObservation({ sqlAttempted: 1 });
+    assert.equal(partial.ok, false);
+    assert.equal(partial.sqlObservedSuccess, null);
+    const observedZero = runtime.evaluateB6SqlCountObservation({ sqlAttempted: 0, sqlObservedSuccess: 0 });
+    assert.equal(observedZero.ok, true);
+    assert.equal(observedZero.sqlAttempted, 0);
+    assert.equal(observedZero.sqlObservedSuccess, 0);
+    const contradictory = runtime.evaluateB6SqlCountObservation({ sqlAttempted: 1, sqlObservedSuccess: 3 });
+    assert.equal(contradictory.ok, false);
+    assert.equal(contradictory.decision, 'DENY_CONTRADICTORY_SQL_COUNTS');
+    assert.equal(contradictory.sqlAttempted, null);
+  });
+
+  it('M07 M08 M09 M10 unknown and non-accepting outcomes do not fall through', async () => {
+    const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
+    const base = {
+      caseId: 'FAILURE_ROLLBACK_NO_UNAUTHORIZED_ROWS',
+      sqlAttempted: 1,
+      sqlObservedSuccess: 0,
+      passed: true,
+      negativeExecuted: true,
+    };
+    assert.equal(runtime.assessB6CaseOutcome({ ...base, transactionOutcome: 'NOT_A_REAL_OUTCOME' }).decision, 'DENY_UNKNOWN_OUTCOME');
+    assert.equal(runtime.assessB6CaseOutcome({ ...base, transactionOutcome: 'ROLLBACK_UNVERIFIED' }).ok, false);
+    assert.equal(runtime.assessB6CaseOutcome({ ...base, transactionOutcome: 'COMMIT_OUTCOME_UNCERTAIN' }).ok, false);
+    assert.equal(runtime.assessB6CaseOutcome({ ...base, transactionOutcome: 'RECONCILIATION_UNRESOLVED' }).ok, false);
+    const honestUnverified = runtime.assessB6CaseOutcome({
+      ...base,
+      passed: false,
+      transactionOutcome: 'ROLLBACK_UNVERIFIED',
+    });
+    assert.equal(honestUnverified.ok, true);
+    assert.equal(honestUnverified.authenticLiveAcceptance, false);
+    assert.equal(honestUnverified.scenarioVerified, false);
+  });
+
+  it('M20 M24 M25 M27 M29 M31 seal verify closeout stays offline and unlatched', async () => {
+    const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
+    assert.equal(OPS_PILOT_B6_LIVE_ELIGIBILITY, false);
+    assert.equal(runtime.B6_FUTURE_LIVE_DISCRIMINATORS.M14, 'FUTURE_LIVE');
+    assert.equal(runtime.B6_FUTURE_LIVE_DISCRIMINATORS.M15, 'FUTURE_LIVE');
+    assert.equal(runtime.B6_FUTURE_LIVE_DISCRIMINATORS.M16, 'FUTURE_LIVE');
+    const records = sealSet(runtime);
+    const tampered = { ...records[0], scenarioId: 'R_REPLAY' };
+    const tamper = runtime.verifyScenarioEvidence(tampered);
+    assert.equal(tamper.ok, false);
+    assert.equal(tamper.authenticLiveAcceptance, false);
+    const promoted = runtime.sealScenarioEvidence({
+      scenarioId: 'P_BIND_RELEASE',
+      attemptId: 'ATTEMPT_PROMOTED',
+      sessionRef: 'session-promoted',
+      operationPlanSha256: 'ab'.repeat(32),
+      authenticLiveAcceptance: true,
+    });
+    assert.equal(promoted.ok, false);
+    assert.equal(promoted.record, null);
+    const granted = runtime.sealScenarioEvidence({
+      scenarioId: 'S_REVOKE',
+      attemptId: 'ATTEMPT_GRANT',
+      sessionRef: 'session-grant',
+      operationPlanSha256: 'cd'.repeat(32),
+      grantsAuthority: true,
+    });
+    assert.equal(granted.ok, false);
+    assert.equal(granted.decision, 'DENY_GRANT');
+    const signed = runtime.sealScenarioEvidence({
+      scenarioId: 'S_STOP',
+      attemptId: 'ATTEMPT_SIGNED',
+      sessionRef: 'session-signed',
+      operationPlanSha256: 'ef'.repeat(32),
+      signature: 'FIXTURE_SHOULD_NOT_SIGN',
+    });
+    assert.equal(signed.ok, false);
+    assert.equal(signed.decision, 'DENY_TRUST_ANCHOR_UNAVAILABLE');
+    const incomplete = runtime.finalizeB6ProgramCloseout({ sealedRecords: [records[0]] });
+    assert.equal(incomplete.programStatus, 'INCOMPLETE');
+    assert.equal(incomplete.okStructural, false);
+    assert.equal(incomplete.authenticLiveAcceptance, false);
+    assert.equal(incomplete.scenarioVerified, false);
+    assert.equal(runtime.isAuthenticLiveB6Acceptance(incomplete), false);
+    const offline = runtime.finalizeB6ProgramCloseout({ sealedRecords: records });
+    assert.equal(offline.ok, true);
+    assert.equal(offline.programStatus, 'INCOMPLETE');
+    assert.equal(offline.decision, 'ALLOW_STRUCTURAL');
+    assert.equal(offline.okStructural, true);
+    assert.equal(offline.scenarioVerified, false);
+    assert.equal(offline.authenticLiveAcceptance, false);
+    assert.equal(offline.grantsAuthority, false);
+    assert.equal(runtime.isAuthenticLiveB6Acceptance(offline), false);
+    assert.equal(runtime.isAuthenticLiveB6Acceptance(records[0]), false);
+    assert.equal(runtime.isAuthenticLiveB6Acceptance(offline.aggregate), false);
+    const channel = runtime.projectB6DualChannelStatus({
+      okStructural: true,
+      scenarioVerified: true,
+      authenticLiveAcceptance: true,
+      decision: 'ALLOW_STRUCTURAL',
+    });
+    assert.equal(channel.ok, false);
+    assert.equal(channel.okStructural, true);
+    assert.equal(channel.scenarioVerified, false);
+    assert.equal(channel.authenticLiveAcceptance, false);
+    assert.equal(channel.grantsAuthority, false);
+  });
+
+  it('F03 AND proof rejects bind-only release-only and incomplete observations', async () => {
+    const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
+    const phase = {
+      attemptId: 'ATTEMPT_AND',
+      sessionRef: 'ab'.repeat(32),
+      operationPlanSha256: 'cd'.repeat(32),
+    };
+    const lifecycle = {
+      clientEndValidated: true,
+      stopValidated: true,
+      cleanupValidated: true,
+      terminalBindingRetained: true,
+      attemptId: phase.attemptId,
+      sessionRef: phase.sessionRef,
+      operationPlanSha256: phase.operationPlanSha256,
+    };
+    const surfaces = {
+      task: { present: true },
+      claim: { present: true },
+      lease: { present: true },
+      audit: { present: true },
+      evidence: { present: true },
+    };
+    function committed(caseId, overrides = {}) {
+      const row = {
+        caseId,
+        transactionOutcome: 'COMMITTED',
+        passed: true,
+        sqlAttempted: 2,
+        sqlObservedSuccess: 2,
+        attemptId: phase.attemptId,
+        sessionRef: phase.sessionRef,
+        operationPlanSha256: phase.operationPlanSha256,
+        ownedTransactionId: caseId === 'AUTHORIZED_BIND_COMMITTED' ? 'txn-bind' : 'txn-release',
+        fencingEpoch: 4,
+        observedLeaseVersion: caseId === 'AUTHORIZED_BIND_COMMITTED' ? 3 : 4,
+        privateObservations: surfaces,
+        ...overrides,
+      };
+      row.receipt = overrides.receipt === undefined ? {
+        action: row.caseId,
+        committed: true,
+        transactionOutcome: 'COMMITTED',
+        attemptId: row.attemptId,
+        sessionRef: row.sessionRef,
+        operationPlanSha256: row.operationPlanSha256,
+      } : overrides.receipt;
+      return row;
+    }
+    const bind = committed('AUTHORIZED_BIND_COMMITTED');
+    const release = committed('FRESH_CONTEXT_RELEASE');
+    const bindOnly = runtime.evaluateAuthenticBindReleaseProof({ ...phase, cases: [bind] }, lifecycle);
+    assert.equal(bindOnly.liveExecuted, false);
+    assert.equal(bindOnly.mandatoryComplete, false);
+    assert.ok(bindOnly.reasons.includes('BIND_ONLY'));
+    assert.equal(bindOnly.authenticLiveAcceptance, false);
+    const releaseOnly = runtime.evaluateAuthenticBindReleaseProof({ ...phase, cases: [release] }, lifecycle);
+    assert.equal(releaseOnly.liveExecuted, false);
+    assert.equal(releaseOnly.mandatoryComplete, false);
+    assert.ok(releaseOnly.reasons.includes('RELEASE_ONLY'));
+    const noReceipt = runtime.evaluateAuthenticBindReleaseProof({
+      ...phase,
+      cases: [committed('AUTHORIZED_BIND_COMMITTED', { receipt: null }), committed('FRESH_CONTEXT_RELEASE', { receipt: null })],
+    }, lifecycle);
+    assert.equal(noReceipt.liveExecuted, false);
+    assert.ok(noReceipt.reasons.includes('BOTH_CASE_IDS_WITHOUT_COMMITTED_RECEIPTS'));
+    const missing = runtime.evaluateAuthenticBindReleaseProof({
+      ...phase,
+      cases: [
+        committed('AUTHORIZED_BIND_COMMITTED', { sqlAttempted: undefined, sqlObservedSuccess: undefined }),
+        release,
+      ],
+    }, lifecycle);
+    assert.equal(missing.liveExecuted, false);
+    assert.equal(missing.sqlAttempted, null);
+    assert.ok(missing.reasons.includes('MISSING_SQL_COUNTS'));
+    const fabricated = runtime.evaluateAuthenticBindReleaseProof({
+      ...phase,
+      cases: [committed('AUTHORIZED_BIND_COMMITTED', { sqlAttempted: 0, sqlObservedSuccess: 0 }), release],
+    }, lifecycle);
+    assert.ok(fabricated.reasons.includes('FABRICATED_ZERO'));
+    const uncertain = runtime.evaluateAuthenticBindReleaseProof({
+      ...phase,
+      cases: [committed('AUTHORIZED_BIND_COMMITTED', { transactionOutcome: 'COMMIT_OUTCOME_UNCERTAIN' }), release],
+    }, lifecycle);
+    assert.ok(uncertain.reasons.includes('UNCERTAIN_COMMIT'));
+    const mismatched = runtime.evaluateAuthenticBindReleaseProof({
+      ...phase,
+      cases: [committed('AUTHORIZED_BIND_COMMITTED', { attemptId: 'OTHER_ATTEMPT' }), release],
+    }, lifecycle);
+    assert.ok(mismatched.reasons.includes('IDENTITY_MISMATCH'));
+    const incomplete = runtime.evaluateAuthenticBindReleaseProof(
+      { ...phase, cases: [bind, release] },
+      { ...lifecycle, clientEndValidated: false },
+    );
+    assert.ok(incomplete.reasons.includes('INCOMPLETE_MANDATORY_PROOF'));
+    const both = runtime.evaluateAuthenticBindReleaseProof({ ...phase, cases: [bind, release] }, lifecycle);
+    assert.equal(both.mandatoryComplete, true);
+    assert.equal(both.liveExecuted, false);
+    assert.ok(both.reasons.includes('MISSING_PRIVATE_PROVENANCE'));
+    assert.equal(both.authenticLiveAcceptance, false);
+    assert.equal(both.grantsAuthority, false);
+    const records = runtime.ownedFiveRoleCompleteCapabilityRecords();
+    const capable = runtime.assessB6GenuineProgramComplete(records);
+    assert.equal(capable.programStatus, 'INCOMPLETE');
+    assert.equal(capable.genuineProgramComplete, 'NOT_CAPABLE');
+    assert.equal(capable.genuineIndependentTrust, false);
+    assert.equal(capable.authenticLiveAcceptance, false);
+    assert.equal(capable.grantsAuthority, false);
+    const offlineCapable = runtime.finalizeB6ProgramCloseout({ sealedRecords: records });
+    assert.equal(offlineCapable.programStatus, 'INCOMPLETE');
+    assert.equal(offlineCapable.genuineProgramComplete, 'NOT_EXECUTED');
+    assert.equal(offlineCapable.programCompleteCapability, 'INCOMPLETE');
+    assert.equal(offlineCapable.genuineBranchReached, false);
+    assert.equal(offlineCapable.authenticLiveAcceptance, false);
+    assert.equal(offlineCapable.grantsAuthority, false);
+    const wrongDomain = runtime.verifyScenarioEvidence({ ...records[0], attestationRole: 'OTHER_DOMAIN' });
+    assert.equal(wrongDomain.decision, 'DENY_WRONG_DOMAIN');
+    const badSignature = runtime.verifyScenarioEvidence({ ...records[0], signature: 'A'.repeat(44) });
+    assert.equal(badSignature.decision, 'DENY_INVALID_SIGNATURE');
+    const callerKey = runtime.verifyScenarioEvidence({ ...records[0], publicKey: 'caller-supplied' });
+    assert.equal(callerKey.decision, 'DENY_WRONG_ANCHOR');
+    assert.equal(runtime.isAuthenticLiveB6Acceptance(records[0]), false);
+  });
+});
+
+describe('PR361 residual genuine COMPLETE branch', () => {
+  it('fails closed unprovisioned and does not accept caller or wrong-pin trust', async () => {
+    const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
+    const { generateKeyPairSync, sign, createHash, createPublicKey } = await import('node:crypto');
+    const { readFileSync } = await import('node:fs');
+    const source = readFileSync(new URL('../src/b6OwnerAuthorizedDisposableMutationRuntime.js', import.meta.url), 'utf8');
+    assert.equal(typeof runtime.createOwnerContextScenarioTrustProvider, 'undefined');
+    assert.equal(typeof runtime.bindOwnerContextScenarioTrustProvider, 'undefined');
+    assert.equal(typeof runtime.clearOwnerContextScenarioTrustProvider, 'undefined');
+    assert.equal(source.includes('generateKeyPairSync'), false);
+    assert.equal(source.includes('90fac60f0a83d58046f26252d7871e894c9019e9c5a3821520791bc1ded730cd'), false);
+    assert.equal(runtime.resolveOwnedScenarioEvidenceTrust().decision, 'DENY_TRUST_UNPROVISIONED');
+    assert.equal(runtime.resolveOwnedScenarioEvidenceTrust('S2_B6_SCENARIO_EVIDENCE_ATTESTATION', { path: '/tmp/caller' }).decision, 'DENY_CALLER_TRUST_MATERIAL');
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const spki = createHash('sha256').update(publicKey.export({ type: 'spki', format: 'der' })).digest('hex');
+    const kid = 'S2_B6_OWNER_PROVISIONED_TRUST_V1';
+    const positive = runtime.classifyScenarioAttestationInstallation({
+      ownerUid: 0,
+      symlink: false,
+      policy: { purpose: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION', kid, expectedSpkiSha256: spki },
+      spkiSha256: spki,
+    });
+    assert.equal(positive.decision, 'ALLOW_INSTALLED_TRUST');
+    assert.equal(positive.dormant, true);
+    assert.equal(positive.authoritative, false);
+    const wrongPin = runtime.classifyScenarioAttestationInstallation({
+      ownerUid: 0,
+      symlink: false,
+      policy: { purpose: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION', kid, expectedSpkiSha256: 'ab'.repeat(32) },
+      spkiSha256: spki,
+    });
+    assert.equal(wrongPin.decision, 'DENY_WRONG_ANCHOR');
+    const sha = (value) => createHash('sha256').update(value, 'utf8').digest('hex');
+    const roleObservationsInput = {
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      programId: 'B6_GENUINE_BRANCH_PROGRAM',
+      closeoutSetId: 'B6_GENUINE_BRANCH_CLOSEOUT',
+      scenarioId: 'P_BIND_RELEASE',
+      programRole: 'P',
+      attemptId: 'GENUINE_P_BIND_RELEASE',
+      sessionRefCommitment: sha('session-p'),
+      operationPlanSha256: sha('plan-p'),
+      canonicalMainSha: runtime.B6_APPROVED_CANONICAL_MAIN_SHA,
+      rule02Blob: runtime.B6_APPROVED_RULE02_BLOB,
+      rule02Digest: runtime.B6_APPROVED_RULE02_SHA256,
+      governanceRevision: runtime.B6_APPROVED_GOVERNANCE_REVISION,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      authorityConsumptionCommitment: sha('authority-p'),
+      lifecycleTerminalReason: 'LIFECYCLE_COMPLETE',
+      producerModule: 'authorityControlledOperationalDispatchBoundary',
+      observationSchemaVersion: 'S02_MATRIX_V1',
+      bindCommitted: true,
+      releaseCommitted: true,
+      bindTxnId: 'BIND_TXN_1',
+      releaseTxnId: 'RELEASE_TXN_2',
+      operationOrder: 'BIND_THEN_RELEASE',
+      identityExact: true,
+      fencingTokenObserved: true,
+      leaseVersionContinuity: true,
+      freshContextRelease: true,
+    };
+    const validatedObs = runtime.validateRoleObservations('P_BIND_RELEASE', roleObservationsInput);
+    assert.equal(validatedObs.ok, true);
+    const observationDigest = runtime.computeObservationDigest(validatedObs);
+    const body = {
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      programId: 'B6_GENUINE_BRANCH_PROGRAM',
+      scenarioId: 'P_BIND_RELEASE',
+      programRole: 'P',
+      attemptId: 'GENUINE_P_BIND_RELEASE',
+      sessionRefCommitment: sha('session-p'),
+      operationPlanSha256: sha('plan-p'),
+      closeoutSetId: 'B6_GENUINE_BRANCH_CLOSEOUT',
+      observationDigest,
+      presentationIdCommitment: sha('pres-p'),
+      presentationBindingCommitment: sha('binding-p'),
+      authorityConsumptionSha256: sha('authority-p'),
+      acceptanceClass: 'STRUCTURAL_CONTRACT_VALIDATION',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      lifecycleTerminalReason: 'LIFECYCLE_COMPLETE',
+      fixtureClass: 'OWNED_DOMAIN_ATTESTATION',
+      canonicalMainSha: runtime.B6_APPROVED_CANONICAL_MAIN_SHA,
+      rule02Blob: runtime.B6_APPROVED_RULE02_BLOB,
+      rule02Digest: runtime.B6_APPROVED_RULE02_SHA256,
+      governanceRevision: runtime.B6_APPROVED_GOVERNANCE_REVISION,
+    };
+    const canonical = runtime.canonicalScenarioSealText(body);
+    const signature = sign(null, Buffer.from(canonical, 'utf8'), privateKey).toString('base64');
+    const resigned = {
+      ...body,
+      contentSha256: sha(canonical),
+      signature,
+      signatureAlgorithm: 'ed25519',
+      signerKid: kid,
+      roleObservations: validatedObs.observations,
+    };
+    const verified = runtime.verifyScenarioEvidence(resigned);
+    assert.equal(verified.decision, 'DENY_TRUST_UNPROVISIONED');
+    const capable = runtime.assessB6GenuineProgramComplete([resigned]);
+    assert.equal(capable.programStatus, 'INCOMPLETE');
+    assert.equal(capable.genuineProgramComplete, 'NOT_CAPABLE');
+    assert.equal(capable.genuineIndependentTrust, false);
+    const incomplete = runtime.sealScenarioEvidence({
+      scenarioId: 'P_BIND_RELEASE',
+      attemptId: 'ATTEMPT_INCOMPLETE',
+      sessionRef: 'session-incomplete',
+      operationPlanSha256: 'ab'.repeat(32),
+    });
+    assert.equal(incomplete.decision, 'DENY_MISSING_OBSERVATIONS');
+    const transplanted = runtime.trustedAuthorityConsumptionSha256({
+      source: 'TRUSTED_ROUTE_PRODUCER',
+      scenarioId: 'P_BIND_RELEASE',
+      attemptId: 'ATTEMPT_P',
+      operationPlanSha256: 'ab'.repeat(32),
+      decision: 'DENY_SESSION',
+      presentationIdCommitment: sha('pres'),
+      transplanted: true,
+    });
+    assert.equal(transplanted, null);
+    const synthetic = runtime.ownedFiveRoleCompleteCapabilityRecords();
+    assert.equal(runtime.assessB6GenuineProgramComplete(synthetic).programStatus, 'INCOMPLETE');
+  });
+});
+
+
+describe('S01_PRIVATE_PRODUCER_DISCRIMINATORS_A_L', () => {
+  const runtimePath = '../src/b6OwnerAuthorizedDisposableMutationRuntime.js';
+
+  it('A: caller-shaped TRUSTED_ROUTE_PRODUCER never acquires genuine provenance', async () => {
+    const runtime = await import(runtimePath);
+    const label = runtime.trustedAuthorityConsumptionSha256({
+      source: 'TRUSTED_ROUTE_PRODUCER',
+      scenarioId: 'P_BIND_RELEASE',
+      attemptId: 'ATTEMPT_P',
+      operationPlanSha256: 'ab'.repeat(32),
+      decision: 'ALLOW',
+    });
+    assert.equal(label, null);
+  });
+
+  it('B: public receipt-shaped objects without WeakMap custody fail', async () => {
+    const runtime = await import(runtimePath);
+    assert.equal(runtime.trustedAuthorityConsumptionSha256({
+      kind: 'B6_PRIVATE_AUTHORITY_CONSUMPTION_RECEIPT',
+      source: 'AUTHORITY_CONSUMPTION_OWNER',
+    }), null);
+    assert.equal(runtime.peekOwnedAuthorityConsumptionCommitment({
+      kind: 'B6_PRIVATE_AUTHORITY_CONSUMPTION_RECEIPT',
+    }), null);
+  });
+
+  it('C: missing mandatory observation fields fail for semantic reason', async () => {
+    const runtime = await import(runtimePath);
+    const missing = runtime.validateRoleObservations('P_BIND_RELEASE', {
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      scenarioId: 'P_BIND_RELEASE',
+    });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.decision, 'DENY_MISSING_OBSERVATIONS');
+  });
+
+  it('D: contradictory observations fail even with recomputed digest shape', async () => {
+    const runtime = await import(runtimePath);
+    const bad = runtime.validateRoleObservations('P_BIND_RELEASE', {
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      programId: 'B6_OFFLINE_HARNESS_PROGRAM',
+      closeoutSetId: 'B6_OFFLINE_HARNESS_CLOSEOUT',
+      scenarioId: 'P_BIND_RELEASE',
+      programRole: 'P_BIND_RELEASE',
+      attemptId: 'ATTEMPT_P',
+      sessionRefCommitment: 'a'.repeat(64),
+      operationPlanSha256: 'b'.repeat(64),
+      canonicalMainSha: '853d0132322bbad2b62f2f00ab0d5b82cf3c93b4',
+      rule02Blob: '5351b1cd48802d48964eb4c96011f1831fbe8c20',
+      rule02Digest: 'ff89dc51258d9873d99ec7ab8591fec5f8c4bc00097a6949a6c6145ef27ae54e',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      authorityConsumptionCommitment: 'c'.repeat(64),
+      lifecycleTerminalReason: 'ALLOW',
+      producerModule: 'authorityControlledOperationalDispatchBoundary',
+      observationSchemaVersion: 'S02_MATRIX_V1',
+      bindCommitted: true,
+      releaseCommitted: true,
+      bindTxnId: 'SAME',
+      releaseTxnId: 'SAME',
+      operationOrder: 'BIND_THEN_RELEASE',
+      identityExact: true,
+      fencingTokenObserved: true,
+      leaseVersionContinuity: true,
+      freshContextRelease: true,
+    });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.decision, 'DENY_CONTRADICTORY_OBSERVATIONS');
+  });
+
+  it('E: wrong/synthetic authority commitments fail', async () => {
+    const runtime = await import(runtimePath);
+    assert.equal(runtime.issueOwnedAuthorityConsumptionReceipt({
+      source: 'AUTHORITY_CONSUMPTION_OWNER',
+      scenarioId: 'P_BIND_RELEASE',
+      attemptId: 'ATTEMPT_P',
+      operationPlanSha256: 'ab'.repeat(32),
+      sessionRefCommitment: 'cd'.repeat(32),
+      decision: 'ALLOW',
+      lifecyclePhase: 'OWNED_EXECUTION_COMPLETE',
+      synthetic: true,
+    }, { kind: 'B6_CONSUMED_PRIVATE_ROLE_OBSERVATION', consumed: true, authorityCommitment: 'ee'.repeat(32), scenarioId: 'P_BIND_RELEASE', attemptId: 'ATTEMPT_P', operationPlanSha256: 'ab'.repeat(32) }), null);
+  });
+
+  it('K: fixtures never establish genuine COMPLETE', async () => {
+    const runtime = await import(runtimePath);
+    const sealed = runtime.sealScenarioEvidence({
+      scenarioId: 'P_BIND_RELEASE',
+      attemptId: 'ATTEMPT_P',
+      sessionRef: 'session-p',
+      operationPlanSha256: 'ab'.repeat(32),
+      observationDigest: 'cd'.repeat(32),
+      authorityConsumptionSha256: 'ef'.repeat(32),
+      fixtureClass: 'FIXTURE_STRUCTURAL',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+    assert.equal(sealed.ok, true);
+    assert.equal(sealed.decision, 'ALLOW_FIXTURE_SEAL');
+    const verified = runtime.verifyScenarioEvidence(sealed.record);
+    assert.notEqual(verified.decision, 'ALLOW_INDEPENDENT_VERIFY');
+    assert.equal(verified.authenticLiveAcceptance, false);
+    const complete = runtime.assessB6GenuineProgramComplete([sealed.record]);
+    assert.notEqual(complete.programStatus, 'COMPLETE');
+  });
+});
+

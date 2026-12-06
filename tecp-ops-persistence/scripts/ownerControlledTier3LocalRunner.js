@@ -66,6 +66,7 @@ import {
   isAuthenticLiveB6Acceptance,
   projectTrustedLatchedAggregateEvidence,
   serializeTrustedLatchedAggregateEvidence,
+  verifyScenarioEvidence,
 } from '../src/b6OwnerAuthorizedDisposableMutationRuntime.js';
 import {
   applyDisposableOpsPilotSchemaBootstrap,
@@ -565,6 +566,101 @@ export function getRunnerImportSideEffectsReport() {
 }
 
 /** Explicit meta: clarifies report() is attestation, not measured telemetry. */
+/**
+ * SCENARIO sibling of retainTrustedB6RouteEvidence.
+ * Retains verified fixture seals. Never promotes them to authentic acceptance
+ * and never treats a seal as a grant. ok stays false.
+ */
+export function retainSealedScenarioEvidence(b6Route) {
+  const route = isPlainObject(b6Route) ? b6Route : {};
+  const offered = Array.isArray(route.sealedRecords)
+    ? route.sealedRecords
+    : (isPlainObject(route.scenarioEvidence) && Array.isArray(route.scenarioEvidence.sealedRecords)
+      ? route.scenarioEvidence.sealedRecords
+      : (isPlainObject(route.scenarioEvidence) && typeof route.scenarioEvidence.contentSha256 === 'string'
+        ? [route.scenarioEvidence]
+        : []));
+  const retained = [];
+  const rejectedReasons = [];
+  const verificationFlags = [];
+  for (const record of offered) {
+    const check = verifyScenarioEvidence(record);
+    if (
+      check.ok !== true
+      || check.grantsAuthority !== false
+      || check.authenticLiveAcceptance !== false
+      || check.record == null
+    ) {
+      rejectedReasons.push(check.decision || 'DENY_SEAL');
+      continue;
+    }
+    if (isAuthenticLiveB6Acceptance(record) === true || isAuthenticLiveB6Acceptance(check.record) === true) {
+      rejectedReasons.push('SEAL_IS_NOT_AUTHENTIC_LATCH');
+      continue;
+    }
+    // R07: unsigned structural seals may retain with scenarioVerified=false.
+    // Present/claimed verification requires complete re-verifiable signed material.
+    const retainedRecord = check.record;
+    const hasAnySignedField = (
+      retainedRecord.signature != null
+      || retainedRecord.signatureAlgorithm != null
+      || retainedRecord.signerKid != null
+    );
+    const hasCompleteSignedMaterial = (
+      typeof retainedRecord.signature === 'string'
+      && retainedRecord.signature.length >= 32
+      && retainedRecord.signatureAlgorithm === 'ed25519'
+      && typeof retainedRecord.signerKid === 'string'
+      && retainedRecord.signerKid.length > 0
+      && typeof retainedRecord.contentSha256 === 'string'
+      && /^[0-9a-f]{64}$/.test(retainedRecord.contentSha256)
+      && typeof retainedRecord.observationDigest === 'string'
+      && /^[0-9a-f]{64}$/.test(retainedRecord.observationDigest)
+      && typeof retainedRecord.authorityConsumptionSha256 === 'string'
+      && /^[0-9a-f]{64}$/.test(retainedRecord.authorityConsumptionSha256)
+      && typeof retainedRecord.scenarioId === 'string'
+      && retainedRecord.scenarioId.length > 0
+      && typeof retainedRecord.attemptId === 'string'
+      && retainedRecord.attemptId.length > 0
+      && typeof retainedRecord.operationPlanSha256 === 'string'
+      && /^[0-9a-f]{64}$/.test(retainedRecord.operationPlanSha256)
+      && typeof retainedRecord.sessionRefCommitment === 'string'
+      && /^[0-9a-f]{64}$/.test(retainedRecord.sessionRefCommitment)
+    );
+    if ((hasAnySignedField || check.scenarioVerified === true) && !hasCompleteSignedMaterial) {
+      rejectedReasons.push('DENY_SIGNATURE_RETENTION');
+      continue;
+    }
+    retained.push(retainedRecord);
+    verificationFlags.push(check.scenarioVerified === true && hasCompleteSignedMaterial === true);
+  }
+  const scenarioVerified = retained.length > 0
+    && rejectedReasons.length === 0
+    && verificationFlags.every((flag) => flag === true)
+    && retained.every((row) => (
+      typeof row.signature === 'string'
+      && row.signature.length >= 32
+      && row.signatureAlgorithm === 'ed25519'
+      && typeof row.signerKid === 'string'
+      && row.signerKid.length > 0
+    ));
+  return Object.freeze({
+    ok: false,
+    okStructural: retained.length > 0,
+    scenarioVerified,
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    programStatus: 'INCOMPLETE',
+    scenarioBudget: 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
+    acceptanceClass: 'STRUCTURAL_CONTRACT_VALIDATION',
+    acceptanceChannel: 'SCENARIO',
+    testOnlyAcceptance: false,
+    productionAcceptance: false,
+    sealedRecords: Object.freeze(retained),
+    rejectedReasons: Object.freeze(rejectedReasons),
+  });
+}
+
 export function getRunnerImportSideEffectsAttestationMeta() {
   return Object.freeze({
     kind: 'IMPORT_TIME_STATIC_ATTESTATION_NOT_MEASURED_RUNTIME_EVIDENCE',
@@ -784,12 +880,18 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
       verifiedCapability: preStartAuth.capabilityVerified,
     });
     const retained = retainTrustedB6RouteEvidence(b6Route, expectedCurrentExecutionBinding);
+    const scenarioRetained = retainSealedScenarioEvidence(b6Route);
     return {
       ok: b6Route.ok === true,
       allowed: b6Route.ok === true,
       decision: b6Route.decision,
       reasons: b6Route.reasons || [],
       authenticLiveAcceptance: retained.authenticLiveAcceptance === true,
+      okStructural: scenarioRetained.okStructural === true,
+      scenarioVerified: scenarioRetained.scenarioVerified === true,
+      scenarioEvidence: scenarioRetained,
+      grantsAuthority: false,
+      programStatus: 'INCOMPLETE',
       acceptanceClass: retained.acceptanceClass,
       sanitized: retained.sanitized,
       attemptId: retained.attemptId,

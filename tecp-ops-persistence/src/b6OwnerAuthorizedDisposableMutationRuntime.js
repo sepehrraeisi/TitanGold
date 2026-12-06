@@ -4,7 +4,8 @@
  * The suite file is a consumer. Live eligibility stays closed here.
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto';
+import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { OPS_PILOT_B6_LIVE_ELIGIBILITY, isB6HarnessInvocationContext } from './disposableOpsPilotDbHarness.js';
 import {
@@ -38,6 +39,88 @@ export const B6_REAL_SQL_PROVEN = false;
 export const AUTHENTIC_LIVE_AGGREGATE_PASS_OBSERVED = false;
 export const B6_SQL_CASE_ACCEPTANCE = 'SQL_CASE_ACCEPTANCE';
 export const B6_LIFECYCLE_ACCEPTANCE = 'LIFECYCLE_ACCEPTANCE';
+export const S2_B6_SCENARIO_EVIDENCE_ATTESTATION = 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION';
+export const B6_SCENARIO_EVIDENCE_SCHEMA_VERSION = 'B6_SCENARIO_EVIDENCE_V1';
+export const B6_FUTURE_LIVE_DISCRIMINATORS = Object.freeze({
+  M14: 'FUTURE_LIVE',
+  M15: 'FUTURE_LIVE',
+  M16: 'FUTURE_LIVE',
+});
+
+const B6_REQUIRED_CLOSEOUT_SCENARIOS = Object.freeze([
+  'P_BIND_RELEASE',
+  'R_REPLAY',
+  'B_ROLLBACK',
+  'S_STOP',
+  'S_REVOKE',
+]);
+
+const PROGRAM_ROLE_BY_SCENARIO = Object.freeze({
+  P_BIND_RELEASE: 'P',
+  R_REPLAY: 'R',
+  B_ROLLBACK: 'B',
+  S_STOP: 'S_STOP',
+  S_REVOKE: 'S_REVOKE',
+});
+
+const FIXTURE_GOVERNANCE_PINS = Object.freeze({
+  canonicalMainSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  rule02Blob: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+  rule02Digest: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+  governanceRevision: 'FIXTURE_STRUCTURAL_NOT_A_GRANT',
+});
+
+const SEAL_BODY_KEYS = Object.freeze([
+  'acceptanceClass',
+  'attestationRole',
+  'attemptId',
+  'authenticLiveAcceptance',
+  'authorityConsumptionSha256',
+  'canonicalMainSha',
+  'closeoutSetId',
+  'fixtureClass',
+  'governanceRevision',
+  'grantsAuthority',
+  'lifecycleTerminalReason',
+  'observationDigest',
+  'operationPlanSha256',
+  'presentationBindingCommitment',
+  'presentationIdCommitment',
+  'programId',
+  'programRole',
+  'rule02Blob',
+  'rule02Digest',
+  'scenarioId',
+  'schemaVersion',
+  'sessionRefCommitment',
+]);
+
+const KNOWN_TRANSACTION_OUTCOMES = new Set([
+  'NOT_A_MUTATION',
+  'PLAN_BOUND',
+  'NOT_EXECUTED',
+  'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
+  'CONSUMED',
+  'COMMITTED',
+  'OBSERVED',
+  'REPLAY_DENIED',
+  'ROLLBACK_OBSERVED',
+  'ROLLBACK_UNVERIFIED',
+  'COMMIT_OUTCOME_UNCERTAIN',
+  'RECONCILIATION_UNRESOLVED',
+  'STOPPED',
+  'SESSION_INVALIDATED',
+  'SESSION_NOT_LIVE',
+  'ORDER_VIOLATION',
+]);
+
+const NON_ACCEPTING_OUTCOMES = new Set([
+  'ROLLBACK_UNVERIFIED',
+  'COMMIT_OUTCOME_UNCERTAIN',
+  'RECONCILIATION_UNRESOLVED',
+  'SESSION_NOT_LIVE',
+  'ORDER_VIOLATION',
+]);
 
 const REQUIRED_SQL_CASES = Object.freeze([
   'GENUINE_OWNER_AUTHORIZED_SESSION_PROVENANCE',
@@ -265,9 +348,27 @@ function honestNegativeObservation(caseId, evidence, authorization) {
 }
 
 function countedSql(source) {
-  const sqlAttempted = Number.isSafeInteger(source?.sqlAttempted) ? source.sqlAttempted : 0;
-  const sqlObservedSuccess = Number.isSafeInteger(source?.sqlObservedSuccess) ? source.sqlObservedSuccess : 0;
+  if (!source || typeof source !== 'object') return null;
+  if (!Object.prototype.hasOwnProperty.call(source, 'sqlAttempted')) return null;
+  if (!Object.prototype.hasOwnProperty.call(source, 'sqlObservedSuccess')) return null;
+  const sqlAttempted = source.sqlAttempted;
+  const sqlObservedSuccess = source.sqlObservedSuccess;
+  if (!Number.isSafeInteger(sqlAttempted) || !Number.isSafeInteger(sqlObservedSuccess)) return null;
+  if (sqlAttempted < 0 || sqlObservedSuccess < 0 || sqlObservedSuccess > sqlAttempted) return null;
   return { sqlAttempted, sqlObservedSuccess };
+}
+
+function independentOperationReceipt(action, evidence) {
+  const receipt = Object.freeze({
+    kind: 'B6_INDEPENDENT_OPERATION_RECEIPT',
+    action,
+    attemptId: evidence.attemptId,
+    sessionRef: evidence.sessionRef,
+    operationPlanSha256: evidence.operationPlanSha256,
+    producer: 'BOUNDARY_OR_LIFECYCLE',
+  });
+  rememberProducer(receipt);
+  return receipt;
 }
 
 async function caseOuterConsumption(ctx) {
@@ -279,6 +380,7 @@ async function caseOuterConsumption(ctx) {
   const evidence = sessionEvidence(ctx);
   if (!evidence) return { ok: false, reason: 'PRODUCER_BINDING' };
   const sql = countedSql(observed);
+  if (!sql) return { ok: false, reason: 'SQL_COUNTS_MISSING_OR_CONTRADICTORY' };
   const observation = sealSqlObservation('OUTER_CONSUMPTION_COUNT', {
     attemptId: evidence.attemptId,
     sessionRef: evidence.sessionRef,
@@ -345,7 +447,13 @@ async function caseBind(ctx) {
     fencingEpochPresent,
     observedVersionPresent,
   });
-  return { ok: true, caseId: 'AUTHORIZED_BIND_COMMITTED', observation, bound };
+  return {
+    ok: true,
+    caseId: 'AUTHORIZED_BIND_COMMITTED',
+    observation,
+    bound,
+    receipt: independentOperationReceipt('AUTHORIZED_BIND_COMMITTED', evidence),
+  };
 }
 
 async function caseRelease(ctx) {
@@ -392,7 +500,12 @@ async function caseRelease(ctx) {
     fencingEpochPresent,
     observedVersionPresent,
   });
-  return { ok: true, caseId: 'FRESH_CONTEXT_RELEASE', observation };
+  return {
+    ok: true,
+    caseId: 'FRESH_CONTEXT_RELEASE',
+    observation,
+    receipt: independentOperationReceipt('FRESH_CONTEXT_RELEASE', evidence),
+  };
 }
 
 async function caseFencing(ctx) {
@@ -434,12 +547,14 @@ async function caseFencing(ctx) {
   ) {
     return { ok: false, reason: 'FENCING_IS_NOT_EXPECTED_VERSION' };
   }
+  const fencingSql = countedSql(observed);
+  if (!fencingSql) return { ok: false, reason: 'SQL_COUNTS_MISSING_OR_CONTRADICTORY' };
   const observation = sealSqlObservation('LEASE_FENCING_OWNERSHIP', {
     attemptId: evidence.attemptId,
     sessionRef: evidence.sessionRef,
     operationPlanSha256: evidence.operationPlanSha256,
-    sqlAttempted: Number.isSafeInteger(observed.sqlAttempted) ? observed.sqlAttempted : 0,
-    sqlObservedSuccess: Number.isSafeInteger(observed.sqlObservedSuccess) ? observed.sqlObservedSuccess : 0,
+    sqlAttempted: fencingSql.sqlAttempted,
+    sqlObservedSuccess: fencingSql.sqlObservedSuccess,
     transactionOutcome: 'OBSERVED',
     unauthorizedRowCount: 0,
     leaseIdPresent: true,
@@ -456,12 +571,19 @@ async function caseReplay(ctx) {
   if (!observed) return { ok: false, reason: 'REPLAY_PRODUCER_MISSING' };
   const evidence = sessionEvidence(ctx);
   if (!evidence) return { ok: false, reason: 'REPLAY' };
-  if (
-    observed.replayDenied !== true
-    || observed.executed !== true
-    || observed.authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
-    || observed.testOnly === true
-  ) {
+  const registryReplay = observed.durable === true
+    && observed.testOnly !== true
+    && observed.replayDenied === true
+    && observed.executed === true
+    && observed.orderViolation !== true
+    && observed.sessionNotLive !== true
+    && observed.authorization !== 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
+    && (
+      observed.registryDecision === 'DENY_REPLAY'
+      || observed.registryDecision === 'JTI_REPLAY'
+      || observed.registryDecision === 'JTI_UNIQUE_CONFLICT'
+    );
+  if (!registryReplay) {
     const authorization = observed.authorization === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
       ? 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED'
       : 'NOT_EXECUTED';
@@ -472,12 +594,14 @@ async function caseReplay(ctx) {
       honestNonExecution: true,
     };
   }
+  const replaySql = countedSql(observed);
+  if (!replaySql) return { ok: false, reason: 'SQL_COUNTS_MISSING_OR_CONTRADICTORY' };
   const observation = sealSqlObservation('COMMITTED_OPERATIONAL_REPLAY_DENIAL', {
     attemptId: evidence.attemptId,
     sessionRef: evidence.sessionRef,
     operationPlanSha256: evidence.operationPlanSha256,
-    sqlAttempted: Number.isSafeInteger(observed.sqlAttempted) ? observed.sqlAttempted : 0,
-    sqlObservedSuccess: 0,
+    sqlAttempted: replaySql.sqlAttempted,
+    sqlObservedSuccess: replaySql.sqlObservedSuccess,
     transactionOutcome: 'REPLAY_DENIED',
     unauthorizedRowCount: 0,
     leaseIdPresent: false,
@@ -513,12 +637,14 @@ async function caseAtomic(ctx) {
   if (observed.auditOk !== true || observed.evidenceOk !== true || observed.taskOk !== true || observed.leaseOk !== true) {
     return { ok: false, reason: 'ATOMICITY' };
   }
+  const atomicSql = countedSql(observed);
+  if (!atomicSql) return { ok: false, reason: 'SQL_COUNTS_MISSING_OR_CONTRADICTORY' };
   const observation = sealSqlObservation('ATOMIC_TASK_CLAIM_LEASE_AUDIT_EVIDENCE', {
     attemptId: evidence.attemptId,
     sessionRef: evidence.sessionRef,
     operationPlanSha256: evidence.operationPlanSha256,
-    sqlAttempted: Number.isSafeInteger(observed.sqlAttempted) ? observed.sqlAttempted : 0,
-    sqlObservedSuccess: Number.isSafeInteger(observed.sqlObservedSuccess) ? observed.sqlObservedSuccess : 0,
+    sqlAttempted: atomicSql.sqlAttempted,
+    sqlObservedSuccess: atomicSql.sqlObservedSuccess,
     transactionOutcome: 'COMMITTED',
     unauthorizedRowCount: 0,
     leaseIdPresent: true,
@@ -552,12 +678,17 @@ async function caseRollback(ctx) {
     };
   }
   if (observed.unauthorizedRowCount !== 0) return { ok: false, reason: 'ROWS' };
+  if (observed.transactionOutcome !== 'ROLLBACK_OBSERVED') {
+    return { ok: false, reason: 'UNKNOWN_OR_UNVERIFIED_ROLLBACK' };
+  }
+  const rollbackSql = countedSql(observed);
+  if (!rollbackSql) return { ok: false, reason: 'SQL_COUNTS_MISSING_OR_CONTRADICTORY' };
   const observation = sealSqlObservation('FAILURE_ROLLBACK_NO_UNAUTHORIZED_ROWS', {
     attemptId: evidence.attemptId,
     sessionRef: evidence.sessionRef,
     operationPlanSha256: evidence.operationPlanSha256,
-    sqlAttempted: Number.isSafeInteger(observed.sqlAttempted) ? observed.sqlAttempted : 0,
-    sqlObservedSuccess: 0,
+    sqlAttempted: rollbackSql.sqlAttempted,
+    sqlObservedSuccess: rollbackSql.sqlObservedSuccess,
     transactionOutcome: 'ROLLBACK_OBSERVED',
     unauthorizedRowCount: 0,
     leaseIdPresent: false,
@@ -754,7 +885,7 @@ export async function executeB6PositiveSqlProof(input = {}) {
     if (!outcome?.ok || outcome.observation?.producer !== 'BOUNDARY_OR_LIFECYCLE') {
       return deny('DENY_SQL_OBSERVATIONS', [caseId, outcome?.reason || 'OBSERVATION_NOT_DERIVED']);
     }
-    cases.push(Object.freeze({
+    const caseRow = {
       ...outcome.observation.record,
       caseId,
       acceptanceKind: B6_SQL_CASE_ACCEPTANCE,
@@ -765,7 +896,9 @@ export async function executeB6PositiveSqlProof(input = {}) {
       testOnly: false,
       cloned: false,
       forged: false,
-    }));
+    };
+    if (outcome.receipt) caseRow.receipt = outcome.receipt;
+    cases.push(Object.freeze(caseRow));
   }
   const identity = getB6SessionIdentity(input.session);
   const plan = getB6SessionPlan(input.session);
@@ -817,8 +950,12 @@ function caseCountsTruthful(entry) {
   if (!Number.isSafeInteger(attempted) || attempted < 0) return false;
   if (!Number.isSafeInteger(success) || success < 0 || success > attempted) return false;
   const outcome = entry.transactionOutcome;
+  if (typeof outcome !== 'string' || !KNOWN_TRANSACTION_OUTCOMES.has(outcome)) return false;
   if (outcome === 'NOT_EXECUTED' || outcome === 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED') {
     return attempted === 0 && success === 0 && entry.passed !== true && entry.negativeExecuted === false;
+  }
+  if (NON_ACCEPTING_OUTCOMES.has(outcome)) {
+    return entry.passed !== true;
   }
   if (
     (entry.caseId === 'AUTHORIZED_BIND_COMMITTED' || entry.caseId === 'FRESH_CONTEXT_RELEASE')
@@ -833,6 +970,7 @@ function requiredSqlCasesPresent(sqlPhase) {
   const cases = Array.isArray(sqlPhase?.cases) ? sqlPhase.cases : null;
   if (!cases || cases.length !== REQUIRED_SQL_CASES.length) return false;
   const seen = new Set();
+  const seenReceipts = new Set();
   for (const entry of cases) {
     if (!entry || typeof entry !== 'object' || typeof entry.caseId !== 'string') return false;
     if (seen.has(entry.caseId) || !REQUIRED_SQL_CASES.includes(entry.caseId)) return false;
@@ -848,6 +986,9 @@ function requiredSqlCasesPresent(sqlPhase) {
     const receipt = entry.receipt;
     if (receipt != null) {
       if (typeof receipt !== 'object') return false;
+      if (seenReceipts.has(receipt)) return false;
+      seenReceipts.add(receipt);
+      if (receipt.action != null && receipt.action !== entry.caseId) return false;
       if (receipt.cloned === true || receipt.testOnly === true || receipt.forged === true) return false;
       if (receipt.producer != null && receipt.producer !== 'BOUNDARY_OR_LIFECYCLE') return false;
       if (receipt.attemptId !== sqlPhase.attemptId) return false;
@@ -904,32 +1045,174 @@ function scenarioBudgetClass(sqlPhase) {
 }
 
 
-function deriveAuthenticLiveProofFlags(sqlPhase, lifecycle) {
-  const budget = scenarioBudgetClass(sqlPhase);
-  if (!requiredSqlCasesPresent(sqlPhase) || budget !== 'VERIFIED_WITHIN_AUTHORIZED_SCENARIO') {
-    return Object.freeze({ liveExecuted: false, sqlProven: false });
+function integerAtLeastOne(value) {
+  return Number.isSafeInteger(value) && value >= 1;
+}
+
+function committedReceipt(entry) {
+  const receipt = entry && entry.receipt;
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return false;
+  if (receipt.callerSupplied === true || receipt.testOnly === true || receipt.forged === true) return false;
+  return receipt.action === entry.caseId
+    && receipt.committed === true
+    && receipt.transactionOutcome === 'COMMITTED'
+    && receipt.attemptId === entry.attemptId
+    && receipt.sessionRef === entry.sessionRef
+    && receipt.operationPlanSha256 === entry.operationPlanSha256;
+}
+
+function privateSurfacesPresent(entry) {
+  const observed = entry && entry.privateObservations;
+  if (!observed || typeof observed !== 'object' || observed.callerSupplied === true) return false;
+  return ['task', 'claim', 'lease', 'audit', 'evidence'].every((key) => {
+    const row = observed[key];
+    return row && typeof row === 'object' && row.present === true && row.callerSupplied !== true;
+  });
+}
+
+function semanticBindReleaseProof(sqlPhase, lifecycle) {
+  const reasons = [];
+  const cases = Array.isArray(sqlPhase?.cases) ? sqlPhase.cases : [];
+  const bindRows = cases.filter((entry) => entry && entry.caseId === 'AUTHORIZED_BIND_COMMITTED');
+  const releaseRows = cases.filter((entry) => entry && entry.caseId === 'FRESH_CONTEXT_RELEASE');
+  if (bindRows.length > 1 || releaseRows.length > 1) {
+    return { reasons: ['DUPLICATE_OBSERVATION'], mandatoryComplete: false, sqlProven: false, sqlAttempted: null, sqlObservedSuccess: null };
   }
-  const cases = Array.isArray(sqlPhase.cases) ? sqlPhase.cases : [];
-  let sqlProven = cases.length > 0;
-  for (const entry of cases) {
-    if (!caseCountsTruthful(entry)) {
-      sqlProven = false;
-      break;
+  if (bindRows.length === 1 && releaseRows.length === 0) {
+    return { reasons: ['BIND_ONLY'], mandatoryComplete: false, sqlProven: false, sqlAttempted: null, sqlObservedSuccess: null };
+  }
+  if (releaseRows.length === 1 && bindRows.length === 0) {
+    return { reasons: ['RELEASE_ONLY'], mandatoryComplete: false, sqlProven: false, sqlAttempted: null, sqlObservedSuccess: null };
+  }
+  if (bindRows.length !== 1 || releaseRows.length !== 1) {
+    return { reasons: ['MISSING_MANDATORY_COMMITTED_OUTCOMES'], mandatoryComplete: false, sqlProven: false, sqlAttempted: null, sqlObservedSuccess: null };
+  }
+  const bind = bindRows[0];
+  const release = releaseRows[0];
+  const bindIndex = cases.indexOf(bind);
+  const releaseIndex = cases.indexOf(release);
+  if (!committedReceipt(bind) || !committedReceipt(release)) {
+    reasons.push('BOTH_CASE_IDS_WITHOUT_COMMITTED_RECEIPTS');
+  }
+  for (const entry of [bind, release]) {
+    if (typeof entry.transactionOutcome !== 'string' || !KNOWN_TRANSACTION_OUTCOMES.has(entry.transactionOutcome)) {
+      reasons.push('UNKNOWN_OUTCOME');
+    } else if (entry.transactionOutcome === 'COMMIT_OUTCOME_UNCERTAIN') {
+      reasons.push('UNCERTAIN_COMMIT');
+    } else if (entry.transactionOutcome !== 'COMMITTED') {
+      reasons.push('NON_COMMITTED_OUTCOME');
     }
   }
-  const liveExecuted = lifecycle.clientEndValidated === true
-    && lifecycle.stopValidated === true
-    && lifecycle.cleanupValidated === true
-    && sqlProven === true
-    && cases.some((entry) => entry
-      && (entry.caseId === 'AUTHORIZED_BIND_COMMITTED' || entry.caseId === 'FRESH_CONTEXT_RELEASE')
-      && entry.transactionOutcome === 'COMMITTED'
-      && entry.passed === true
-      && Number.isSafeInteger(entry.sqlAttempted)
-      && entry.sqlAttempted >= 1
-      && Number.isSafeInteger(entry.sqlObservedSuccess)
-      && entry.sqlObservedSuccess >= 1);
-  return Object.freeze({ liveExecuted: liveExecuted === true, sqlProven: sqlProven === true });
+  let sqlAttempted = null;
+  let sqlObservedSuccess = null;
+  for (const entry of [bind, release]) {
+    const counts = countedSql(entry);
+    if (!counts) {
+      reasons.push(Number.isSafeInteger(entry.sqlAttempted) && Number.isSafeInteger(entry.sqlObservedSuccess)
+        ? 'CONTRADICTORY_SQL_COUNTS'
+        : 'MISSING_SQL_COUNTS');
+      continue;
+    }
+    if (entry.transactionOutcome === 'COMMITTED' && (counts.sqlAttempted === 0 || counts.sqlObservedSuccess === 0)) {
+      reasons.push('FABRICATED_ZERO');
+    }
+    sqlAttempted = counts.sqlAttempted;
+    sqlObservedSuccess = counts.sqlObservedSuccess;
+  }
+  if (bindIndex > releaseIndex) reasons.push('ORDER_VIOLATION');
+  if (typeof bind.ownedTransactionId !== 'string' || bind.ownedTransactionId.length === 0
+    || typeof release.ownedTransactionId !== 'string' || release.ownedTransactionId.length === 0) {
+    reasons.push('MISSING_OWNED_TRANSACTION');
+  } else if (bind.ownedTransactionId === release.ownedTransactionId) {
+    reasons.push('SHARED_TRANSACTION');
+  }
+  const phaseAttempt = sqlPhase && sqlPhase.attemptId;
+  const phaseSession = sqlPhase && sqlPhase.sessionRef;
+  const phasePlan = sqlPhase && sqlPhase.operationPlanSha256;
+  for (const entry of [bind, release]) {
+    if (entry.attemptId !== phaseAttempt || entry.sessionRef !== phaseSession || entry.operationPlanSha256 !== phasePlan) {
+      reasons.push('IDENTITY_MISMATCH');
+    }
+  }
+  if (!integerAtLeastOne(bind.fencingEpoch) || !integerAtLeastOne(release.fencingEpoch)
+    || !integerAtLeastOne(bind.observedLeaseVersion) || !integerAtLeastOne(release.observedLeaseVersion)
+    || bind.fencingEpoch !== release.fencingEpoch
+    || release.observedLeaseVersion !== bind.observedLeaseVersion + 1) {
+    reasons.push('FENCING_OR_LEASE_DISCONTINUITY');
+  }
+  if (!privateSurfacesPresent(bind) || !privateSurfacesPresent(release)) {
+    reasons.push('MISSING_PRIVATE_OBSERVATIONS');
+  }
+  if (!lifecycle
+    || lifecycle.clientEndValidated !== true
+    || lifecycle.stopValidated !== true
+    || lifecycle.cleanupValidated !== true) {
+    reasons.push('INCOMPLETE_MANDATORY_PROOF');
+  } else if (lifecycle.terminalBindingRetained !== true
+    || lifecycle.attemptId !== phaseAttempt
+    || lifecycle.sessionRef !== phaseSession
+    || lifecycle.operationPlanSha256 !== phasePlan) {
+    reasons.push('INVALID_TERMINAL_BINDING');
+  }
+  if (bind.passed !== true || release.passed !== true) reasons.push('INCOMPLETE_MANDATORY_PROOF');
+  const unique = Object.freeze([...new Set(reasons)]);
+  const sqlProven = unique.includes('MISSING_SQL_COUNTS') !== true
+    && unique.includes('CONTRADICTORY_SQL_COUNTS') !== true
+    && unique.includes('FABRICATED_ZERO') !== true
+    && sqlAttempted != null;
+  return {
+    reasons: unique,
+    mandatoryComplete: unique.length === 0,
+    sqlProven,
+    sqlAttempted: unique.includes('MISSING_SQL_COUNTS') ? null : sqlAttempted,
+    sqlObservedSuccess: unique.includes('MISSING_SQL_COUNTS') ? null : sqlObservedSuccess,
+  };
+}
+
+function deriveAuthenticLiveProofFlags(sqlPhase, lifecycle) {
+  const budget = scenarioBudgetClass(sqlPhase);
+  const semantic = semanticBindReleaseProof(sqlPhase, lifecycle);
+  if (!requiredSqlCasesPresent(sqlPhase) || budget !== 'VERIFIED_WITHIN_AUTHORIZED_SCENARIO') {
+    return Object.freeze({
+      liveExecuted: false,
+      sqlProven: false,
+      mandatoryComplete: false,
+      reasons: Object.freeze(['SCENARIO_BUDGET_OR_CASES', ...semantic.reasons]),
+    });
+  }
+  const provenance = producerLatch.has(sqlPhase) === true
+    && producerLatch.has(lifecycle) === true
+    && samePrivateBinding(sqlPhase, lifecycle) === true;
+  const reasons = [...semantic.reasons];
+  if (!provenance) reasons.push('MISSING_PRIVATE_PROVENANCE');
+  const liveExecuted = semantic.mandatoryComplete === true && provenance === true;
+  return Object.freeze({
+    liveExecuted,
+    sqlProven: semantic.sqlProven === true,
+    mandatoryComplete: liveExecuted,
+    reasons: Object.freeze(reasons),
+  });
+}
+
+export function evaluateAuthenticBindReleaseProof(sqlPhase, lifecycle) {
+  const semantic = semanticBindReleaseProof(sqlPhase, lifecycle);
+  const provenance = sqlPhase && lifecycle
+    && producerLatch.has(sqlPhase) === true
+    && producerLatch.has(lifecycle) === true
+    && samePrivateBinding(sqlPhase, lifecycle) === true;
+  const reasons = [...semantic.reasons];
+  if (semantic.mandatoryComplete === true && provenance !== true) reasons.push('MISSING_PRIVATE_PROVENANCE');
+  return Object.freeze({
+    ok: false,
+    decision: reasons.length === 0 ? 'PROOF_PREDICATE_HOLD' : 'DENY_INCOMPLETE_AUTHENTIC_PROOF',
+    liveExecuted: semantic.mandatoryComplete === true && provenance === true,
+    mandatoryComplete: semantic.mandatoryComplete === true,
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    reasons: Object.freeze(reasons),
+    sqlAttempted: semantic.sqlAttempted,
+    sqlObservedSuccess: semantic.sqlObservedSuccess,
+  });
 }
 
 export function finalizeB6AuthenticAggregate(sqlPhase, lifecycle) {
@@ -994,6 +1277,19 @@ export function finalizeB6AuthenticAggregate(sqlPhase, lifecycle) {
     });
   }
   const proofFlags = deriveAuthenticLiveProofFlags(sqlPhase, lifecycle);
+  if (proofFlags.mandatoryComplete !== true || proofFlags.liveExecuted !== true) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_INCOMPLETE_AUTHENTIC_PROOF',
+      reasons: Object.freeze(proofFlags.reasons || ['INCOMPLETE_MANDATORY_PROOF']),
+      acceptanceClass: B6_ACCEPTANCE_STRUCTURAL,
+      authenticLiveAcceptance: false,
+      scenarioBudget,
+      aggregate: Object.freeze({ accepted: false, authenticLiveAcceptance: false }),
+      liveExecuted: false,
+      sqlProven: proofFlags.sqlProven === true,
+    });
+  }
   const aggregate = Object.freeze({
     accepted: true,
     authenticLiveAcceptance: true,
@@ -1412,9 +1708,9 @@ export function serializeTrustedLatchedAggregateEvidence(aggregate, expectedBind
     liveExecuted: authentic ? projected.liveExecuted === true : false,
     sqlProven: authentic ? projected.sqlProven === true : false,
     scenarioBudget: typeof projected.scenarioBudget === 'string' ? projected.scenarioBudget : null,
-    sqlAttemptCount: Number.isSafeInteger(projected.sqlAttemptCount) ? projected.sqlAttemptCount : 0,
-    sqlSuccessCount: Number.isSafeInteger(projected.sqlSuccessCount) ? projected.sqlSuccessCount : 0,
-    sqlRollbackCount: Number.isSafeInteger(projected.sqlRollbackCount) ? projected.sqlRollbackCount : 0,
+    sqlAttemptCount: Number.isSafeInteger(projected.sqlAttemptCount) ? projected.sqlAttemptCount : null,
+    sqlSuccessCount: Number.isSafeInteger(projected.sqlSuccessCount) ? projected.sqlSuccessCount : null,
+    sqlRollbackCount: Number.isSafeInteger(projected.sqlRollbackCount) ? projected.sqlRollbackCount : null,
     cases: Array.isArray(projected.cases) ? projected.cases : [],
     observations: Array.isArray(projected.observations) ? projected.observations : [],
     attemptId: authentic ? projected.attemptId : null,
@@ -1425,6 +1721,1035 @@ export function serializeTrustedLatchedAggregateEvidence(aggregate, expectedBind
       : 'S2_EVIDENCE_REDACTION_001_OPEN',
   };
   return JSON.stringify(body);
+}
+
+function sha256Utf8(text) {
+  return createHash('sha256').update(String(text), 'utf8').digest('hex');
+}
+
+function isSha256Hex(value) {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+}
+
+function isSha1Hex(value) {
+  return typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
+}
+
+function isScenarioCode(value) {
+  return typeof value === 'string' && /^[A-Z0-9_.:-]{1,96}$/.test(value);
+}
+
+function isAttemptToken(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,96}$/.test(value);
+}
+
+function canonicalSealBody(body) {
+  const ordered = {};
+  for (const key of SEAL_BODY_KEYS) ordered[key] = body[key];
+  return JSON.stringify(ordered);
+}
+
+const SCENARIO_TRUST_DOMAIN = 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION';
+const OWNER_TRUST_BRAND = Symbol('s2.b6.ownerScenarioTrust');
+const SELF_OWNED_TRUST_KID = 'S2_B6_OWNED_SCENARIO_TRUST_V1';
+const FIXTURE_CRYPTO_KID = 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE';
+export const B6_APPROVED_CANONICAL_MAIN_SHA = '7338352d23585711412630804dd3688687642fba';
+export const B6_APPROVED_RULE02_BLOB = '3a9f0360d89c8571425c3b6f5c7d4eb4a0d98c5c';
+export const B6_APPROVED_RULE02_SHA256 = '32aaa163a473a0b8e358690f62bd0706ba76b4ae23b62594fa32f995753d3422';
+export const B6_APPROVED_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_PR361_SOURCE_PROVEN_RESIDUAL_DEFECT_CLOSURE_GOVERNANCE_20261205';
+
+const FIXED_SCENARIO_ATTESTATION_DIR = '/etc/titangold/s2-b6/scenario-attestation';
+
+function denyTrust(decision, reason) {
+  return Object.freeze({
+    ok: false,
+    provisioned: false,
+    authoritative: false,
+    decision,
+    reasons: Object.freeze([reason]),
+    publicKey: null,
+    kid: null,
+  });
+}
+
+function spkiSha256OfPem(pem) {
+  const key = createPublicKey(pem);
+  const der = key.export({ type: 'spki', format: 'der' });
+  return createHash('sha256').update(der).digest('hex');
+}
+
+function fixedPathOwnedAndUnlinked(absPath) {
+  const parts = absPath.split('/').filter((part) => part.length > 0);
+  let current = '';
+  for (const part of parts) {
+    current += `/${part}`;
+    let st;
+    try {
+      st = lstatSync(current);
+    } catch {
+      return false;
+    }
+    if (st.isSymbolicLink()) return false;
+    if (typeof st.uid === 'number' && st.uid !== 0) return false;
+    if ((st.mode & 0o022) !== 0) return false;
+  }
+  return true;
+}
+
+export function classifyScenarioAttestationInstallation(facts) {
+  if (!facts || typeof facts !== 'object' || Array.isArray(facts) || facts.callerSupplied === true || facts.path != null) {
+    return denyTrust('DENY_CALLER_TRUST_MATERIAL', 'CALLER_TRUST_OVERRIDE_REJECTED');
+  }
+  if (facts.ownerUid !== 0 || facts.symlink === true || facts.groupOrWorldWritable === true) {
+    return denyTrust('DENY_TRUST_UNPROVISIONED', 'INSTALLATION_NOT_ROOT_OWNED');
+  }
+  const policy = facts.policy;
+  const spki = facts.spkiSha256;
+  if (!policy || typeof policy !== 'object' || typeof policy.expectedSpkiSha256 !== 'string' || typeof spki !== 'string') {
+    return denyTrust('DENY_TRUST_UNPROVISIONED', 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION_UNPROVISIONED');
+  }
+  if (policy.purpose !== SCENARIO_TRUST_DOMAIN) {
+    return denyTrust('DENY_WRONG_DOMAIN', 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION_REQUIRED');
+  }
+  if (!/^S2_B6_OWNER_PROVISIONED_[A-Z0-9_]+$/.test(policy.kid || '')) {
+    return denyTrust('DENY_WRONG_ANCHOR', 'SIGNER_KID_MISMATCH');
+  }
+  if (policy.kid === SELF_OWNED_TRUST_KID || policy.kid === FIXTURE_CRYPTO_KID) {
+    return denyTrust('DENY_WRONG_ANCHOR', 'FIXTURE_KID_NOT_INSTALLATION');
+  }
+  if (!/^[0-9a-f]{64}$/.test(policy.expectedSpkiSha256) || !/^[0-9a-f]{64}$/.test(spki)) {
+    return denyTrust('DENY_WRONG_ANCHOR', 'SPKI_PIN_MALFORMED');
+  }
+  if (policy.expectedSpkiSha256 !== spki) {
+    return denyTrust('DENY_WRONG_ANCHOR', 'EXPECTED_SPKI_MISMATCH');
+  }
+  return Object.freeze({
+    ok: true,
+    provisioned: true,
+    authoritative: facts.readByFixedResolver === true,
+    decision: 'ALLOW_INSTALLED_TRUST',
+    reasons: Object.freeze(['POLICY_AND_PUBKEY_SPKI_MATCH']),
+    kid: policy.kid,
+    domain: SCENARIO_TRUST_DOMAIN,
+    dormant: facts.readByFixedResolver !== true,
+  });
+}
+
+function readFixedScenarioAttestation() {
+  if (!fixedPathOwnedAndUnlinked(FIXED_SCENARIO_ATTESTATION_DIR)) {
+    return denyTrust('DENY_TRUST_UNPROVISIONED', 'FIXED_PATH_NOT_ROOT_OWNED');
+  }
+  let names;
+  try {
+    names = readdirSync(FIXED_SCENARIO_ATTESTATION_DIR);
+  } catch {
+    return denyTrust('DENY_TRUST_UNPROVISIONED', 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION_UNPROVISIONED');
+  }
+  if (!names.includes('policy.json') || !names.includes('pubkey.pem')) {
+    return denyTrust('DENY_TRUST_UNPROVISIONED', 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION_UNPROVISIONED');
+  }
+  const policyPath = `${FIXED_SCENARIO_ATTESTATION_DIR}/policy.json`;
+  const keyPath = `${FIXED_SCENARIO_ATTESTATION_DIR}/pubkey.pem`;
+  if (!fixedPathOwnedAndUnlinked(policyPath) || !fixedPathOwnedAndUnlinked(keyPath)) {
+    return denyTrust('DENY_TRUST_UNPROVISIONED', 'INSTALLATION_NOT_ROOT_OWNED');
+  }
+  let policy;
+  let spki;
+  try {
+    policy = JSON.parse(readFileSync(policyPath, 'utf8'));
+    spki = spkiSha256OfPem(readFileSync(keyPath));
+  } catch {
+    return denyTrust('DENY_TRUST_UNPROVISIONED', 'INSTALLATION_UNREADABLE');
+  }
+  const classified = classifyScenarioAttestationInstallation({
+    ownerUid: 0,
+    symlink: false,
+    groupOrWorldWritable: false,
+    callerSupplied: false,
+    readByFixedResolver: true,
+    policy,
+    spkiSha256: spki,
+  });
+  if (classified.ok !== true) return classified;
+  let publicKey;
+  try {
+    publicKey = createPublicKey(readFileSync(keyPath));
+  } catch {
+    return denyTrust('DENY_TRUST_UNPROVISIONED', 'INSTALLATION_UNREADABLE');
+  }
+  return Object.freeze({
+    ok: true,
+    provisioned: true,
+    authoritative: true,
+    decision: 'ALLOW_INSTALLED_TRUST',
+    domain: SCENARIO_TRUST_DOMAIN,
+    kid: classified.kid,
+    publicKey,
+    reasons: classified.reasons,
+  });
+}
+
+export function resolveOwnedScenarioEvidenceTrust(domain = SCENARIO_TRUST_DOMAIN, ...callerOverrides) {
+  if (callerOverrides.length > 0 || domain == null || typeof domain === 'object') {
+    return denyTrust('DENY_CALLER_TRUST_MATERIAL', 'CALLER_TRUST_OVERRIDE_REJECTED');
+  }
+  if (domain !== SCENARIO_TRUST_DOMAIN) {
+    return denyTrust('DENY_WRONG_DOMAIN', 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION_REQUIRED');
+  }
+  return readFixedScenarioAttestation();
+}
+
+const authorityConsumptionSlots = new WeakMap();
+
+function canonicalRoleObservationsText(observations) {
+  return JSON.stringify(observations, Object.keys(observations).sort());
+}
+
+export function computeObservationDigest(validatedObservations) {
+  if (!validatedObservations || typeof validatedObservations !== 'object' || Array.isArray(validatedObservations)) {
+    return null;
+  }
+  if (validatedObservations.ok !== true || !validatedObservations.observations) return null;
+  return sha256Utf8(canonicalRoleObservationsText(validatedObservations.observations));
+}
+
+function requireObservedBoolean(obs, key) {
+  if (!Object.prototype.hasOwnProperty.call(obs, key)) return 'MISSING:' + key;
+  if (typeof obs[key] !== 'boolean') return 'TYPE:' + key;
+  return null;
+}
+
+function requireNonEmptyString(obs, key) {
+  if (!Object.prototype.hasOwnProperty.call(obs, key)) return 'MISSING:' + key;
+  if (typeof obs[key] !== 'string' || obs[key].length === 0) return 'TYPE:' + key;
+  return null;
+}
+
+export function validateRoleObservations(scenarioId, rawObservations = {}) {
+  const obs = rawObservations && typeof rawObservations === 'object' && !Array.isArray(rawObservations)
+    ? { ...rawObservations }
+    : {};
+  const missing = [];
+  const contradictory = [];
+  const commonKeys = [
+    'schemaVersion', 'attestationRole', 'programId', 'closeoutSetId', 'scenarioId', 'programRole',
+    'attemptId', 'sessionRefCommitment', 'operationPlanSha256', 'canonicalMainSha', 'rule02Blob',
+    'rule02Digest', 'governanceRevision', 'authenticLiveAcceptance', 'grantsAuthority',
+    'authorityConsumptionCommitment', 'lifecycleTerminalReason', 'producerModule', 'observationSchemaVersion',
+  ];
+  for (const key of commonKeys) {
+    if (!Object.prototype.hasOwnProperty.call(obs, key) || obs[key] === null || obs[key] === undefined || obs[key] === '') {
+      missing.push(key);
+    }
+  }
+  if (obs.scenarioId !== scenarioId) contradictory.push('SCENARIO_MISMATCH');
+  if (obs.attestationRole !== S2_B6_SCENARIO_EVIDENCE_ATTESTATION) contradictory.push('ATTESTATION_ROLE');
+  if (obs.programRole !== PROGRAM_ROLE_BY_SCENARIO[scenarioId]) contradictory.push('PROGRAM_ROLE');
+  if (obs.authenticLiveAcceptance !== false) contradictory.push('AUTHENTIC_LIVE_MUST_BE_FALSE');
+  if (obs.grantsAuthority !== false) contradictory.push('GRANTS_AUTHORITY_MUST_BE_FALSE');
+  if (obs.observationStatus === 'MISSING' || obs.observationStatus === 'PARTIAL'
+    || obs.observationStatus === 'UNCERTAIN' || obs.observationStatus === 'CONTRADICTORY') {
+    contradictory.push('OBSERVATION_STATUS_' + obs.observationStatus);
+  }
+  if (scenarioId === 'P_BIND_RELEASE') {
+    for (const key of ['bindCommitted', 'releaseCommitted', 'freshContextRelease', 'fencingTokenObserved', 'leaseVersionContinuity', 'identityExact']) {
+      const err = requireObservedBoolean(obs, key);
+      if (err) missing.push(err);
+    }
+    for (const key of ['bindTxnId', 'releaseTxnId', 'operationOrder']) {
+      const err = requireNonEmptyString(obs, key);
+      if (err) missing.push(err);
+    }
+    if (obs.bindCommitted !== true || obs.releaseCommitted !== true) contradictory.push('BIND_RELEASE_NOT_BOTH_COMMITTED');
+    if (obs.bindTxnId && obs.releaseTxnId && obs.bindTxnId === obs.releaseTxnId) contradictory.push('DENY_ORDER_OR_TXN');
+    if (obs.operationOrder !== 'BIND_THEN_RELEASE') contradictory.push('DENY_ORDER_OR_TXN');
+    if (obs.freshContextRelease !== true) contradictory.push('FRESH_CONTEXT_RELEASE_REQUIRED');
+    if (obs.identityExact !== true) contradictory.push('DENY_IDENTITY');
+  } else if (scenarioId === 'R_REPLAY') {
+    for (const key of ['r1SeedCommitted', 'privateSeedCustodyBound', 'r2ProbeObserved', 'replayDeniedAttributable', 'originalPresentationPreserved']) {
+      const err = requireObservedBoolean(obs, key);
+      if (err) missing.push(err);
+    }
+    const dup = requireObservedBoolean(obs, 'duplicateInsertSuccess');
+    if (dup) missing.push(dup);
+    if (obs.r1SeedCommitted !== true || obs.r2ProbeObserved !== true) contradictory.push('SEED_OR_PROBE_MISSING');
+    if (obs.privateSeedCustodyBound !== true) contradictory.push('PRIVATE_SEED_REQUIRED');
+    if (obs.replayDeniedAttributable !== true) contradictory.push('DENY_ATTRIBUTION');
+    if (obs.duplicateInsertSuccess !== false) contradictory.push('DUPLICATE_INSERT_MUST_BE_FALSE');
+    if (obs.durablePresentedState == null || obs.durablePresentedState === '') missing.push('durablePresentedState');
+  } else if (scenarioId === 'B_ROLLBACK') {
+    for (const key of ['mutationAttempted', 'mutationCompletedEvidence', 'intendedPostMutationFailure', 'helperReturned', 'boundedRollbackObserved', 'reconciliationIdentityExact']) {
+      const err = requireObservedBoolean(obs, key);
+      if (err) missing.push(err);
+    }
+    for (const key of ['commitResponse', 'rollbackResponse', 'classifiedOutcome']) {
+      const err = requireNonEmptyString(obs, key);
+      if (err) missing.push(err);
+    }
+    if (obs.mutationCompletedEvidence !== true || obs.intendedPostMutationFailure !== true) {
+      contradictory.push('MUTATION_BEFORE_INTENDED_FAILURE_REQUIRED');
+    }
+    if (obs.classifiedOutcome === 'COMMITTED') contradictory.push('ROLLBACK_CANNOT_BE_COMMITTED_SUCCESS');
+  } else if (scenarioId === 'S_STOP') {
+    for (const key of ['emergencyStopTriggered', 'checkpointAttributed', 'subsequentMutationDeniedViaAdmit', 'terminalized']) {
+      const err = requireObservedBoolean(obs, key);
+      if (err) missing.push(err);
+    }
+    const err = requireNonEmptyString(obs, 'denialReason');
+    if (err) missing.push(err);
+    if (obs.emergencyStopTriggered !== true || obs.checkpointAttributed !== true) contradictory.push('STOP_NOT_ATTRIBUTED');
+    if (obs.subsequentMutationDeniedViaAdmit !== true) contradictory.push('DENY_ENFORCEMENT');
+    if (obs.denialReason !== 'EMERGENCY_STOP' && obs.denialReason !== 'SUBSEQUENT_MUTATION_DENIED') {
+      contradictory.push('DENY_ATTRIBUTION');
+    }
+  } else if (scenarioId === 'S_REVOKE') {
+    for (const key of ['capabilityIdSeparated', 'ownedDurableRevokeTxn', 'revocationCommitted', 'independentRevocationReconcile', 'subsequentDenialViaCanonicalEnforcement', 'terminalized']) {
+      const err = requireObservedBoolean(obs, key);
+      if (err) missing.push(err);
+    }
+    const err = requireNonEmptyString(obs, 'denialReason');
+    if (err) missing.push(err);
+    if (obs.outerJtiSelected == null || obs.outerJtiSelected === '') missing.push('outerJtiSelected');
+    if (obs.registryOnlyConsumeAsSoleProof === true) contradictory.push('REGISTRY_ONLY_CONSUME_INSUFFICIENT');
+    if (obs.revocationCommitted !== true || obs.independentRevocationReconcile !== true) {
+      contradictory.push('REVOKE_RECONCILE_REQUIRED');
+    }
+    if (obs.subsequentDenialViaCanonicalEnforcement !== true) contradictory.push('DENY_ENFORCEMENT');
+  } else {
+    return Object.freeze({ ok: false, decision: 'DENY_SCENARIO', reasons: Object.freeze(['UNKNOWN_SCENARIO']), observations: null });
+  }
+  if (missing.length > 0) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_MISSING_OBSERVATIONS',
+      reasons: Object.freeze(missing),
+      observations: null,
+    });
+  }
+  if (contradictory.length > 0) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_CONTRADICTORY_OBSERVATIONS',
+      reasons: Object.freeze(contradictory),
+      observations: null,
+    });
+  }
+  const frozen = Object.freeze({ ...obs, observationStatus: 'OBSERVED' });
+  return Object.freeze({
+    ok: true,
+    decision: 'ALLOW_OBSERVATIONS',
+    reasons: Object.freeze(['ROLE_OBSERVATIONS_VALIDATED']),
+    observations: frozen,
+  });
+}
+
+export function issueOwnedAuthorityConsumptionReceipt(fields, producerCtx) {
+  if (!fields || fields.source !== 'AUTHORITY_CONSUMPTION_OWNER') return null;
+  if (fields.callerSupplied === true || fields.transplanted === true || fields.synthetic === true) return null;
+  if (fields.testOnly === true || fields.cloned === true || fields.forged === true) return null;
+  if (typeof fields.scenarioId !== 'string' || typeof fields.attemptId !== 'string') return null;
+  if (!/^[0-9a-f]{64}$/.test(fields.operationPlanSha256 || '')) return null;
+  if (typeof fields.sessionRefCommitment !== 'string' || !/^[0-9a-f]{64}$/.test(fields.sessionRefCommitment)) return null;
+  if (typeof fields.decision !== 'string' || fields.decision.length === 0) return null;
+  if (typeof fields.lifecyclePhase !== 'string' || fields.lifecyclePhase.length === 0) return null;
+  const harnessOk = isB6HarnessInvocationContext(producerCtx) === true;
+  const observationBound = producerCtx
+    && producerCtx.kind === 'B6_CONSUMED_PRIVATE_ROLE_OBSERVATION'
+    && producerCtx.consumed === true
+    && typeof producerCtx.authorityCommitment === 'string'
+    && /^[0-9a-f]{64}$/.test(producerCtx.authorityCommitment)
+    && producerCtx.scenarioId === fields.scenarioId
+    && producerCtx.attemptId === fields.attemptId
+    && producerCtx.operationPlanSha256 === fields.operationPlanSha256;
+  if (!harnessOk && !observationBound) return null;
+  if (observationBound && producerCtx.sessionRefCommitment
+    && producerCtx.sessionRefCommitment !== fields.sessionRefCommitment) return null;
+  const receipt = Object.freeze({ kind: 'B6_PRIVATE_AUTHORITY_CONSUMPTION_RECEIPT' });
+  const material = Object.freeze({
+    scenarioId: fields.scenarioId,
+    attemptId: fields.attemptId,
+    operationPlanSha256: fields.operationPlanSha256,
+    sessionRefCommitment: fields.sessionRefCommitment,
+    decision: fields.decision,
+    lifecyclePhase: fields.lifecyclePhase,
+    producerModule: typeof fields.producerModule === 'string' ? fields.producerModule : 'b6OwnerAuthorizedDisposableMutationRuntime',
+    repository: typeof fields.repository === 'string' ? fields.repository : 'sepehrraeisi/TitanGold',
+    governanceRevision: typeof fields.governanceRevision === 'string' ? fields.governanceRevision : '',
+    canonicalMainSha: typeof fields.canonicalMainSha === 'string' ? fields.canonicalMainSha : '',
+    rule02Blob: typeof fields.rule02Blob === 'string' ? fields.rule02Blob : '',
+    grantsAuthority: false,
+    producerProvenanceClass: 'OWNED_PRIVATE_PRODUCER',
+  });
+  const commitment = observationBound
+    ? producerCtx.authorityCommitment
+    : sha256Utf8(`OWNED_AUTHORITY|${material.scenarioId}|${material.attemptId}|${material.operationPlanSha256}|${material.sessionRefCommitment}|${material.decision}|${material.lifecyclePhase}|${material.producerModule}`);
+  authorityConsumptionSlots.set(receipt, {
+    used: false,
+    material,
+    commitment,
+  });
+  return receipt;
+}
+
+export function peekOwnedAuthorityConsumptionCommitment(receipt) {
+  if (!receipt || receipt.kind !== 'B6_PRIVATE_AUTHORITY_CONSUMPTION_RECEIPT') return null;
+  const slot = authorityConsumptionSlots.get(receipt);
+  if (!slot || slot.used === true) return null;
+  return slot.commitment;
+}
+
+export function trustedAuthorityConsumptionSha256(producer) {
+  if (!producer || typeof producer !== 'object' || Array.isArray(producer)) return null;
+  // S01/A: label-only TRUSTED_ROUTE_PRODUCER and caller-shaped objects never confer provenance.
+  if (producer.source === 'TRUSTED_ROUTE_PRODUCER') return null;
+  if (producer.callerSupplied === true || producer.transplanted === true) return null;
+  if (producer.kind === 'B6_PRIVATE_AUTHORITY_CONSUMPTION_RECEIPT') {
+    const slot = authorityConsumptionSlots.get(producer);
+    if (!slot) return null;
+    return slot.commitment;
+  }
+  const slot = authorityConsumptionSlots.get(producer);
+  if (!slot) return null;
+  return slot.commitment;
+}
+
+export function canonicalScenarioSealText(body) {
+  return canonicalSealBody(body);
+}
+
+function decodeSignature(signature) {
+  let signatureBytes;
+  try {
+    signatureBytes = Buffer.from(String(signature), 'base64');
+  } catch {
+    signatureBytes = Buffer.alloc(0);
+  }
+  return signatureBytes;
+}
+
+function signatureMatches(canonical, publicKey, signature) {
+  const signatureBytes = decodeSignature(signature);
+  if (signatureBytes.length !== 64) return 'SIGNATURE_MALFORMED';
+  if (publicKey == null) return null;
+  const verified = cryptoVerify(null, Buffer.from(canonical, 'utf8'), publicKey, signatureBytes) === true;
+  return verified ? null : 'SIGNATURE_MISMATCH';
+}
+
+function retainedSignatureFields(record) {
+  if (!record || typeof record.signature !== 'string' || record.signature.length === 0) return {};
+  const fields = { signature: record.signature };
+  if (typeof record.signatureAlgorithm === 'string') fields.signatureAlgorithm = record.signatureAlgorithm;
+  if (typeof record.signerKid === 'string') fields.signerKid = record.signerKid;
+  return fields;
+}
+
+function verifyIndependentlyAttestedScenario(record) {
+  if (
+    record.publicKey != null
+    || record.trustAnchor != null
+    || record.verifyKey != null
+    || record.verified === true
+    || record.independentlyAttested === true
+  ) {
+    return denySeal('DENY_WRONG_ANCHOR', ['TRUST_ANCHOR_NOT_TAKEN_FROM_RECORD']);
+  }
+  if (record.attestationRole !== S2_B6_SCENARIO_EVIDENCE_ATTESTATION) {
+    return denySeal('DENY_WRONG_DOMAIN', ['S2_B6_SCENARIO_EVIDENCE_ATTESTATION_REQUIRED']);
+  }
+  if (record.schemaVersion !== B6_SCENARIO_EVIDENCE_SCHEMA_VERSION) {
+    return denySeal('DENY_UNSUPPORTED_SCHEMA', ['UNKNOWN_SCHEMA_VERSION']);
+  }
+  if (record.authenticLiveAcceptance !== false) {
+    return denySeal('DENY_AUTHENTIC_PROMOTION', ['AUTHENTIC_LIVE_ACCEPTANCE_MUST_BE_FALSE']);
+  }
+  if (record.grantsAuthority !== false) {
+    return denySeal('DENY_GRANT', ['GRANTS_AUTHORITY_MUST_BE_FALSE']);
+  }
+  if (!B6_REQUIRED_CLOSEOUT_SCENARIOS.includes(record.scenarioId)) {
+    return denySeal('DENY_SCENARIO', ['UNKNOWN_SCENARIO']);
+  }
+  if (record.programRole !== PROGRAM_ROLE_BY_SCENARIO[record.scenarioId]) {
+    return denySeal('DENY_ROLE', ['PROGRAM_ROLE']);
+  }
+  if (!isScenarioCode(record.programId) || !isScenarioCode(record.closeoutSetId)) {
+    return denySeal('DENY_PROGRAM', ['PROGRAM_OR_CLOSEOUT_REQUIRED']);
+  }
+  if (!isSha256Hex(record.observationDigest)) {
+    return denySeal('DENY_MISSING_OBSERVATIONS', ['OBSERVATION_DIGEST_REQUIRED']);
+  }
+  // Malformed signatures remain attributable before semantic observation acceptance.
+  if (record.signature != null) {
+    const earlySig = decodeSignature(record.signature);
+    if (earlySig.length !== 64) {
+      return denySeal('DENY_INVALID_SIGNATURE', ['SIGNATURE_MALFORMED']);
+    }
+  }
+  const roleObs = record.roleObservations;
+  if (!roleObs || typeof roleObs !== 'object' || Array.isArray(roleObs)) {
+    return denySeal('DENY_MISSING_OBSERVATIONS', ['ROLE_OBSERVATIONS_REQUIRED']);
+  }
+  const validatedObs = validateRoleObservations(record.scenarioId, roleObs);
+  if (validatedObs.ok !== true) {
+    return denySeal(validatedObs.decision, validatedObs.reasons);
+  }
+  const expectedDigest = computeObservationDigest(validatedObs);
+  if (expectedDigest !== record.observationDigest) {
+    return denySeal('DENY_CONTRADICTORY_OBSERVATIONS', ['OBSERVATION_DIGEST_MISMATCH']);
+  }
+  if (!isSha256Hex(record.authorityConsumptionSha256)) {
+    return denySeal('DENY_AUTHORITY_CONSUMPTION', ['AUTHORITY_CONSUMPTION_REQUIRED']);
+  }
+  if (!isSha256Hex(record.contentSha256)) return denySeal('DENY_DIGEST', ['CONTENT_SHA256']);
+  for (const key of SEAL_BODY_KEYS) {
+    if (record[key] == null || record[key] === '') return denySeal('DENY_SEAL', ['MISSING_FIELD']);
+  }
+  const body = {};
+  for (const key of SEAL_BODY_KEYS) body[key] = record[key];
+  const canonical = canonicalSealBody(body);
+  if (sha256Utf8(canonical) !== record.contentSha256) {
+    return denySeal('DENY_TAMPERED_CONTENT', ['CONTENT_SHA256_MISMATCH']);
+  }
+  if (record.signatureAlgorithm != null && record.signatureAlgorithm !== 'ed25519') {
+    return denySeal('DENY_UNSUPPORTED_SCHEMA', ['SIGNATURE_ALGORITHM']);
+  }
+  const shape = signatureMatches(canonical, null, record.signature);
+  if (shape === 'SIGNATURE_MALFORMED') return denySeal('DENY_INVALID_SIGNATURE', [shape]);
+  const fixtureMaterial = record.fixtureClass === 'FIXTURE_CRYPTO_NON_AUTHORITATIVE'
+    || record.fixtureClass === 'FIXTURE_STRUCTURAL'
+    || record.fixtureClass === 'INDEPENDENTLY_ATTESTED'
+    || record.signerKid === FIXTURE_CRYPTO_KID
+    || record.signerKid === SELF_OWNED_TRUST_KID
+    || record.syntheticCapability === true;
+  if (fixtureMaterial) {
+    return denySeal('DENY_FIXTURE_NOT_GENUINE', ['FIXTURE_CRYPTO_IS_NOT_GENUINE_ACCEPTANCE']);
+  }
+  const trust = resolveOwnedScenarioEvidenceTrust(SCENARIO_TRUST_DOMAIN);
+  if (trust.ok !== true || trust.provisioned !== true) {
+    return denySeal('DENY_TRUST_UNPROVISIONED', ['S2_B6_SCENARIO_EVIDENCE_ATTESTATION_UNPROVISIONED']);
+  }
+  if (record.signerKid !== trust.kid) {
+    return denySeal('DENY_WRONG_ANCHOR', ['SIGNER_KID_MISMATCH']);
+  }
+  if (record.fixtureClass !== 'OWNED_DOMAIN_ATTESTATION') {
+    return denySeal('DENY_FIXTURE_CLASS', ['OWNED_DOMAIN_ATTESTATION_REQUIRED']);
+  }
+  const failure = signatureMatches(canonical, trust.publicKey, record.signature);
+  if (failure) return denySeal('DENY_INVALID_SIGNATURE', [failure]);
+  return Object.freeze({
+    ok: true,
+    decision: 'ALLOW_INDEPENDENT_VERIFY',
+    reasons: Object.freeze(['OWNED_DOMAIN_SIGNATURE_VERIFIED']),
+    record: Object.freeze({
+      ...body,
+      contentSha256: record.contentSha256,
+      signerKid: trust.kid,
+      ...retainedSignatureFields(record),
+    }),
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    okStructural: true,
+    scenarioVerified: true,
+    programStatus: 'INCOMPLETE',
+    genuineIndependentTrust: true,
+  });
+}
+function denySeal(decision, reasons) {
+  return Object.freeze({
+    ok: false,
+    decision,
+    reasons: Object.freeze(reasons),
+    record: null,
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    okStructural: false,
+    scenarioVerified: false,
+    programStatus: 'INCOMPLETE',
+  });
+}
+
+/**
+ * Fixture trust interface. No private key is generated.
+ * Public seals keep authenticLiveAcceptance and grantsAuthority false.
+ */
+export function sealScenarioEvidence(input = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return denySeal('DENY_MALFORMED', ['SEAL_INPUT_REQUIRED']);
+  }
+  if (input.authenticLiveAcceptance === true) {
+    return denySeal('DENY_AUTHENTIC_PROMOTION', ['SEALED_RECORD_CANNOT_BE_AUTHENTIC']);
+  }
+  if (input.grantsAuthority === true) {
+    return denySeal('DENY_GRANT', ['SEALED_RECORD_GRANTS_NO_AUTHORITY']);
+  }
+  if (input.signature != null) {
+    return denySeal('DENY_TRUST_ANCHOR_UNAVAILABLE', ['NO_PRIVATE_KEY_FIXTURE_INTERFACE']);
+  }
+  if (input.attestationRole != null && input.attestationRole !== S2_B6_SCENARIO_EVIDENCE_ATTESTATION) {
+    return denySeal('DENY_ATTESTATION_ROLE', ['S2_B6_SCENARIO_EVIDENCE_ATTESTATION_REQUIRED']);
+  }
+  const scenarioId = input.scenarioId;
+  if (!B6_REQUIRED_CLOSEOUT_SCENARIOS.includes(scenarioId)) {
+    return denySeal('DENY_SCENARIO', ['UNKNOWN_SCENARIO']);
+  }
+  if (!isAttemptToken(input.attemptId)) return denySeal('DENY_ATTEMPT', ['ATTEMPT_ID_REQUIRED']);
+  const programId = typeof input.programId === 'string' ? input.programId : 'B6_OFFLINE_PROGRAM';
+  if (!isScenarioCode(programId)) return denySeal('DENY_PROGRAM', ['PROGRAM_ID_REQUIRED']);
+  const closeoutSetId = typeof input.closeoutSetId === 'string' ? input.closeoutSetId : 'B6_OFFLINE_CLOSEOUT';
+  if (!isScenarioCode(closeoutSetId)) return denySeal('DENY_CLOSEOUT_SET', ['CLOSEOUT_SET_REQUIRED']);
+  if (input.canonicalMainSha != null && !isSha1Hex(input.canonicalMainSha)) {
+    return denySeal('DENY_PIN', ['CANONICAL_MAIN_SHA']);
+  }
+  if (input.rule02Blob != null && !isSha1Hex(input.rule02Blob)) return denySeal('DENY_PIN', ['RULE02_BLOB']);
+  if (input.rule02Digest != null && !isSha256Hex(input.rule02Digest)) return denySeal('DENY_PIN', ['RULE02_DIGEST']);
+  if (input.governanceRevision != null && !isScenarioCode(input.governanceRevision)) {
+    return denySeal('DENY_PIN', ['GOVERNANCE_REVISION']);
+  }
+  if (input.fixtureClass != null && input.fixtureClass !== 'FIXTURE_STRUCTURAL') {
+    return denySeal('DENY_FIXTURE_CLASS', ['OFFLINE_FIXTURE_STRUCTURAL_ONLY']);
+  }
+  let sessionRefCommitment = input.sessionRefCommitment;
+  if (!isSha256Hex(sessionRefCommitment)) {
+    if (typeof input.sessionRef !== 'string' || input.sessionRef.length === 0) {
+      return denySeal('DENY_SESSION_COMMITMENT', ['SESSION_REF_COMMITMENT_REQUIRED']);
+    }
+    sessionRefCommitment = sha256Utf8(input.sessionRef);
+  }
+  if (!isSha256Hex(input.operationPlanSha256)) {
+    return denySeal('DENY_PLAN', ['OPERATION_PLAN_SHA256_REQUIRED']);
+  }
+  const lifecycleTerminalReason = isScenarioCode(input.lifecycleTerminalReason)
+    ? input.lifecycleTerminalReason
+    : 'NOT_EXECUTED';
+  let observationDigest = input.observationDigest;
+  let roleObservations = null;
+  if (input.roleObservations != null) {
+    const validated = validateRoleObservations(scenarioId, input.roleObservations);
+    if (validated.ok !== true) {
+      return denySeal(validated.decision, validated.reasons);
+    }
+    roleObservations = validated.observations;
+    observationDigest = computeObservationDigest(validated);
+  }
+  if (!isSha256Hex(observationDigest)) {
+    return denySeal('DENY_MISSING_OBSERVATIONS', ['OBSERVATION_DIGEST_REQUIRED']);
+  }
+  if (!isSha256Hex(input.authorityConsumptionSha256)) {
+    return denySeal('DENY_AUTHORITY_CONSUMPTION', ['TRUSTED_AUTHORITY_CONSUMPTION_REQUIRED']);
+  }
+  const presentationIdCommitment = isSha256Hex(input.presentationIdCommitment)
+    ? input.presentationIdCommitment
+    : sha256Utf8(`PUBLIC_PRESENTATION_ABSENT:${scenarioId}:${input.attemptId}`);
+  const presentationBindingCommitment = isSha256Hex(input.presentationBindingCommitment)
+    ? input.presentationBindingCommitment
+    : sha256Utf8(`PUBLIC_BINDING_ABSENT:${scenarioId}:${input.attemptId}`);
+  if (input.authorityConsumptionSha256 === presentationIdCommitment) {
+    return denySeal('DENY_AUTHORITY_CONSUMPTION', ['AUTHORITY_MUST_NOT_EQUAL_PRESENTATION']);
+  }
+  const body = {
+    schemaVersion: B6_SCENARIO_EVIDENCE_SCHEMA_VERSION,
+    attestationRole: S2_B6_SCENARIO_EVIDENCE_ATTESTATION,
+    programId,
+    scenarioId,
+    programRole: PROGRAM_ROLE_BY_SCENARIO[scenarioId],
+    attemptId: input.attemptId,
+    sessionRefCommitment,
+    operationPlanSha256: input.operationPlanSha256,
+    closeoutSetId,
+    observationDigest,
+    presentationIdCommitment,
+    presentationBindingCommitment,
+    authorityConsumptionSha256: input.authorityConsumptionSha256,
+    acceptanceClass: 'STRUCTURAL_CONTRACT_VALIDATION',
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    lifecycleTerminalReason,
+    fixtureClass: 'FIXTURE_STRUCTURAL',
+    canonicalMainSha: isSha1Hex(input.canonicalMainSha) ? input.canonicalMainSha : FIXTURE_GOVERNANCE_PINS.canonicalMainSha,
+    rule02Blob: isSha1Hex(input.rule02Blob) ? input.rule02Blob : FIXTURE_GOVERNANCE_PINS.rule02Blob,
+    rule02Digest: isSha256Hex(input.rule02Digest) ? input.rule02Digest : FIXTURE_GOVERNANCE_PINS.rule02Digest,
+    governanceRevision: isScenarioCode(input.governanceRevision)
+      ? input.governanceRevision
+      : FIXTURE_GOVERNANCE_PINS.governanceRevision,
+  };
+  if (body.authorityConsumptionSha256 === body.presentationIdCommitment) {
+    return denySeal('DENY_AUTHORITY_CONSUMPTION', ['AUTHORITY_MUST_NOT_EQUAL_PRESENTATION']);
+  }
+  const contentSha256 = sha256Utf8(canonicalSealBody(body));
+  const record = Object.freeze({
+    ...body,
+    contentSha256,
+    ...(roleObservations ? { roleObservations, producerProvenanceClass: input.producerProvenanceClass || null } : {}),
+  });
+  return Object.freeze({
+    ok: true,
+    decision: 'ALLOW_FIXTURE_SEAL',
+    reasons: Object.freeze(['FIXTURE_STRUCTURAL_NOT_COMPLETE']),
+    record,
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    okStructural: true,
+    scenarioVerified: false,
+    programStatus: 'INCOMPLETE',
+  });
+}
+
+export function verifyScenarioEvidence(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    return denySeal('DENY_SEAL', ['RECORD_REQUIRED']);
+  }
+  if (record.signature != null && record.fixtureClass !== 'FIXTURE_STRUCTURAL') {
+    return verifyIndependentlyAttestedScenario(record);
+  }
+  if (record.authenticLiveAcceptance !== false) {
+    return denySeal('DENY_AUTHENTIC_PROMOTION', ['AUTHENTIC_LIVE_ACCEPTANCE_MUST_BE_FALSE']);
+  }
+  if (record.grantsAuthority !== false) {
+    return denySeal('DENY_GRANT', ['GRANTS_AUTHORITY_MUST_BE_FALSE']);
+  }
+  if (record.attestationRole !== S2_B6_SCENARIO_EVIDENCE_ATTESTATION) {
+    return denySeal('DENY_ATTESTATION_ROLE', ['S2_B6_SCENARIO_EVIDENCE_ATTESTATION_REQUIRED']);
+  }
+  if (record.schemaVersion !== B6_SCENARIO_EVIDENCE_SCHEMA_VERSION) {
+    return denySeal('DENY_SCHEMA', ['UNKNOWN_SCHEMA_VERSION']);
+  }
+  if (!B6_REQUIRED_CLOSEOUT_SCENARIOS.includes(record.scenarioId)) {
+    return denySeal('DENY_SCENARIO', ['UNKNOWN_SCENARIO']);
+  }
+  if (record.programRole !== PROGRAM_ROLE_BY_SCENARIO[record.scenarioId]) {
+    return denySeal('DENY_ROLE', ['PROGRAM_ROLE']);
+  }
+  if (record.fixtureClass !== 'FIXTURE_STRUCTURAL') {
+    return denySeal('DENY_FIXTURE_CLASS', ['FIXTURE_STRUCTURAL_REQUIRED']);
+  }
+  if (record.acceptanceClass !== 'STRUCTURAL_CONTRACT_VALIDATION') {
+    return denySeal('DENY_ACCEPTANCE_CLASS', ['STRUCTURAL_ONLY']);
+  }
+  if (!isSha256Hex(record.contentSha256)) return denySeal('DENY_DIGEST', ['CONTENT_SHA256']);
+  for (const key of SEAL_BODY_KEYS) {
+    if (record[key] == null || record[key] === '') return denySeal('DENY_SEAL', ['MISSING_FIELD']);
+  }
+  const body = {};
+  for (const key of SEAL_BODY_KEYS) body[key] = record[key];
+  if (sha256Utf8(canonicalSealBody(body)) !== record.contentSha256) {
+    return denySeal('DENY_DIGEST', ['CONTENT_SHA256_MISMATCH']);
+  }
+  if (record.signature != null) {
+    const failure = signatureMatches(canonicalSealBody(body), null, record.signature);
+    if (failure) return denySeal('DENY_INVALID_SIGNATURE', [failure]);
+  }
+  return Object.freeze({
+    ok: true,
+    decision: 'ALLOW_FIXTURE_VERIFY',
+    reasons: Object.freeze(['FIXTURE_STRUCTURAL_NOT_COMPLETE']),
+    record: Object.freeze({
+      ...body,
+      contentSha256: record.contentSha256,
+      ...retainedSignatureFields(record),
+    }),
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    okStructural: true,
+    scenarioVerified: false,
+    programStatus: 'INCOMPLETE',
+  });
+}
+
+function closeoutResult(ok, decision, reasons, okStructural, capability) {
+  const offline = OPS_PILOT_B6_LIVE_ELIGIBILITY !== true;
+  const genuine = capability
+    && capability.programStatus === 'COMPLETE'
+    && capability.genuineIndependentTrust === true
+    && capability.fixtureDerived !== true
+    && capability.syntheticCapability !== true;
+  return Object.freeze({
+    ok,
+    decision,
+    reasons: Object.freeze(reasons),
+    programStatus: genuine ? 'COMPLETE' : 'INCOMPLETE',
+    genuineProgramComplete: offline ? 'NOT_EXECUTED' : (genuine ? 'EXECUTED' : 'NOT_EXECUTED'),
+    offlineProgramStatus: 'INCOMPLETE',
+    publicSealAuthenticLiveAcceptance: false,
+    publicSealGrantsAuthority: false,
+    programCompleteGrantsExecutionAuthority: 'NO',
+    programCompleteCapability: genuine ? 'COMPLETE' : 'INCOMPLETE',
+    acceptanceClass: 'NOT_EXECUTED',
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    okStructural: okStructural === true,
+    scenarioVerified: genuine === true,
+    scenarioBudget: 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
+    liveEligibility: OPS_PILOT_B6_LIVE_ELIGIBILITY === true,
+    genuineBranchReached: genuine === true,
+  });
+}
+export function finalizeB6ProgramCloseout(input = {}) {
+  const sealedRecords = input && Array.isArray(input.sealedRecords) ? input.sealedRecords : null;
+  if (!sealedRecords) {
+    return closeoutResult(false, 'DENY_CLOSEOUT', ['SEALED_RECORDS_REQUIRED'], false);
+  }
+  const seenScenarios = new Set();
+  const seenTuples = new Set();
+  const seenAttempts = new Set();
+  const seenSessions = new Set();
+  const seenPlans = new Set();
+  let pins = null;
+  for (const record of sealedRecords) {
+    const check = verifyScenarioEvidence(record);
+    if (check.ok !== true) return closeoutResult(false, 'DENY_SEAL', check.reasons, false);
+    if (isAuthenticLiveB6Acceptance(record) === true || isAuthenticLiveB6Acceptance(check.record) === true) {
+      return closeoutResult(false, 'DENY_LATCH', ['SEAL_IS_NOT_AUTHENTIC_LATCH'], false);
+    }
+    const row = check.record;
+    if (seenScenarios.has(row.scenarioId)) {
+      return closeoutResult(false, 'DENY_DUPLICATE_SCENARIO', ['DUPLICATE_SCENARIO'], false);
+    }
+    seenScenarios.add(row.scenarioId);
+    if (seenAttempts.has(row.attemptId)) {
+      return closeoutResult(false, 'DENY_CROSS_ATTEMPT_TRANSPLANT', ['ATTEMPT_REUSED'], false);
+    }
+    if (seenSessions.has(row.sessionRefCommitment)) {
+      return closeoutResult(false, 'DENY_CROSS_ATTEMPT_TRANSPLANT', ['SESSION_REUSED'], false);
+    }
+    if (seenPlans.has(row.operationPlanSha256)) {
+      return closeoutResult(false, 'DENY_CROSS_ATTEMPT_TRANSPLANT', ['PLAN_REUSED'], false);
+    }
+    seenAttempts.add(row.attemptId);
+    seenSessions.add(row.sessionRefCommitment);
+    seenPlans.add(row.operationPlanSha256);
+    const tuple = `${row.attemptId}\n${row.sessionRefCommitment}\n${row.operationPlanSha256}`;
+    if (seenTuples.has(tuple)) {
+      return closeoutResult(false, 'DENY_CROSS_ATTEMPT_TRANSPLANT', ['TUPLE_NOT_DISTINCT'], false);
+    }
+    seenTuples.add(tuple);
+    const pinKey = [
+      row.programId,
+      row.closeoutSetId,
+      row.canonicalMainSha,
+      row.rule02Blob,
+      row.rule02Digest,
+      row.governanceRevision,
+    ].join('|');
+    if (pins == null) pins = pinKey;
+    else if (pins !== pinKey) return closeoutResult(false, 'DENY_PIN_SET', ['MIXED_PROGRAM_PINS'], false);
+  }
+  const missing = B6_REQUIRED_CLOSEOUT_SCENARIOS.filter((id) => !seenScenarios.has(id));
+  const structural = missing.length === 0;
+  const capability = assessB6GenuineProgramComplete(sealedRecords);
+  return closeoutResult(
+    true,
+    'ALLOW_STRUCTURAL',
+    structural
+      ? ['OFFLINE_PROGRAM_INCOMPLETE', 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED']
+      : ['PROGRAM_INCOMPLETE', ...missing.map((id) => `MISSING_${id}`)],
+    structural,
+    capability,
+  );
+}
+
+export function assessB6GenuineProgramComplete(sealedRecords) {
+  const trust = resolveOwnedScenarioEvidenceTrust(SCENARIO_TRUST_DOMAIN);
+  if (!Array.isArray(sealedRecords)) {
+    return Object.freeze({
+      programStatus: 'INCOMPLETE',
+      genuineProgramComplete: 'NOT_CAPABLE',
+      genuineIndependentTrust: false,
+      fixtureDerived: false,
+      syntheticCapability: false,
+      reasons: Object.freeze(['SEALED_RECORDS_REQUIRED']),
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      executed: false,
+    });
+  }
+  const reasons = [];
+  if (trust.ok !== true || trust.provisioned !== true) reasons.push('TRUST_UNPROVISIONED');
+  const seenScenarios = new Set();
+  const seenAttempts = new Set();
+  const seenSessions = new Set();
+  const seenPlans = new Set();
+  const seenAuthority = new Set();
+  let pins = null;
+  for (const record of sealedRecords) {
+    if (
+      record
+      && (
+        record.signerKid === 'S2_B6_OWNED_SCENARIO_TRUST_V1'
+        || record.signerKid === 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE'
+        || record.fixtureClass === 'INDEPENDENTLY_ATTESTED'
+        || record.fixtureClass === 'FIXTURE_CRYPTO_NON_AUTHORITATIVE'
+        || record.fixtureClass === 'FIXTURE_STRUCTURAL'
+        || record.syntheticCapability === true
+      )
+    ) {
+      reasons.push('SYNTHETIC_OR_SELF_OWNED_TRUST');
+    }
+    const check = verifyScenarioEvidence(record);
+    if (check.ok !== true || check.scenarioVerified !== true || check.genuineIndependentTrust !== true) {
+      reasons.push('INDEPENDENT_ATTESTATION_REQUIRED');
+      continue;
+    }
+    const row = check.record;
+    if (row.fixtureClass !== 'OWNED_DOMAIN_ATTESTATION' || row.lifecycleTerminalReason === 'NOT_EXECUTED') {
+      reasons.push('FIXTURE_OR_INCOMPLETE_LIFECYCLE');
+    }
+    if (seenScenarios.has(row.scenarioId)) reasons.push('DUPLICATE_SCENARIO');
+    seenScenarios.add(row.scenarioId);
+    if (seenAttempts.has(row.attemptId)) reasons.push('ATTEMPT_REUSED');
+    if (seenSessions.has(row.sessionRefCommitment)) reasons.push('SESSION_REUSED');
+    if (seenPlans.has(row.operationPlanSha256)) reasons.push('PLAN_REUSED');
+    seenAttempts.add(row.attemptId);
+    seenSessions.add(row.sessionRefCommitment);
+    seenPlans.add(row.operationPlanSha256);
+    const authority = row.authorityConsumptionSha256;
+    if (!isSha256Hex(authority)) reasons.push('MISSING_AUTHORITY_CONSUMPTION');
+    if (authority === row.presentationIdCommitment) reasons.push('AUTHORITY_SUBSTITUTED_PRESENTATION');
+    if (seenAuthority.has(authority)) reasons.push('AUTHORITY_CONSUMPTION_REUSED');
+    seenAuthority.add(authority);
+    const pinKey = [row.programId, row.closeoutSetId, row.canonicalMainSha, row.rule02Blob, row.rule02Digest, row.governanceRevision].join('|');
+    if (pins == null) pins = pinKey;
+    else if (pins !== pinKey) reasons.push('MIXED_PROGRAM_PINS');
+    if (!isSha256Hex(row.observationDigest)) reasons.push('MISSING_OBSERVATIONS');
+    if (row.canonicalMainSha !== B6_APPROVED_CANONICAL_MAIN_SHA) reasons.push('CANONICAL_MAIN_MISMATCH');
+    if (row.rule02Blob !== B6_APPROVED_RULE02_BLOB) reasons.push('RULE02_BLOB_MISMATCH');
+    if (row.rule02Digest !== B6_APPROVED_RULE02_SHA256) reasons.push('RULE02_DIGEST_MISMATCH');
+    if (row.governanceRevision !== B6_APPROVED_GOVERNANCE_REVISION) reasons.push('GOVERNANCE_REVISION_MISMATCH');
+  }
+  for (const id of B6_REQUIRED_CLOSEOUT_SCENARIOS) {
+    if (!seenScenarios.has(id)) reasons.push(`MISSING_${id}`);
+  }
+  const unique = Object.freeze([...new Set(reasons)]);
+  const complete = unique.length === 0
+    && trust.provisioned === true
+    && seenScenarios.size === B6_REQUIRED_CLOSEOUT_SCENARIOS.length;
+  return Object.freeze({
+    programStatus: complete ? 'COMPLETE' : 'INCOMPLETE',
+    genuineProgramComplete: complete ? 'CAPABLE' : 'NOT_CAPABLE',
+    genuineIndependentTrust: complete === true,
+    fixtureDerived: false,
+    syntheticCapability: false,
+    reasons: unique,
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    executed: false,
+  });
+}
+
+export function ownedFiveRoleCompleteCapabilityRecords() {
+  const scenarios = B6_REQUIRED_CLOSEOUT_SCENARIOS;
+  const fixtureSignature = Buffer.alloc(64, 3).toString('base64');
+  return Object.freeze(scenarios.map((scenarioId, index) => {
+    const n = index + 1;
+    const body = {
+      schemaVersion: B6_SCENARIO_EVIDENCE_SCHEMA_VERSION,
+      attestationRole: S2_B6_SCENARIO_EVIDENCE_ATTESTATION,
+      programId: 'B6_OWNED_CAPABILITY_PROGRAM',
+      scenarioId,
+      programRole: PROGRAM_ROLE_BY_SCENARIO[scenarioId],
+      attemptId: `OWNED_ATTEMPT_${scenarioId}`,
+      sessionRefCommitment: sha256Utf8(`owned-session-${scenarioId}`),
+      operationPlanSha256: sha256Utf8(`owned-plan-${n}`),
+      closeoutSetId: 'B6_OWNED_CAPABILITY_CLOSEOUT',
+      observationDigest: sha256Utf8(`owned-observation-${scenarioId}`),
+      presentationIdCommitment: sha256Utf8(`owned-presentation-${scenarioId}`),
+      authorityConsumptionSha256: sha256Utf8(`owned-authority-${scenarioId}`),
+      presentationBindingCommitment: sha256Utf8(`owned-binding-${scenarioId}`),
+      acceptanceClass: 'STRUCTURAL_CONTRACT_VALIDATION',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      lifecycleTerminalReason: 'LIFECYCLE_COMPLETE',
+      fixtureClass: 'FIXTURE_CRYPTO_NON_AUTHORITATIVE',
+      canonicalMainSha: '57422305a7db3b035131bf3541704bad92840e57',
+      rule02Blob: '73feaff30450d2a313eeb2c10b3a84d962baebb2',
+      rule02Digest: '02f252bbe908496d0be2706134e7dc96538780ba5e6693e988c032eccb0c492e',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_EXECUTABLE_CONTRACT_CORRECTIVE_GOVERNANCE_20261204',
+      syntheticCapability: true,
+    };
+    const canonical = canonicalSealBody(body);
+    return Object.freeze({
+      ...body,
+      contentSha256: sha256Utf8(canonical),
+      signature: fixtureSignature,
+      signatureAlgorithm: 'ed25519',
+      signerKid: FIXTURE_CRYPTO_KID,
+    });
+  }));
+}
+export function projectB6DualChannelStatus(source = {}) {
+  const subject = source && typeof source === 'object' ? source : {};
+  const authentic = OPS_PILOT_B6_LIVE_ELIGIBILITY === true
+    && subject.authenticLiveAcceptance === true
+    && (
+      isAuthenticLiveB6Acceptance(subject) === true
+      || isAuthenticLiveB6Acceptance(subject.aggregate) === true
+    );
+  const structural = subject.okStructural === true || subject.decision === 'ALLOW_STRUCTURAL';
+  return Object.freeze({
+    ok: authentic,
+    okStructural: structural === true,
+    scenarioVerified: false,
+    authenticLiveAcceptance: authentic,
+    grantsAuthority: false,
+    programStatus: 'INCOMPLETE',
+    scenarioBudget: 'FUTURE_SEPARATE_OWNER_AUTHORIZATION_REQUIRED',
+    liveEligibility: OPS_PILOT_B6_LIVE_ELIGIBILITY === true,
+  });
+}
+
+export function evaluateB6SqlCountObservation(source) {
+  const attempted = source && source.sqlAttempted;
+  const success = source && source.sqlObservedSuccess;
+  const contradictory = Number.isSafeInteger(attempted)
+    && Number.isSafeInteger(success)
+    && (success > attempted || attempted < 0 || success < 0);
+  const counts = countedSql(source);
+  if (!counts) {
+    return Object.freeze({
+      ok: false,
+      decision: contradictory ? 'DENY_CONTRADICTORY_SQL_COUNTS' : 'DENY_MISSING_SQL_COUNTS',
+      sqlAttempted: null,
+      sqlObservedSuccess: null,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+  }
+  return Object.freeze({
+    ok: true,
+    decision: 'SQL_COUNTS_OBSERVED',
+    sqlAttempted: counts.sqlAttempted,
+    sqlObservedSuccess: counts.sqlObservedSuccess,
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+  });
+}
+
+export function assessB6CaseOutcome(entry) {
+  if (!entry || typeof entry !== 'object') {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_UNKNOWN_OUTCOME',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+  }
+  if (!caseCountsTruthful(entry)) {
+    const outcome = entry.transactionOutcome;
+    const decision = typeof outcome !== 'string' || !KNOWN_TRANSACTION_OUTCOMES.has(outcome)
+      ? 'DENY_UNKNOWN_OUTCOME'
+      : 'DENY_CONTRADICTORY_OR_NON_ACCEPTANCE';
+    return Object.freeze({
+      ok: false,
+      decision,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+  }
+  return Object.freeze({
+    ok: true,
+    decision: 'COUNTS_COHERENT',
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    scenarioVerified: false,
+  });
 }
 
 const lifecycleReceiptSlots = new WeakMap();
@@ -1765,6 +3090,11 @@ function r8SeamPlan(attemptId) {
       authorization: 'INCLUDED_IN_GRANT_BUDGET',
     }],
     workerMcpProductionAuthority: 'DENY',
+    scenarioRole: 'P_BIND_RELEASE',
+    attemptRole: 'POSITIVE_BIND_RELEASE',
+    scenarioId: 'P_BIND_RELEASE',
+    preExecutionReplayTargetRule: 'NOT_APPLICABLE',
+
   });
 }
 
