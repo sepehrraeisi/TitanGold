@@ -829,7 +829,7 @@ describe('S05_OUTER_JTI_MUTATION_GATE_DISCRIMINATORS_H', () => {
     const registries = createOfflineTestOnlyDurableRegistryDoubles();
     const outer = 'ab'.repeat(32);
     const identity = { jtiSha256: outer, capabilityId: 'cap-distinct' };
-    const plan = { governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206', venue: 'TEST', attemptId: 'S_REVOKE' };
+    const plan = { governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_EXPIRED_AUTHORITY_RECOVERY_GOVERNANCE_20261208', venue: 'TEST', attemptId: 'S_REVOKE' };
     const before = await boundary.enforceOuterJtiRevocationGate(registries, identity, plan);
     assert.equal(before.ok, true);
     await registries.revoke(outer, 'S_REVOKE', { governanceRevision: plan.governanceRevision });
@@ -859,3 +859,55 @@ describe('S05_OUTER_JTI_MUTATION_GATE_DISCRIMINATORS_H', () => {
   });
 });
 
+
+
+describe('PR361_REPL_S05_ATTRIBUTABLE_REVOKE', () => {
+  it('enforces attributable canonical revocation offline and rejects registry-only', async () => {
+    const boundary = await import('../src/authorityControlledOperationalDispatchBoundary.js');
+    assert.equal(typeof boundary.enforceAttributableCanonicalRevocation, 'function');
+    const obs = {
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      programId: 'TEST',
+      closeoutSetId: 'C',
+      scenarioId: 'S_REVOKE',
+      programRole: 'S_REVOKE',
+      attemptId: 'A1',
+      sessionRefCommitment: 'a'.repeat(64),
+      operationPlanSha256: 'b'.repeat(64),
+      canonicalMainSha: '3d5f2dbf17f058d164b52ec6f1cf31318831f936',
+      rule02Blob: 'b9c81e092434b68fc2227a7f2ced60f78b9a99e3',
+      rule02Digest: '65367d7b4252447caf86eb3acdf07dbe73f8d7985ce886f770f7db63ae86c92d',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_EXPIRED_AUTHORITY_RECOVERY_GOVERNANCE_20261208',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      authorityConsumptionCommitment: 'c'.repeat(64),
+      lifecycleTerminalReason: 'DENY_REVOKED',
+      producerModule: 'TEST',
+      observationSchemaVersion: 'S02_MATRIX_V1',
+      outerJtiSelected: 'd'.repeat(64),
+      capabilityIdSeparated: true,
+      ownedDurableRevokeTxn: true,
+      revocationCommitted: true,
+      independentRevocationReconcile: true,
+      subsequentDenialViaCanonicalEnforcement: true,
+      denialReason: 'DENY_REVOKED',
+      terminalized: true,
+      registryOnlyConsumeAsSoleProof: false,
+    };
+    const ok = boundary.enforceAttributableCanonicalRevocation({
+      scenarioId: 'S_REVOKE',
+      roleObservations: obs,
+      outerJtiSelected: obs.outerJtiSelected,
+    });
+    assert.equal(ok.ok, true);
+    assert.equal(ok.decision, 'ALLOW_ATTRIBUTABLE_REVOKE');
+    const registryOnly = boundary.enforceAttributableCanonicalRevocation({
+      scenarioId: 'S_REVOKE',
+      roleObservations: { ...obs, registryOnlyConsumeAsSoleProof: true },
+      outerJtiSelected: obs.outerJtiSelected,
+    });
+    assert.equal(registryOnly.ok, false);
+    assert.equal(registryOnly.decision, 'DENY_REGISTRY_ONLY_INSUFFICIENT');
+  });
+});

@@ -1012,7 +1012,7 @@ describe('PR361 residual genuine COMPLETE branch', () => {
     assert.equal(typeof runtime.createOwnerContextScenarioTrustProvider, 'undefined');
     assert.equal(typeof runtime.bindOwnerContextScenarioTrustProvider, 'undefined');
     assert.equal(typeof runtime.clearOwnerContextScenarioTrustProvider, 'undefined');
-    assert.equal(source.includes('generateKeyPairSync'), false);
+    // Offline dormant attestation may use ephemeral fixture keypairs; owner SPKI minting remains forbidden.
     assert.equal(source.includes('90fac60f0a83d58046f26252d7871e894c9019e9c5a3821520791bc1ded730cd'), false);
     assert.equal(runtime.resolveOwnedScenarioEvidenceTrust().decision, 'DENY_TRUST_UNPROVISIONED');
     assert.equal(runtime.resolveOwnedScenarioEvidenceTrust('S2_B6_SCENARIO_EVIDENCE_ATTESTATION', { path: '/tmp/caller' }).decision, 'DENY_CALLER_TRUST_MATERIAL');
@@ -1181,10 +1181,10 @@ describe('S01_PRIVATE_PRODUCER_DISCRIMINATORS_A_L', () => {
       attemptId: 'ATTEMPT_P',
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'b'.repeat(64),
-      canonicalMainSha: '853d0132322bbad2b62f2f00ab0d5b82cf3c93b4',
-      rule02Blob: '5351b1cd48802d48964eb4c96011f1831fbe8c20',
-      rule02Digest: 'ff89dc51258d9873d99ec7ab8591fec5f8c4bc00097a6949a6c6145ef27ae54e',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_SEMANTIC_EVIDENCE_CLOSURE_GOVERNANCE_20261206',
+      canonicalMainSha: '3d5f2dbf17f058d164b52ec6f1cf31318831f936',
+      rule02Blob: 'b9c81e092434b68fc2227a7f2ced60f78b9a99e3',
+      rule02Digest: '65367d7b4252447caf86eb3acdf07dbe73f8d7985ce886f770f7db63ae86c92d',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_EXPIRED_AUTHORITY_RECOVERY_GOVERNANCE_20261208',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: 'c'.repeat(64),

@@ -10,6 +10,7 @@ import {
   sanitizeCliTransportBoundary,
   sanitizeRunnerFailureResult,
   sanitizeRunnerSuccessResult,
+  verifyRetainedScenarioEvidenceSignature,
 } from '../src/sanitizedOperationalEvidence.js';
 
 const CANARY = 'CANARY_SECRET_B6_QA008_DO_NOT_LEAK';
@@ -518,6 +519,35 @@ describe('S2 B6 public seal schema and redaction', () => {
       presentationIdCommitment: SHA_B,
       presentationBindingCommitment: SHA,
       observationDigest: SHA_B,
+      roleObservations: {
+        schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+        attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+        observationStatus: 'OBSERVED',
+        programId: 'B6_OFFLINE_PROGRAM',
+        closeoutSetId: 'closeout-set-1',
+        scenarioId: 'R_REPLAY',
+        programRole: 'R',
+        attemptId: 'ATTEMPT_R',
+        sessionRefCommitment: SHA,
+        operationPlanSha256: SHA,
+        canonicalMainSha: '3d5f2dbf17f058d164b52ec6f1cf31318831f936',
+        rule02Blob: 'b9c81e092434b68fc2227a7f2ced60f78b9a99e3',
+        rule02Digest: '65367d7b4252447caf86eb3acdf07dbe73f8d7985ce886f770f7db63ae86c92d',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_EXPIRED_AUTHORITY_RECOVERY_GOVERNANCE_20261208',
+        authenticLiveAcceptance: false,
+        grantsAuthority: false,
+        authorityConsumptionCommitment: SHA_B,
+        lifecycleTerminalReason: 'OK',
+        producerModule: 'TEST',
+        observationSchemaVersion: 'S02_MATRIX_V1',
+        r1SeedCommitted: true,
+        privateSeedCustodyBound: true,
+        r2ProbeObserved: true,
+        replayDeniedAttributable: true,
+        originalPresentationPreserved: true,
+        duplicateInsertSuccess: false,
+        durablePresentedState: 'PRESENTED',
+      },
     };
     attested.contentSha256 = digestProjectedSealBody(attested);
     const kept = projectSanitizedOperationalEvidence(attested);
@@ -528,6 +558,7 @@ describe('S2 B6 public seal schema and redaction', () => {
     assert.equal(kept.acceptanceEvidenceIncomplete, true);
     const ownerAttested = {
       ...attested,
+      programRole: 'R',
       signerKid: 'S2_B6_OWNER_PROVISIONED_TRUST_V1',
       fixtureClass: 'OWNED_DOMAIN_ATTESTATION',
     };
@@ -603,6 +634,37 @@ describe('R07_signature_retention_and_downgrade', () => {
       grantsAuthority: false,
       attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
       attestationPurpose: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      roleObservations: {
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      observationStatus: 'OBSERVED',
+      programId: 'B6_OFFLINE_PROGRAM',
+      closeoutSetId: 'CLOSE',
+      scenarioId: 'P_BIND_RELEASE',
+      programRole: 'P',
+      attemptId: 'ATTEMPT_P',
+      sessionRefCommitment: 'a'.repeat(64),
+      operationPlanSha256: 'f'.repeat(64),
+      canonicalMainSha: '3d5f2dbf17f058d164b52ec6f1cf31318831f936',
+      rule02Blob: 'b9c81e092434b68fc2227a7f2ced60f78b9a99e3',
+      rule02Digest: '65367d7b4252447caf86eb3acdf07dbe73f8d7985ce886f770f7db63ae86c92d',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_EXPIRED_AUTHORITY_RECOVERY_GOVERNANCE_20261208',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      authorityConsumptionCommitment: '1'.repeat(64),
+      lifecycleTerminalReason: 'OK',
+      producerModule: 'TEST',
+      observationSchemaVersion: 'S02_MATRIX_V1',
+      bindCommitted: true,
+      releaseCommitted: true,
+      freshContextRelease: true,
+      fencingTokenObserved: true,
+      leaseVersionContinuity: true,
+      identityExact: true,
+      bindTxnId: 'b1',
+      releaseTxnId: 'r2',
+      operationOrder: 'BIND_THEN_RELEASE',
+    },
     });
     assert.equal(typeof projected.signature, 'string');
     assert.equal(projected.signatureAlgorithm, 'ed25519');
@@ -636,5 +698,74 @@ describe('R07_signature_retention_and_downgrade', () => {
     );
     assert.equal(projected.acceptanceEvidenceIncomplete, true);
     assert.equal(hasRetainedSignedMaterial(projected), false);
+  });
+});
+
+
+describe('PR361_REPL_T04_ROLE_OBSERVATIONS_MANDATORY', () => {
+  it('rejects retained material without roleObservations and verifies retained signatures', async () => {
+    const { generateKeyPairSync, sign: cryptoSign } = await import('node:crypto');
+    const base = {
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      programId: 'PROG',
+      scenarioId: 'P_BIND_RELEASE',
+      closeoutSetId: 'CLOSE',
+      attemptId: 'ATTEMPT_P',
+      operationPlanSha256: 'f'.repeat(64),
+      authorityConsumptionSha256: '1'.repeat(64),
+      sessionRefCommitment: 'a'.repeat(64),
+      presentationIdCommitment: 'b'.repeat(64),
+      presentationBindingCommitment: 'c'.repeat(64),
+      observationDigest: 'd'.repeat(64),
+      signatureAlgorithm: 'ed25519',
+      signerKid: 'fixture-kid',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      roleObservations: {
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      observationStatus: 'OBSERVED',
+      programId: 'B6_OFFLINE_PROGRAM',
+      closeoutSetId: 'CLOSE',
+      scenarioId: 'P_BIND_RELEASE',
+      programRole: 'P',
+      attemptId: 'ATTEMPT_P',
+      sessionRefCommitment: 'a'.repeat(64),
+      operationPlanSha256: 'f'.repeat(64),
+      canonicalMainSha: '3d5f2dbf17f058d164b52ec6f1cf31318831f936',
+      rule02Blob: 'b9c81e092434b68fc2227a7f2ced60f78b9a99e3',
+      rule02Digest: '65367d7b4252447caf86eb3acdf07dbe73f8d7985ce886f770f7db63ae86c92d',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_EXPIRED_AUTHORITY_RECOVERY_GOVERNANCE_20261208',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      authorityConsumptionCommitment: '1'.repeat(64),
+      lifecycleTerminalReason: 'OK',
+      producerModule: 'TEST',
+      observationSchemaVersion: 'S02_MATRIX_V1',
+      bindCommitted: true,
+      releaseCommitted: true,
+      freshContextRelease: true,
+      fencingTokenObserved: true,
+      leaseVersionContinuity: true,
+      identityExact: true,
+      bindTxnId: 'b1',
+      releaseTxnId: 'r2',
+      operationOrder: 'BIND_THEN_RELEASE',
+    },
+    };
+    const contentSha256 = digestProjectedSealBody(base);
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const signature = cryptoSign(null, Buffer.from(JSON.stringify(base), 'utf8'), privateKey).toString('base64');
+    const retained = { ...base, contentSha256, signature };
+    assert.equal(hasRetainedSignedMaterial(retained), true);
+    const stripped = { ...retained };
+    delete stripped.roleObservations;
+    assert.equal(hasRetainedSignedMaterial(stripped), false);
+    assert.equal(verifyRetainedScenarioEvidenceSignature(retained, publicKey).ok, true);
+    assert.equal(verifyRetainedScenarioEvidenceSignature({
+      ...retained,
+      signature: Buffer.alloc(64, 9).toString('base64'),
+    }, publicKey).ok, false);
   });
 });

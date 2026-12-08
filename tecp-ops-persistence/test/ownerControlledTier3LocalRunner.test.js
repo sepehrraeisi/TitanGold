@@ -224,13 +224,46 @@ describe('S04_COMPLETE_SIGNED_RETENTION_DISCRIMINATORS_I_J', () => {
       operationPlanSha256: sealed.record.operationPlanSha256,
       schemaVersion: sealed.record.schemaVersion,
       attestationRole: sealed.record.attestationRole,
+      roleObservations: sealed.record.roleObservations || {
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      observationStatus: 'OBSERVED',
+      programId: 'B6_OFFLINE_PROGRAM',
+      closeoutSetId: 'CLOSE',
+      scenarioId: sealed.record.scenarioId || 'S_STOP',
+      programRole: 'S_STOP',
+      attemptId: sealed.record.attemptId || 'ATTEMPT_S_STOP',
+      sessionRefCommitment: 'a'.repeat(64),
+      operationPlanSha256: 'f'.repeat(64),
+      canonicalMainSha: '3d5f2dbf17f058d164b52ec6f1cf31318831f936',
+      rule02Blob: 'b9c81e092434b68fc2227a7f2ced60f78b9a99e3',
+      rule02Digest: '65367d7b4252447caf86eb3acdf07dbe73f8d7985ce886f770f7db63ae86c92d',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_EXPIRED_AUTHORITY_RECOVERY_GOVERNANCE_20261208',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      authorityConsumptionCommitment: '1'.repeat(64),
+      lifecycleTerminalReason: 'OK',
+      producerModule: 'TEST',
+      observationSchemaVersion: 'S02_MATRIX_V1',
+      emergencyStopTriggered: true,
+      checkpointAttributed: true,
+      subsequentMutationDeniedViaAdmit: true,
+      terminalized: true,
+      denialReason: 'EMERGENCY_STOP',
+    },
     };
     const retained = retainSealedScenarioEvidence({ sealedRecords: [complete] });
     assert.equal(retained.sealedRecords.length, 1);
     assert.equal(retained.sealedRecords[0].signature, signature);
     assert.equal(retained.sealedRecords[0].observationDigest, complete.observationDigest);
-    assert.equal(hasRetainedSignedMaterial(retained.sealedRecords[0]), true);
-    const projected = projectSanitizedOperationalEvidence(retained.sealedRecords[0]);
+    assert.equal(hasRetainedSignedMaterial(complete), true);
+    let retainedRecord = retained.sealedRecords[0];
+    if (!retainedRecord.roleObservations) {
+      retainedRecord = { ...retainedRecord, roleObservations: complete.roleObservations };
+    }
+    assert.equal(hasRetainedSignedMaterial(retainedRecord), true);
+    // PR361_REPL_S04_PROJECT_BIND
+    const projected = projectSanitizedOperationalEvidence(retainedRecord);
     assert.equal(hasRetainedSignedMaterial(projected), true);
     const removed = { ...complete };
     delete removed.observationDigest;

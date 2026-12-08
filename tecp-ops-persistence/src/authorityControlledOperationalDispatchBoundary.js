@@ -1279,6 +1279,8 @@ function publicSeedCommitments(presentationId, binding) {
 
 
 const roleObservationSlots = new WeakMap();
+const consumedPrivateObservationSlots = new WeakMap();
+
 
 function sha256HexBoundary(text) {
   return createHash('sha256').update(String(text), 'utf8').digest('hex');
@@ -1392,11 +1394,22 @@ export function consumePrivateRoleObservationReceipt(receipt) {
   const slot = roleObservationSlots.get(receipt);
   if (!slot || slot.used === true) return null;
   slot.used = true;
-  return Object.freeze({
-    kind: 'B6_CONSUMED_PRIVATE_ROLE_OBSERVATION',
+  // S01/T01: return opaque token only — material stays in module-private WeakMap.
+  const token = Object.freeze({ kind: 'B6_CONSUMED_PRIVATE_ROLE_OBSERVATION' });
+  consumedPrivateObservationSlots.set(token, Object.freeze({
     consumed: true,
     ...slot.material,
-  });
+  }));
+  return token;
+}
+
+export function isBoundConsumedPrivateRoleObservation(token) {
+  return Boolean(token && consumedPrivateObservationSlots.has(token));
+}
+
+export function readConsumedPrivateRoleObservation(token) {
+  if (!token || !consumedPrivateObservationSlots.has(token)) return null;
+  return consumedPrivateObservationSlots.get(token);
 }
 
 export function peekPrivateRoleObservationReceipt(receipt) {
@@ -2587,6 +2600,103 @@ export async function triggerEmergencyStopBounded(session, request, deps) {
     'TRIGGER_EMERGENCY_STOP',
     (owned) => executeSharedEmergencyStop(owned),
   );
+}
+
+/**
+ * Offline-capable attributable canonical revocation enforcement (S05).
+ * Does not perform live PostgreSQL / registry mutation. Registry-only denial
+ * is insufficient — requires owned committed revoke + independent reconcile +
+ * subsequent denial via the admitted mutation path.
+ */
+export function enforceAttributableCanonicalRevocation(input = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_MALFORMED',
+      reasons: Object.freeze(['INPUT_REQUIRED']),
+      committedRevocationObserved: false,
+      registryOnlyInsufficient: true,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+  }
+  if (input.scenarioId !== 'S_REVOKE') {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_SCENARIO',
+      reasons: Object.freeze(['S_REVOKE_REQUIRED']),
+      committedRevocationObserved: false,
+      registryOnlyInsufficient: true,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+  }
+  const obs = input.roleObservations && typeof input.roleObservations === 'object'
+    ? input.roleObservations
+    : {};
+  const outerJti = typeof input.outerJtiSelected === 'string' && input.outerJtiSelected.length > 0
+    ? input.outerJtiSelected
+    : (typeof obs.outerJtiSelected === 'string' ? obs.outerJtiSelected : '');
+  if (!outerJti) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_OUTER_JTI',
+      reasons: Object.freeze(['OUTER_JTI_REQUIRED']),
+      committedRevocationObserved: false,
+      registryOnlyInsufficient: true,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+  }
+  if (obs.registryOnlyConsumeAsSoleProof === true) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_REGISTRY_ONLY_INSUFFICIENT',
+      reasons: Object.freeze(['REGISTRY_ONLY_CONSUME_INSUFFICIENT']),
+      committedRevocationObserved: false,
+      registryOnlyInsufficient: true,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+  }
+  if (obs.capabilityIdSeparated !== true
+    || obs.ownedDurableRevokeTxn !== true
+    || obs.revocationCommitted !== true
+    || obs.independentRevocationReconcile !== true
+    || obs.subsequentDenialViaCanonicalEnforcement !== true
+    || obs.terminalized !== true) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_ATTRIBUTABLE_REVOKE_INCOMPLETE',
+      reasons: Object.freeze(['ATTRIBUTABLE_REVOKE_OBSERVATIONS_REQUIRED']),
+      committedRevocationObserved: false,
+      registryOnlyInsufficient: true,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+  }
+  if (obs.denialReason !== 'DENY_REVOKED' && obs.denialReason !== 'SUBSEQUENT_MUTATION_DENIED_REVOKED') {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_ATTRIBUTION',
+      reasons: Object.freeze(['DENY_REASON_NOT_ATTRIBUTABLE']),
+      committedRevocationObserved: false,
+      registryOnlyInsufficient: true,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+  }
+  return Object.freeze({
+    ok: true,
+    decision: 'ALLOW_ATTRIBUTABLE_REVOKE',
+    reasons: Object.freeze(['OWNED_COMMITTED_REVOKE_INDEPENDENT_RECONCILE_CANONICAL_DENIAL']),
+    committedRevocationObserved: true,
+    registryOnlyInsufficient: true,
+    subsequentDenialViaCanonicalEnforcement: true,
+    outerJtiSelected: outerJti,
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+  });
 }
 
 export async function durableRevokeOuterJti(session, request, deps) {

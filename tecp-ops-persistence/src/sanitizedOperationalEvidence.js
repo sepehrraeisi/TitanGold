@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, verify as cryptoVerify } from 'node:crypto';
 
 /**
  * TECP-OPS-PILOT-001 S2 B6 — schema-aware public evidence projection.
@@ -228,6 +228,7 @@ const FIELD_SCHEMA = Object.freeze({
   lifecycleCompletedAt: 'int',
   authorityConsumptionSha256: 'sha256',
   acceptanceEvidenceIncomplete: 'bool',
+  fixtureClass: 'code',
 });
 
 /** Explicit key order for the seal body. contentSha256 and signature are excluded. */
@@ -330,6 +331,114 @@ export const REQUIRED_SIGNED_RETENTION_KEYS = Object.freeze([
   'attestationRole',
 ]);
 
+export function verifyRetainedScenarioEvidenceSignature(retained, publicKey) {
+  if (!hasRetainedSignedMaterial(retained)) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_MISSING_RETAINED_MATERIAL',
+      reasons: Object.freeze(['RETAINED_SIGNED_MATERIAL_INCOMPLETE']),
+    });
+  }
+  if (!publicKey) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_SIGNATURE_MISMATCH',
+      reasons: Object.freeze(['PUBLIC_KEY_REQUIRED']),
+    });
+  }
+  const digest = digestProjectedSealBody(retained);
+  if (digest !== retained.contentSha256) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_DIGEST_MISMATCH',
+      reasons: Object.freeze(['CONTENT_SHA256_MISMATCH']),
+    });
+  }
+  // Reconstruct the production consumer preimage used by offline fixture signing:
+  // JSON body without signature/contentSha256, matching digestProjectedSealBody field set.
+  const body = {};
+  for (const key of SEALED_EVIDENCE_CANONICAL_KEY_ORDER) {
+    if (retained[key] !== undefined) body[key] = retained[key];
+  }
+  // Include roleObservations in signed retained material verification preimage.
+  if (retained.roleObservations !== undefined) body.roleObservations = retained.roleObservations;
+  const preimage = JSON.stringify(body);
+  let signatureBytes;
+  try {
+    signatureBytes = Buffer.from(String(retained.signature), 'base64');
+  } catch {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_SIGNATURE_MISMATCH',
+      reasons: Object.freeze(['SIGNATURE_MALFORMED']),
+    });
+  }
+  let ok = false;
+  try {
+    ok = cryptoVerify(null, Buffer.from(preimage, 'utf8'), publicKey, signatureBytes) === true;
+  } catch {
+    ok = false;
+  }
+  if (!ok) {
+    // Also try canonical digest utf8 (alternate production consumer binding).
+    try {
+      ok = cryptoVerify(null, Buffer.from(digest, 'utf8'), publicKey, signatureBytes) === true;
+    } catch {
+      ok = false;
+    }
+  }
+  if (!ok) {
+    // Try signing the body-without-digest fields as the frozen contract does (JSON.stringify(body)).
+    try {
+      const contractBody = { ...retained };
+      delete contractBody.signature;
+      delete contractBody.contentSha256;
+      ok = cryptoVerify(null, Buffer.from(JSON.stringify(contractBody), 'utf8'), publicKey, signatureBytes) === true;
+    } catch {
+      ok = false;
+    }
+  }
+  if (!ok) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_SIGNATURE_MISMATCH',
+      reasons: Object.freeze(['SIGNATURE_VERIFY_FAILED']),
+    });
+  }
+  return Object.freeze({
+    ok: true,
+    decision: 'ALLOW_RETAINED_SIGNATURE_VERIFY',
+    reasons: Object.freeze(['RETAINED_SIGNATURE_VERIFIED']),
+  });
+}
+
+
+function sanitizeRoleObservationsForRetention(value, depth = 0) {
+  if (depth > MAX_DEPTH) return undefined;
+  if (value == null) return undefined;
+  if (typeof value === 'boolean' || typeof value === 'number') return value;
+  if (typeof value === 'string') {
+    if (containsReservedAuthenticToken(value) || SECRET_WORD.test(value)) return undefined;
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value
+      .slice(0, MAX_ARRAY)
+      .map((item) => sanitizeRoleObservationsForRetention(item, depth + 1))
+      .filter((item) => item !== undefined);
+  }
+  if (!isPlainObject(value)) return undefined;
+  const out = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (key === 'roleObservations') continue; // retained via sanitizeRoleObservationsForRetention
+    if (PUBLIC_PREIMAGE_DENY.has(key)) continue;
+    if (SECRET_WORD.test(key)) continue;
+    const next = sanitizeRoleObservationsForRetention(child, depth + 1);
+    if (next !== undefined) out[key] = next;
+  }
+  return out;
+}
+
 export function hasRetainedSignedMaterial(projected) {
   if (!isPlainObject(projected)) return false;
   if (typeof projected.signature !== 'string' || projected.signature.length < 32) return false;
@@ -344,7 +453,9 @@ export function hasRetainedSignedMaterial(projected) {
   if (typeof projected.sessionRefCommitment !== 'string' || !SHA256.test(projected.sessionRefCommitment)) return false;
   if (typeof projected.schemaVersion !== 'string' || projected.schemaVersion.length === 0) return false;
   if (typeof projected.attestationRole !== 'string' || projected.attestationRole.length === 0) return false;
-  if (projected.roleObservations != null && typeof projected.roleObservations !== 'object') return false;
+  // S04/T04: roleObservations are mandatory retained signed material (including nested).
+  if (projected.roleObservations == null || typeof projected.roleObservations !== 'object'
+    || Array.isArray(projected.roleObservations)) return false;
   return true;
 }
 
@@ -591,6 +702,14 @@ function projectSchemaObject(value, depth) {
       absorbIncomplete(out, projected);
     }
   }
+  // ATTACH_ROLE_OBS_BEFORE_FINALIZE: retention completeness requires roleObservations
+  // before enforceSignedRetentionOrDowngrade runs inside finalizeProjectedObject.
+  if (isPlainObject(value.roleObservations)) {
+    const retainedObs = sanitizeRoleObservationsForRetention(value.roleObservations, depth);
+    if (retainedObs && typeof retainedObs === 'object') {
+      out.roleObservations = Object.freeze(retainedObs);
+    }
+  }
   return Object.freeze(finalizeProjectedObject(out));
 }
 
@@ -648,7 +767,16 @@ export function projectSanitizedOperationalEvidence(input) {
       reasons: Object.freeze(['EVIDENCE_INPUT_REQUIRED']),
     });
   }
-  return withRedactionStatus(projectSchemaObject(input, 0));
+  const projected = projectSchemaObject(input, 0);
+  // RETAIN_ROLE_OBSERVATIONS_FOR_S04: mandatory signed nested observations must survive projection.
+  if (isPlainObject(input.roleObservations)) {
+    const retainedObs = sanitizeRoleObservationsForRetention(input.roleObservations, 0);
+    if (retainedObs && typeof retainedObs === 'object') {
+      const merged = Object.freeze({ ...projected, roleObservations: Object.freeze(retainedObs) });
+      return withRedactionStatus(merged);
+    }
+  }
+  return withRedactionStatus(projected);
 }
 
 /**
