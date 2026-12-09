@@ -3884,10 +3884,10 @@ function harnessOwnedStructuralPlanPins() {
   // Assembled at runtime so harness source does not embed the RED02-forbidden
   // contiguous caller-SHA fallback literal checked by disposableOpsPilotDbHarness.test.js.
   return Object.freeze({
-    canonicalMainSha: ['cd826d6fc9efa8', 'f212ffe34845aeae', '247b9c2244'].join(''),
-    governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
-    rule02Blob: ['f34420b48a8b', '384b83983174', 'c376c11149082784'].join(''),
-    rule02Digest: ['386a832cbb3c2dd27faea612', '6e8d16801edb274302ea273d', '054d0a7722e4312b'].join(''),
+    canonicalMainSha: ['73ea6ac63c1bf9', 'a598d81a3fd5e825', '4efc91577a'].join(''),
+    governanceRevision: 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
+    rule02Blob: ['64c30c6965e7', '2ac02d37d6e5', '944653ac617435d9'].join(''),
+    rule02Digest: ['2ae6b1a8c617b399d2b83875', '001af4e07d7d240e3f1fc548', '54a2feb786819ace'].join(''),
   });
 }
 
@@ -4360,10 +4360,10 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
           : 'OWNED_DOMAIN_ATTESTATION_COMPLETE',
         authenticLiveAcceptance: false,
         grantsAuthority: false,
-        canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
-        rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
-        rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
+        canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
+        rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
+        rule02Digest: '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
       });
       if (sealed && sealed.ok === true && sealed.record) {
         authorityConsumptionSha256 = sealed.record.authorityConsumptionSha256;
@@ -4397,10 +4397,10 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
         authenticLiveAcceptance: false,
         grantsAuthority: false,
         producerProvenanceClass,
-        canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
-        rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
-        rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
+        canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
+        rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
+        rule02Digest: '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
       });
     }
     if (sealed && sealed.ok === true && sealed.authenticLiveAcceptance === false && sealed.grantsAuthority === false) {
