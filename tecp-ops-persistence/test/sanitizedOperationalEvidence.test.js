@@ -1,13 +1,18 @@
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   S2_EVIDENCE_REDACTION_001,
   assertNoRawSecretCanaries,
+  digestProjectedSealBody,
+  hasRetainedSignedMaterial,
   projectLegacyRunnerEvidenceEnvelope,
   projectSanitizedOperationalEvidence,
   sanitizeCliTransportBoundary,
   sanitizeRunnerFailureResult,
   sanitizeRunnerSuccessResult,
+  verifyRetainedScenarioEvidenceSignature,
+  SEALED_EVIDENCE_CANONICAL_KEY_ORDER,
 } from '../src/sanitizedOperationalEvidence.js';
 
 const CANARY = 'CANARY_SECRET_B6_QA008_DO_NOT_LEAK';
@@ -355,5 +360,434 @@ describe('T-F01-A reserved token scrub across generic boundaries', () => {
     assert.equal(cli.transportClassification, 'OFFLINE_CLI');
     assert.equal(cli.cliExitCode, 1);
     assert.equal(cli.authenticLiveAcceptance, false);
+  });
+});
+
+const SHA_B = 'cd'.repeat(32);
+const DETACHED_SIG = 'A'.repeat(32);
+
+describe('S2 B6 public seal schema and redaction', () => {
+  it('keeps distinct seal keys and forces authentic and grantsAuthority false', () => {
+    const callerDigest = 'ff'.repeat(32);
+    const projected = projectSanitizedOperationalEvidence({
+      ok: false,
+      okStructural: true,
+      scenarioVerified: true,
+      programRole: 'R_REPLAY',
+      programStatus: 'COMPLETE',
+      programId: 'TECP-OPS-PILOT-001-CONTROLLED-ONE-TO-FIVE-CURSOR',
+      scenarioId: 'R_REPLAY',
+      sessionRefCommitment: SHA,
+      presentationIdCommitment: SHA_B,
+      presentationBindingCommitment: SHA,
+      observationDigest: SHA_B,
+      schemaVersion: 'S2_B6_SEALED_SCENARIO_EVIDENCE_V1',
+      closeoutSetId: 'closeout-set-1',
+      signature: DETACHED_SIG,
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      grantsAuthority: true,
+      authenticLiveAcceptance: true,
+      contentSha256: callerDigest,
+      presentationId: 'raw-presentation-preimage',
+      presentationBinding: 'raw-binding-preimage',
+      capabilityId: 'raw-capability-preimage',
+      password: CANARY,
+      token: TOKEN,
+      aggregate: { password: CANARY, okStructural: false, scenarioVerified: true },
+    });
+    assert.equal(S2_EVIDENCE_REDACTION_001, 'OPEN');
+    assert.equal(projected.redactionFinding, 'S2_EVIDENCE_REDACTION_001_OPEN');
+    assert.equal(projected.ok, false);
+    assert.equal(projected.okStructural, true);
+    // Canonical body changed (incomplete + digest rewrite) clears verified status.
+    assert.equal(projected.scenarioVerified, false);
+    assert.equal(projected.aggregate.okStructural, false);
+    assert.equal(projected.aggregate.scenarioVerified, true);
+    assert.equal(projected.programRole, 'R_REPLAY');
+    assert.equal(projected.programStatus, 'FIXTURE_STRUCTURAL');
+    assert.equal(projected.programId, 'TECP-OPS-PILOT-001-CONTROLLED-ONE-TO-FIVE-CURSOR');
+    assert.equal(projected.scenarioId, 'R_REPLAY');
+    assert.equal(projected.sessionRefCommitment, SHA);
+    assert.equal(projected.presentationIdCommitment, SHA_B);
+    assert.equal(projected.presentationBindingCommitment, SHA);
+    assert.equal(projected.observationDigest, SHA_B);
+    assert.equal(projected.schemaVersion, 'S2_B6_SEALED_SCENARIO_EVIDENCE_V1');
+    assert.equal(projected.closeoutSetId, 'closeout-set-1');
+    assert.equal(projected.signature, DETACHED_SIG);
+    assert.equal(projected.attestationRole, 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION');
+    assert.equal(projected.authenticLiveAcceptance, false);
+    assert.equal(projected.grantsAuthority, false);
+    assert.equal(projected.acceptanceEvidenceIncomplete, true);
+    assert.notEqual(projected.contentSha256, callerDigest);
+    assert.equal(projected.contentSha256, digestProjectedSealBody(projected));
+    const text = JSON.stringify(projected);
+    assert.equal(text.includes(CANARY), false);
+    assert.equal(text.includes(TOKEN), false);
+    assert.equal(text.includes('raw-presentation-preimage'), false);
+    assert.equal(text.includes('raw-binding-preimage'), false);
+    assert.equal(text.includes('raw-capability-preimage'), false);
+    assert.equal(text.includes('AUTHENTIC_LIVE_ACCEPTANCE'), false);
+  });
+
+  it('drops unknown nested secrets, reserved tokens, and execution attestation roles', () => {
+    const projected = projectSanitizedOperationalEvidence({
+      okStructural: true,
+      scenarioVerified: false,
+      programStatus: 'AUTHENTIC_LIVE_ACCEPTANCE',
+      authenticLiveAcceptance: true,
+      grantsAuthority: true,
+      attestationRole: 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1',
+      signature: TOKEN,
+      unknownFreeForm: CANARY,
+      aggregate: { nestedSecret: CANARY, password: CANARY, scenarioId: 'B_ROLLBACK' },
+    });
+    assert.equal(projected.okStructural, true);
+    assert.equal(projected.scenarioVerified, false);
+    assert.equal(projected.ok, undefined);
+    assert.equal(projected.programStatus, undefined);
+    assert.equal(projected.attestationRole, undefined);
+    assert.equal(projected.signature, undefined);
+    assert.equal(projected.aggregate.scenarioId, 'B_ROLLBACK');
+    assert.equal(projected.authenticLiveAcceptance, false);
+    assert.equal(projected.grantsAuthority, false);
+    const text = JSON.stringify(projected);
+    assert.equal(text.includes(CANARY), false);
+    assert.equal(text.includes(TOKEN), false);
+    assert.equal(text.includes('AUTHENTIC_LIVE_ACCEPTANCE'), false);
+    assert.equal(S2_EVIDENCE_REDACTION_001, 'OPEN');
+  });
+
+  it('does not coerce missing counters to zero and flags contradiction, depth, and truncation', () => {
+    const missing = projectSanitizedOperationalEvidence({ decision: 'DENY' });
+    assert.equal(Object.prototype.hasOwnProperty.call(missing, 'sqlAttemptCount'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(missing, 'sqlSuccessCount'), false);
+    assert.equal(missing.sqlAttemptCount, undefined);
+    const zero = projectSanitizedOperationalEvidence({
+      sqlAttemptCount: 0,
+      sqlSuccessCount: 0,
+      sqlObservedSuccess: 0,
+    });
+    assert.equal(zero.sqlAttemptCount, 0);
+    assert.equal(zero.sqlSuccessCount, 0);
+    assert.equal(zero.sqlObservedSuccess, 0);
+    const coerced = projectSanitizedOperationalEvidence({
+      sqlAttemptCount: null,
+      sqlSuccessCount: '0',
+    });
+    assert.equal(Object.prototype.hasOwnProperty.call(coerced, 'sqlAttemptCount'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(coerced, 'sqlSuccessCount'), false);
+    const contradictory = projectSanitizedOperationalEvidence({
+      ok: false,
+      sqlAttemptCount: 1,
+      sqlSuccessCount: 4,
+      passed: true,
+      failed: true,
+    });
+    assert.equal(contradictory.sqlAttemptCount, 1);
+    assert.equal(contradictory.sqlSuccessCount, 4);
+    assert.equal(contradictory.acceptanceEvidenceIncomplete, true);
+    assert.equal(contradictory.ok, false);
+    const reasons = Array.from({ length: 40 }, (_, index) => `REASON_${index}`);
+    const truncated = projectSanitizedOperationalEvidence({ reasons });
+    assert.equal(truncated.reasons.length, 32);
+    assert.equal(truncated.reasons.includes('REASON_0'), true);
+    assert.equal(truncated.reasons.includes('REASON_39'), false);
+    assert.equal(truncated.acceptanceEvidenceIncomplete, true);
+    let deep = { password: CANARY, ok: true };
+    for (let level = 0; level < 8; level += 1) deep = { aggregate: deep };
+    const limited = projectSanitizedOperationalEvidence(deep);
+    assert.equal(JSON.stringify(limited).includes(CANARY), false);
+    assert.equal(limited.acceptanceEvidenceIncomplete, true);
+  });
+
+  it('keeps COMPLETE only when an attested digest survives unchanged projection', () => {
+    const attested = {
+      programStatus: 'COMPLETE',
+      scenarioVerified: true,
+      signatureAlgorithm: 'ed25519',
+      signerKid: 'S2_B6_OWNED_SCENARIO_TRUST_V1',
+      signature: 'A'.repeat(88),
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      programId: 'B6_OFFLINE_PROGRAM',
+      scenarioId: 'R_REPLAY',
+      attemptId: 'ATTEMPT_R',
+      closeoutSetId: 'closeout-set-1',
+      sessionRefCommitment: SHA,
+      operationPlanSha256: SHA,
+      authorityConsumptionSha256: SHA_B,
+      presentationIdCommitment: SHA_B,
+      presentationBindingCommitment: SHA,
+      observationDigest: SHA_B,
+      roleObservations: {
+        schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+        attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+        observationStatus: 'OBSERVED',
+        programId: 'B6_OFFLINE_PROGRAM',
+        closeoutSetId: 'closeout-set-1',
+        scenarioId: 'R_REPLAY',
+        programRole: 'R',
+        attemptId: 'ATTEMPT_R',
+        sessionRefCommitment: SHA,
+        operationPlanSha256: SHA,
+        canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
+        rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
+        rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
+        authenticLiveAcceptance: false,
+        grantsAuthority: false,
+        authorityConsumptionCommitment: SHA_B,
+        lifecycleTerminalReason: 'OK',
+        producerModule: 'TEST',
+        observationSchemaVersion: 'S02_MATRIX_V1',
+        r1SeedCommitted: true,
+        privateSeedCustodyBound: true,
+        r2ProbeObserved: true,
+        replayDeniedAttributable: true,
+        originalPresentationPreserved: true,
+        duplicateInsertSuccess: false,
+        durablePresentedState: 'PRESENTED',
+      },
+    };
+    attested.contentSha256 = digestProjectedSealBody(attested);
+    const kept = projectSanitizedOperationalEvidence(attested);
+    assert.equal(kept.programStatus, 'FIXTURE_STRUCTURAL');
+    assert.equal(kept.authenticLiveAcceptance, false);
+    assert.equal(kept.grantsAuthority, false);
+    assert.equal(kept.scenarioVerified, false);
+    assert.equal(kept.acceptanceEvidenceIncomplete, true);
+    const ownerAttested = {
+      ...attested,
+      programRole: 'R',
+      signerKid: 'S2_B6_OWNER_PROVISIONED_TRUST_V1',
+      fixtureClass: 'OWNED_DOMAIN_ATTESTATION',
+    };
+    delete ownerAttested.contentSha256;
+    ownerAttested.contentSha256 = digestProjectedSealBody(ownerAttested);
+    const ownerKept = projectSanitizedOperationalEvidence(ownerAttested);
+    // F04: synthetic/invalid signatures must not retain COMPLETE/verified.
+    assert.notEqual(ownerKept.programStatus, 'COMPLETE');
+    assert.equal(ownerKept.scenarioVerified, false);
+    assert.equal(ownerKept.authenticLiveAcceptance, false);
+    assert.equal(ownerKept.grantsAuthority, false);
+    assert.equal(ownerKept.acceptanceEvidenceIncomplete, true);
+    const ownerForged = projectSanitizedOperationalEvidence({
+      ...ownerAttested,
+      contentSha256: 'ab'.repeat(32),
+    });
+    assert.equal(ownerForged.programStatus, 'FIXTURE_STRUCTURAL');
+    assert.equal(ownerForged.scenarioVerified, false);
+
+    const forged = projectSanitizedOperationalEvidence({
+      ...attested,
+      contentSha256: 'ab'.repeat(32),
+    });
+    assert.equal(forged.programStatus, 'FIXTURE_STRUCTURAL');
+    assert.equal(forged.scenarioVerified, false);
+    assert.equal(forged.acceptanceEvidenceIncomplete, true);
+    assert.equal(forged.authenticLiveAcceptance, false);
+
+    const incompleteBody = {
+      programStatus: 'COMPLETE',
+      scenarioVerified: true,
+      signatureAlgorithm: 'ed25519',
+      signerKid: 'S2_B6_OWNED_SCENARIO_TRUST_V1',
+      signature: 'A'.repeat(88),
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      programId: 'B6_OFFLINE_PROGRAM',
+      scenarioId: 'R_REPLAY',
+      closeoutSetId: 'closeout-set-1',
+      // Missing required seal commitments — projection must not keep COMPLETE.
+    };
+    incompleteBody.contentSha256 = digestProjectedSealBody(incompleteBody);
+    const changed = projectSanitizedOperationalEvidence(incompleteBody);
+    assert.equal(changed.programStatus, 'FIXTURE_STRUCTURAL');
+    assert.equal(changed.scenarioVerified, false);
+    assert.equal(changed.acceptanceEvidenceIncomplete, true);
+    assert.equal(changed.authenticLiveAcceptance, false);
+    assert.equal(changed.grantsAuthority, false);
+  });
+});
+
+describe('R07_signature_retention_and_downgrade', () => {
+  it('keeps detached signature material on seal-shaped projection', () => {
+    const projected = projectSanitizedOperationalEvidence({
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      programId: 'PROG',
+      scenarioId: 'P_BIND_RELEASE',
+      closeoutSetId: 'CLOSE',
+      attemptId: 'ATTEMPT_P',
+      operationPlanSha256: 'f'.repeat(64),
+      authorityConsumptionSha256: '1'.repeat(64),
+      sessionRefCommitment: 'a'.repeat(64),
+      presentationIdCommitment: 'b'.repeat(64),
+      presentationBindingCommitment: 'c'.repeat(64),
+      observationDigest: 'd'.repeat(64),
+      contentSha256: 'e'.repeat(64),
+      signature: Buffer.alloc(64, 7).toString('base64'),
+      signatureAlgorithm: 'ed25519',
+      signerKid: 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE',
+      scenarioVerified: false,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      attestationPurpose: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      roleObservations: {
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      observationStatus: 'OBSERVED',
+      programId: 'B6_OFFLINE_PROGRAM',
+      closeoutSetId: 'CLOSE',
+      scenarioId: 'P_BIND_RELEASE',
+      programRole: 'P',
+      attemptId: 'ATTEMPT_P',
+      sessionRefCommitment: 'a'.repeat(64),
+      operationPlanSha256: 'f'.repeat(64),
+      canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
+      rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
+      rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      authorityConsumptionCommitment: '1'.repeat(64),
+      lifecycleTerminalReason: 'OK',
+      producerModule: 'TEST',
+      observationSchemaVersion: 'S02_MATRIX_V1',
+      bindCommitted: true,
+      releaseCommitted: true,
+      freshContextRelease: true,
+      fencingTokenObserved: true,
+      leaseVersionContinuity: true,
+      identityExact: true,
+      bindTxnId: 'b1',
+      releaseTxnId: 'r2',
+      operationOrder: 'BIND_THEN_RELEASE',
+    },
+    });
+    assert.equal(typeof projected.signature, 'string');
+    assert.equal(projected.signatureAlgorithm, 'ed25519');
+    assert.equal(projected.signerKid, 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE');
+    assert.equal(hasRetainedSignedMaterial(projected), true);
+  });
+
+  it('downgrades scenarioVerified when signature material is missing', () => {
+    const projected = projectSanitizedOperationalEvidence({
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      programId: 'PROG',
+      scenarioId: 'P_BIND_RELEASE',
+      closeoutSetId: 'CLOSE',
+      sessionRefCommitment: 'a'.repeat(64),
+      presentationIdCommitment: 'b'.repeat(64),
+      presentationBindingCommitment: 'c'.repeat(64),
+      observationDigest: 'd'.repeat(64),
+      contentSha256: 'e'.repeat(64),
+      scenarioVerified: true,
+      programStatus: 'COMPLETE',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      attestationPurpose: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+    });
+    assert.equal(projected.scenarioVerified, false);
+    assert.notEqual(projected.programStatus, 'COMPLETE');
+    assert.ok(
+      projected.programStatus === 'INCOMPLETE'
+      || projected.programStatus === 'FIXTURE_STRUCTURAL',
+    );
+    assert.equal(projected.acceptanceEvidenceIncomplete, true);
+    assert.equal(hasRetainedSignedMaterial(projected), false);
+  });
+});
+
+
+describe('PR361_REPL_T04_ROLE_OBSERVATIONS_MANDATORY', () => {
+  it('rejects retained material without roleObservations and verifies retained signatures', async () => {
+    const { generateKeyPairSync, sign: cryptoSign } = await import('node:crypto');
+    const base = {
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      programId: 'PROG',
+      scenarioId: 'P_BIND_RELEASE',
+      closeoutSetId: 'CLOSE',
+      attemptId: 'ATTEMPT_P',
+      operationPlanSha256: 'f'.repeat(64),
+      authorityConsumptionSha256: '1'.repeat(64),
+      sessionRefCommitment: 'a'.repeat(64),
+      presentationIdCommitment: 'b'.repeat(64),
+      presentationBindingCommitment: 'c'.repeat(64),
+      observationDigest: 'd'.repeat(64),
+      signatureAlgorithm: 'ed25519',
+      signerKid: 'fixture-kid',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      roleObservations: {
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      observationStatus: 'OBSERVED',
+      programId: 'B6_OFFLINE_PROGRAM',
+      closeoutSetId: 'CLOSE',
+      scenarioId: 'P_BIND_RELEASE',
+      programRole: 'P',
+      attemptId: 'ATTEMPT_P',
+      sessionRefCommitment: 'a'.repeat(64),
+      operationPlanSha256: 'f'.repeat(64),
+      canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
+      rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
+      rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      authorityConsumptionCommitment: '1'.repeat(64),
+      lifecycleTerminalReason: 'OK',
+      producerModule: 'TEST',
+      observationSchemaVersion: 'S02_MATRIX_V1',
+      bindCommitted: true,
+      releaseCommitted: true,
+      freshContextRelease: true,
+      fencingTokenObserved: true,
+      leaseVersionContinuity: true,
+      identityExact: true,
+      bindTxnId: 'b1',
+      releaseTxnId: 'r2',
+      operationOrder: 'BIND_THEN_RELEASE',
+    },
+    };
+    const contentSha256 = digestProjectedSealBody(base);
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    // F04: signature preimage is the deterministic canonical nested body (same as digest).
+    const body = {};
+    for (const key of Object.keys(base)) body[key] = base[key];
+    // Reconstruct via digest helper contract: sign the same canonical serialization.
+    const canonical = {};
+    for (const key of SEALED_EVIDENCE_CANONICAL_KEY_ORDER) {
+      if (base[key] !== undefined) canonical[key] = base[key];
+    }
+    if (base.roleObservations !== undefined && canonical.roleObservations === undefined) {
+      canonical.roleObservations = base.roleObservations;
+    }
+    const preimage = JSON.stringify(canonical);
+    assert.equal(createHash('sha256').update(preimage, 'utf8').digest('hex'), contentSha256);
+    const signature = cryptoSign(null, Buffer.from(preimage, 'utf8'), privateKey).toString('base64');
+    const retained = { ...base, contentSha256, signature };
+    assert.equal(hasRetainedSignedMaterial(retained), true);
+    const stripped = { ...retained };
+    delete stripped.roleObservations;
+    assert.equal(hasRetainedSignedMaterial(stripped), false);
+    assert.equal(verifyRetainedScenarioEvidenceSignature(retained, publicKey).ok, true);
+    assert.equal(verifyRetainedScenarioEvidenceSignature({
+      ...retained,
+      signature: Buffer.alloc(64, 9).toString('base64'),
+    }, publicKey).ok, false);
+    // Wrong key / mandatory field mutation rejects.
+    const { publicKey: otherPub } = generateKeyPairSync('ed25519');
+    assert.equal(verifyRetainedScenarioEvidenceSignature(retained, otherPub).ok, false);
+    const mutated = { ...retained, roleObservations: { ...base.roleObservations, bindCommitted: false } };
+    mutated.contentSha256 = digestProjectedSealBody(mutated);
+    assert.equal(verifyRetainedScenarioEvidenceSignature(mutated, publicKey).ok, false);
   });
 });
