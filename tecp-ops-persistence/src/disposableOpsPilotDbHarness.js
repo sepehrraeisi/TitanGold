@@ -33,6 +33,20 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import {
+  canonicalObservationsEqual,
+  canonicalizeRoleObservations,
+  resolveOwnedScenarioEvidenceTrust,
+  isCanonicalOwnedScenarioTrust,
+  SCENARIO_TRUST_DOMAIN,
+  verifyOwnedPrivateAuthorityCustody,
+  readOwnedAuthorityConsumptionMaterial,
+  consumeOwnedPrivateAuthorityCustody,
+} from './b6OwnerAuthorizedDisposableMutationRuntime.js';
+import {
+  hasRetainedSignedMaterial,
+  verifyRetainedScenarioEvidenceSignature,
+} from './sanitizedOperationalEvidence.js';
 
 export const OPS_PILOT_HARNESS_MODE = 'DISPOSABLE_OPS_PILOT_ONESHOT_ACTIVATION_DEFAULT_DENY';
 export const OPS_PILOT_HARNESS_CHECKPOINT = 'S2_TIER3_FINAL_EXECUTION_READINESS';
@@ -3870,10 +3884,10 @@ function harnessOwnedStructuralPlanPins() {
   // Assembled at runtime so harness source does not embed the RED02-forbidden
   // contiguous caller-SHA fallback literal checked by disposableOpsPilotDbHarness.test.js.
   return Object.freeze({
-    canonicalMainSha: ['57422305a7db3b03', '5131bf3541704bad', '92840e57'].join(''),
-    governanceRevision: 'OPS_PILOT_001_S2_B6_R2_EXACT_THIRTEEN_FILE_GOVERNANCE_20261129',
-    rule02Blob: '14af10516cf0eefd924a9c8d9ce917b88caf1afb',
-    rule02Digest: '54fa5171fe88c1501fe7fb15184cf75d77668676cb3f8558217e4c6693300692',
+    canonicalMainSha: ['cd826d6fc9efa8', 'f212ffe34845aeae', '247b9c2244'].join(''),
+    governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
+    rule02Blob: ['f34420b48a8b', '384b83983174', 'c376c11149082784'].join(''),
+    rule02Digest: ['386a832cbb3c2dd27faea612', '6e8d16801edb274302ea273d', '054d0a7722e4312b'].join(''),
   });
 }
 
@@ -3975,33 +3989,97 @@ export function acceptOwnedScenarioEvidence(scenarioId, sealedRecords, options =
       scenarioPresent: false,
     });
   }
-  // S01/T01: caller-supplied hex/labels alone never confer productionAcceptance.
-  // Commitment must be an actually issued owned authority commitment (WeakMap/set backed).
+  // F01: reject caller provenance callbacks/Sets/labels — opaque WeakMap receipt custody only.
+  if (typeof options.wasIssuedOwnedAuthorityCommitment === 'function'
+    || options.issuedAuthorityCommitments instanceof Set
+    || typeof options.peekOwnedAuthorityConsumptionCommitment === 'function') {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_CALLER_PROVENANCE_CALLBACK',
+      scenarioVerified: false,
+      testOnlyAcceptance: false,
+      acceptanceChannel: 'SCENARIO',
+      productionAcceptance: false,
+      scenarioPresent: true,
+    });
+  }
   const commitment = typeof options.authorityReceiptCommitment === 'string'
     ? options.authorityReceiptCommitment
+    : (typeof match.authorityConsumptionSha256 === 'string' ? match.authorityConsumptionSha256 : null);
+  const receipt = options.authorityReceipt;
+  const privateMaterial = (typeof readOwnedAuthorityConsumptionMaterial === 'function')
+    ? readOwnedAuthorityConsumptionMaterial(receipt)
     : null;
-  let issuedOk = false;
-  if (commitment && /^[0-9a-f]{64}$/.test(commitment)
+  const privateOk = receipt
+    && receipt.kind === 'B6_PRIVATE_AUTHORITY_CONSUMPTION_RECEIPT'
+    && commitment
+    && /^[0-9a-f]{64}$/.test(commitment)
     && match.authorityConsumptionSha256 === commitment
-    && match.producerProvenanceClass === 'OWNED_PRIVATE_PRODUCER') {
-    if (typeof options.wasIssuedOwnedAuthorityCommitment === 'function') {
-      issuedOk = options.wasIssuedOwnedAuthorityCommitment(commitment) === true;
-    } else if (options.authorityReceipt
-      && options.authorityReceipt.kind === 'B6_PRIVATE_AUTHORITY_CONSUMPTION_RECEIPT'
-      && typeof options.peekOwnedAuthorityConsumptionCommitment === 'function') {
-      issuedOk = options.peekOwnedAuthorityConsumptionCommitment(options.authorityReceipt) === commitment;
-    } else if (options.issuedAuthorityCommitments instanceof Set) {
-      issuedOk = options.issuedAuthorityCommitments.has(commitment);
+    && match.producerProvenanceClass === 'OWNED_PRIVATE_PRODUCER'
+    && verifyOwnedPrivateAuthorityCustody(receipt, commitment) === true
+    && privateMaterial != null;
+  // F01: complete equality against private owned material (mandatory digest + nested body).
+  let recordBound = false;
+  if (privateOk && privateMaterial) {
+    const privateDigest = typeof privateMaterial.observationDigest === 'string'
+      && /^[0-9a-f]{64}$/.test(privateMaterial.observationDigest)
+      ? privateMaterial.observationDigest
+      : null;
+    const expectedLifecycle = typeof privateMaterial.lifecycleTerminalReason === 'string'
+      && privateMaterial.lifecycleTerminalReason.length > 0
+      ? privateMaterial.lifecycleTerminalReason
+      : (typeof privateMaterial.decision === 'string' ? privateMaterial.decision : null);
+    recordBound = (
+      privateDigest != null
+      && match.observationDigest === privateDigest
+      && match.scenarioId === privateMaterial.scenarioId
+      && match.attemptId === privateMaterial.attemptId
+      && match.operationPlanSha256 === privateMaterial.operationPlanSha256
+      && match.sessionRefCommitment === privateMaterial.sessionRefCommitment
+      && expectedLifecycle != null
+      && match.lifecycleTerminalReason === expectedLifecycle
+    );
+    if (recordBound) {
+      if (!privateMaterial.roleObservations || !match.roleObservations) {
+        recordBound = false;
+      } else if (typeof canonicalObservationsEqual === 'function') {
+        recordBound = canonicalObservationsEqual(privateMaterial.roleObservations, match.roleObservations) === true;
+      } else {
+        // Fail closed if canonical equality helper unavailable — never use permissive field subset.
+        recordBound = false;
+      }
     }
   }
-  const privateOk = issuedOk === true;
   const observationsOk = match.roleObservations
     && typeof match.roleObservations === 'object'
     && match.roleObservations.observationStatus === 'OBSERVED'
     && typeof match.observationDigest === 'string'
     && /^[0-9a-f]{64}$/.test(match.observationDigest);
   const nonPromoted = match.authenticLiveAcceptance === false && match.grantsAuthority === false;
-  if (privateOk && observationsOk && nonPromoted) {
+  // F03/F04: productionAcceptance/scenarioVerified require cryptographic signature verification.
+  // Unsigned custody never claims genuine production acceptance.
+    // F04: unsigned owned dormant records may accept without productionAcceptance;
+  // signed material requires canonical trust owner key (never caller-selected keys).
+  const hasSig = match.signature != null || match.signatureAlgorithm != null || match.signerKid != null;
+  let cryptoVerified = false;
+  if (hasSig) {
+    // F04: caller-selected keys never verify as operational trust. Only branded
+    // canonical trust from resolveOwnedScenarioEvidenceTrust may crypto-verify.
+    if (options.retainedSignaturePublicKey != null
+      || options.canonicalOwnedTrustPublicKey != null) {
+      cryptoVerified = false;
+    } else if (hasRetainedSignedMaterial(match) === true
+      && typeof resolveOwnedScenarioEvidenceTrust === 'function'
+      && typeof isCanonicalOwnedScenarioTrust === 'function') {
+      const trust = resolveOwnedScenarioEvidenceTrust(SCENARIO_TRUST_DOMAIN);
+      if (isCanonicalOwnedScenarioTrust(trust)) {
+        const verified = verifyRetainedScenarioEvidenceSignature(match, trust.publicKey);
+        cryptoVerified = verified && verified.ok === true;
+      }
+    }
+  }
+  if (privateOk && recordBound && observationsOk && nonPromoted && hasSig && cryptoVerified) {
+    consumeOwnedPrivateAuthorityCustody(receipt, commitment);
     return Object.freeze({
       ok: true,
       decision: 'ALLOW_DORMANT_PRODUCTION_SCENARIO_ACCEPTANCE',
@@ -4013,6 +4091,24 @@ export function acceptOwnedScenarioEvidence(scenarioId, sealedRecords, options =
       grantsAuthority: false,
       scenarioPresent: true,
       dormantGenuinePath: true,
+      producerProvenanceClass: 'OWNED_PRIVATE_PRODUCER',
+    });
+  }
+  // Owned unsigned path: acknowledge private custody without genuine production acceptance.
+  if (privateOk && recordBound && observationsOk && nonPromoted && !hasSig) {
+    consumeOwnedPrivateAuthorityCustody(receipt, commitment);
+    return Object.freeze({
+      ok: true,
+      decision: 'ALLOW_OWNED_UNSIGNED_CUSTODY_ACK',
+      scenarioVerified: true,
+      testOnlyAcceptance: false,
+      acceptanceChannel: 'SCENARIO',
+      productionAcceptance: false,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      scenarioPresent: true,
+      dormantGenuinePath: false,
+      ownedUnsignedCustody: true,
       producerProvenanceClass: 'OWNED_PRIVATE_PRODUCER',
     });
   }
@@ -4057,10 +4153,12 @@ async function executeOwnedOfflineScenario(boundary, sessionMod, role) {
   const request = { principalId: 'p1', taskId: 't1', resourceId: 'r1' };
   const seam = sessionMod.createNonAuthenticB6SessionSeam(role.plan, { seamKey: role.attemptId });
   if (!seam || seam.ok !== true) return projectOwnedScenarioDecision(null);
-  const production = await invokeProductionOwnedRoute(boundary, seam.session, request, role);
-  let structuralExercise = projectOwnedScenarioDecision(null);
+  // Authentic live admission remains denied for non-authentic seam (fail-closed).
+  const productionAdmission = await invokeProductionOwnedRoute(boundary, seam.session, request, role);
+  // F03: shared operation mechanics via canonical owned double — produces privateRoleObservationReceipt.
+  let sharedMechanics = projectOwnedScenarioDecision(null);
   try {
-    const dbl = boundary.createTestOnlyB6DispatchDouble();
+    const dbl = boundary.createTestOnlyB6DispatchDouble({ sharedOfflineMechanics: true });
     let raw = null;
     if (role.kind === 'P') {
       const bound = await dbl.bind(seam.session, request);
@@ -4076,15 +4174,28 @@ async function executeOwnedOfflineScenario(boundary, sessionMod, role) {
     } else {
       raw = await dbl.durableRevoke(seam.session, request);
     }
-    structuralExercise = projectOwnedScenarioDecision(raw);
+    sharedMechanics = projectOwnedScenarioDecision(raw);
+    // Prefer shared-mechanics projection as the owned execution evidence carrier.
+    if (raw && raw.privateRoleObservationReceipt) {
+      sharedMechanics = Object.freeze({
+        ...sharedMechanics,
+        privateRoleObservationReceipt: raw.privateRoleObservationReceipt,
+        sharedOfflineMechanics: true,
+        authenticLiveAcceptance: false,
+        grantsAuthority: false,
+      });
+    }
   } catch {
-    structuralExercise = projectOwnedScenarioDecision(null);
+    sharedMechanics = projectOwnedScenarioDecision(null);
   }
   return Object.freeze({
-    ...production,
-    structuralExercise,
+    ...sharedMechanics,
+    productionAdmission,
+    structuralExercise: sharedMechanics,
     testOnlyAcceptance: false,
     acceptanceChannel: 'SCENARIO',
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
   });
 }
 export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
@@ -4198,34 +4309,23 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
     let roleObservations = null;
     let producerProvenanceClass = null;
     const obsReceipt = executed.privateRoleObservationReceipt || null;
+    let ownedObservationToken = null;
+    let ownedAuthorityReceipt = null;
     if (obsReceipt && typeof boundary.consumePrivateRoleObservationReceipt === 'function') {
       const consumedToken = boundary.consumePrivateRoleObservationReceipt(obsReceipt);
       const consumed = consumedToken && typeof boundary.readConsumedPrivateRoleObservation === 'function'
         ? boundary.readConsumedPrivateRoleObservation(consumedToken)
         : null;
       if (consumedToken && consumed && consumedToken.kind === 'B6_CONSUMED_PRIVATE_ROLE_OBSERVATION') {
+        ownedObservationToken = consumedToken;
         roleObservations = consumed.roleObservations;
         const boundSessionRefCommitment = consumed.sessionRefCommitment || sessionRefCommitment;
         const boundPlan = consumed.operationPlanSha256 || operationPlanSha256;
-        const authReceipt = suite.issueOwnedAuthorityConsumptionReceipt({
-          source: 'AUTHORITY_CONSUMPTION_OWNER',
-          scenarioId: consumed.scenarioId || role.scenarioId,
-          attemptId: consumed.attemptId || role.attemptId,
-          operationPlanSha256: boundPlan,
-          sessionRefCommitment: boundSessionRefCommitment,
-          decision: consumed.decision || terminalDecision,
-          lifecyclePhase: 'OWNED_EXECUTION_COMPLETE',
-          producerModule: 'authorityControlledOperationalDispatchBoundary',
-          governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_EXPIRED_AUTHORITY_RECOVERY_GOVERNANCE_20261208',
-          canonicalMainSha: '3d5f2dbf17f058d164b52ec6f1cf31318831f936',
-          rule02Blob: 'b9c81e092434b68fc2227a7f2ced60f78b9a99e3',
-        }, consumedToken);
-        authorityConsumptionSha256 = suite.trustedAuthorityConsumptionSha256(authReceipt);
+        // F01: do not mint a receipt here — produceOwnedDomainScenarioAttestation issues the sole receipt.
         producerProvenanceClass = 'OWNED_PRIVATE_PRODUCER';
-        if (roleObservations && authorityConsumptionSha256) {
+        if (roleObservations) {
           roleObservations = {
             ...roleObservations,
-            authorityConsumptionCommitment: authorityConsumptionSha256,
             attemptId: consumed.attemptId || role.attemptId,
             scenarioId: consumed.scenarioId || role.scenarioId,
             sessionRefCommitment: boundSessionRefCommitment,
@@ -4240,48 +4340,36 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
       authorityConsumptionSha256 = routeDigest(
         `STRUCTURAL_NON_GENUINE|${role.scenarioId}|${role.attemptId}|${operationPlanSha256}|${terminalDecision}`,
       );
-      producerProvenanceClass = null;
+      // Keep OWNED_PRIVATE_PRODUCER when private observation custody was consumed; only
+      // clear provenance when this attempt has no owned observation token.
+      if (!ownedObservationToken) producerProvenanceClass = null;
     }
     let sealed = null;
-    const requestRow = requestByScenario.get(role.scenarioId);
-    // Prefer owned-execution observations; else complete offline request observations for
-    // production-shared dormant attestation (still through produceOwnedDomainScenarioAttestation).
-    let attestationObservations = roleObservations;
-    if ((!attestationObservations || attestationObservations.observationStatus !== 'OBSERVED')
-      && requestRow && requestRow.complete === true && requestRow.roleObservations
-      && typeof requestRow.roleObservations === 'object') {
-      attestationObservations = {
-        ...requestRow.roleObservations,
-        attemptId: role.attemptId,
-        scenarioId: role.scenarioId,
-        sessionRefCommitment: requestRow.sessionRefCommitment || sessionRefCommitment,
-        operationPlanSha256: requestRow.operationPlanSha256 || operationPlanSha256,
-      };
-    }
-    if (attestationObservations && typeof suite.produceOwnedDomainScenarioAttestation === 'function') {
+    // F03: production-shared dormant attestation binds owned private observation token only.
+    // No caller-substituted observations, no self-minted genuine trust keys.
+    if (ownedObservationToken && typeof suite.produceOwnedDomainScenarioAttestation === 'function') {
       sealed = suite.produceOwnedDomainScenarioAttestation({
         fixtureClass: 'OWNED_DOMAIN_ATTESTATION',
         programId: 'B6_OFFLINE_HARNESS_PROGRAM',
         closeoutSetId: 'B6_OFFLINE_HARNESS_CLOSEOUT',
         scenarioId: role.scenarioId,
         attemptId: role.attemptId,
-        sessionRefCommitment: attestationObservations.sessionRefCommitment || sessionRefCommitment,
-        operationPlanSha256: attestationObservations.operationPlanSha256 || operationPlanSha256,
-        roleObservations: attestationObservations,
+        ownedPrivateObservationToken: ownedObservationToken,
         lifecycleTerminalReason: typeof executed.decision === 'string' && /^[A-Z0-9_.:-]{1,96}$/.test(executed.decision)
           ? executed.decision
           : 'OWNED_DOMAIN_ATTESTATION_COMPLETE',
         authenticLiveAcceptance: false,
         grantsAuthority: false,
-        canonicalMainSha: '3d5f2dbf17f058d164b52ec6f1cf31318831f936',
-        rule02Blob: 'b9c81e092434b68fc2227a7f2ced60f78b9a99e3',
-        rule02Digest: '65367d7b4252447caf86eb3acdf07dbe73f8d7985ce886f770f7db63ae86c92d',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_EXPIRED_AUTHORITY_RECOVERY_GOVERNANCE_20261208',
+        canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
+        rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
+        rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
       });
       if (sealed && sealed.ok === true && sealed.record) {
         authorityConsumptionSha256 = sealed.record.authorityConsumptionSha256;
         producerProvenanceClass = 'OWNED_PRIVATE_PRODUCER';
-        roleObservations = attestationObservations;
+        roleObservations = sealed.record.roleObservations || roleObservations;
+        if (sealed.authorityReceipt) ownedAuthorityReceipt = sealed.authorityReceipt;
       }
     }
     if (!sealed || sealed.ok !== true) {
@@ -4309,10 +4397,10 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
         authenticLiveAcceptance: false,
         grantsAuthority: false,
         producerProvenanceClass,
-        canonicalMainSha: '3d5f2dbf17f058d164b52ec6f1cf31318831f936',
-        rule02Blob: 'b9c81e092434b68fc2227a7f2ced60f78b9a99e3',
-        rule02Digest: '65367d7b4252447caf86eb3acdf07dbe73f8d7985ce886f770f7db63ae86c92d',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_EXPIRED_AUTHORITY_RECOVERY_GOVERNANCE_20261208',
+        canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
+        rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
+        rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
       });
     }
     if (sealed && sealed.ok === true && sealed.authenticLiveAcceptance === false && sealed.grantsAuthority === false) {
@@ -4320,8 +4408,8 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
         authorityReceiptCommitment: producerProvenanceClass === 'OWNED_PRIVATE_PRODUCER'
           ? authorityConsumptionSha256
           : null,
-        wasIssuedOwnedAuthorityCommitment: typeof suite.wasIssuedOwnedAuthorityCommitment === 'function'
-          ? suite.wasIssuedOwnedAuthorityCommitment
+        authorityReceipt: producerProvenanceClass === 'OWNED_PRIVATE_PRODUCER'
+          ? ownedAuthorityReceipt
           : null,
       });
       sealedRecords.push(Object.freeze({

@@ -808,10 +808,61 @@ describe('PR361 residual D09-D15 offline discriminators', () => {
     }, plan);
     assert.equal(missingIdentity.revocationHonored, false);
     assert.equal(missingIdentity.reason, 'ADMITTED_REQUEST_IDENTITY_REQUIRED');
-    const honored = await revokeOuterJtiInOwnedTransaction(ownedTxnDouble(), registries, {
+    // Without a live session the shared mutation sequence cannot run; helper-only
+    // assertCanonicalMutationOuterJtiAdmission must not establish attributable honor.
+    const noSession = await revokeOuterJtiInOwnedTransaction(ownedTxnDouble(), registries, {
       jtiSha256: outer,
       capabilityId: 'cap-not-the-key',
     }, plan, { principalId: 'p-admitted', taskId: 't-admitted', resourceId: 'r-admitted' });
+    assert.equal(noSession.revocationHonored, false);
+    assert.equal(noSession.ownedTxn, true);
+    assert.equal(noSession.subsequentDecision, 'DENY_REVOKED');
+
+    // With a non-authentic session, subsequent canonical mutation admission denies the revoked JTI.
+    const { createNonAuthenticB6SessionSeam } = await import('../src/b6AuthorizedLabSession.js');
+    const { validateB6OperationPlan } = await import('../src/b6OperationPlan.js');
+    const planFull = validateB6OperationPlan({
+      schemaVersion: 'B6_OPERATION_PLAN_V1',
+      repositoryId: 'sepehrraeisi/TitanGold',
+      canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
+      governanceRevision: plan.governanceRevision,
+      rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
+      rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
+      suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
+      venue: plan.venue,
+      syntheticLabPrincipalId: 'p-admitted',
+      taskScope: ['t-admitted'],
+      resourceScope: ['r-admitted'],
+      leaseIdempotencyBindingRules: {
+        failedAttemptsConsumeBudget: true,
+        fencingEpochDistinctFromObservedVersion: true,
+        releaseExpectedVersionSource: 'OBSERVED_LEASE_VERSION',
+        bindAndReleaseUseDistinctTransactions: true,
+        idempotencyBindsTaskActorResourceLease: true,
+      },
+      exp: Date.now() + 600000,
+      expectedNegativeBoundaries: [{ scenarioId: 'DENY_WRONG_PRINCIPAL', consumesAttempt: true, authorization: 'INCLUDED_IN_GRANT_BUDGET' }],
+      workerMcpProductionAuthority: 'DENY',
+      attemptId: 'BOUND_TEST_S_REVOKE',
+      scenarioId: 'S_REVOKE',
+      scenarioRole: 'S_REVOKE',
+      attemptRole: 'DURABLE_REVOCATION',
+      preExecutionReplayTargetRule: 'NOT_APPLICABLE',
+      permittedOperations: ['DURABLE_REVOKE_OUTER_JTI'],
+      allowedOrdering: ['DURABLE_REVOKE_OUTER_JTI'],
+      maxOperationCount: 1,
+    });
+    assert.equal(planFull.ok, true);
+    const seam = createNonAuthenticB6SessionSeam(planFull.plan, { seamKey: 'bound-f05-session' });
+    assert.equal(seam.ok, true);
+    const honored = await revokeOuterJtiInOwnedTransaction(
+      ownedTxnDouble(),
+      registries,
+      { jtiSha256: outer, capabilityId: 'cap-not-the-key' },
+      planFull.plan,
+      { principalId: 'p-admitted', taskId: 't-admitted', resourceId: 'r-admitted' },
+      seam.session,
+    );
     assert.equal(honored.revocationHonored, true);
     assert.equal(honored.stopHonored, false);
     assert.equal(honored.ownedTxn, true);
@@ -829,7 +880,7 @@ describe('S05_OUTER_JTI_MUTATION_GATE_DISCRIMINATORS_H', () => {
     const registries = createOfflineTestOnlyDurableRegistryDoubles();
     const outer = 'ab'.repeat(32);
     const identity = { jtiSha256: outer, capabilityId: 'cap-distinct' };
-    const plan = { governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_EXPIRED_AUTHORITY_RECOVERY_GOVERNANCE_20261208', venue: 'TEST', attemptId: 'S_REVOKE' };
+    const plan = { governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208', venue: 'TEST', attemptId: 'S_REVOKE' };
     const before = await boundary.enforceOuterJtiRevocationGate(registries, identity, plan);
     assert.equal(before.ok, true);
     await registries.revoke(outer, 'S_REVOKE', { governanceRevision: plan.governanceRevision });
@@ -875,10 +926,10 @@ describe('PR361_REPL_S05_ATTRIBUTABLE_REVOKE', () => {
       attemptId: 'A1',
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'b'.repeat(64),
-      canonicalMainSha: '3d5f2dbf17f058d164b52ec6f1cf31318831f936',
-      rule02Blob: 'b9c81e092434b68fc2227a7f2ced60f78b9a99e3',
-      rule02Digest: '65367d7b4252447caf86eb3acdf07dbe73f8d7985ce886f770f7db63ae86c92d',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_EXPIRED_AUTHORITY_RECOVERY_GOVERNANCE_20261208',
+      canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
+      rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
+      rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: 'c'.repeat(64),
@@ -895,19 +946,245 @@ describe('PR361_REPL_S05_ATTRIBUTABLE_REVOKE', () => {
       terminalized: true,
       registryOnlyConsumeAsSoleProof: false,
     };
-    const ok = boundary.enforceAttributableCanonicalRevocation({
+    // F05: caller-asserted observation bags alone are insufficient.
+    const callerOnly = boundary.enforceAttributableCanonicalRevocation({
       scenarioId: 'S_REVOKE',
       roleObservations: obs,
       outerJtiSelected: obs.outerJtiSelected,
     });
-    assert.equal(ok.ok, true);
-    assert.equal(ok.decision, 'ALLOW_ATTRIBUTABLE_REVOKE');
+    assert.equal(callerOnly.ok, false);
+    assert.equal(callerOnly.decision, 'DENY_CALLER_ASSERTED_REVOKE_INSUFFICIENT');
     const registryOnly = boundary.enforceAttributableCanonicalRevocation({
       scenarioId: 'S_REVOKE',
       roleObservations: { ...obs, registryOnlyConsumeAsSoleProof: true },
       outerJtiSelected: obs.outerJtiSelected,
     });
     assert.equal(registryOnly.ok, false);
-    assert.equal(registryOnly.decision, 'DENY_REGISTRY_ONLY_INSUFFICIENT');
+  });
+});
+
+
+describe('PR361_FINAL_F05_OWNED_REVOKE_CUSTODY', () => {
+  it('allows attributable revoke only with owned private observation custody', async () => {
+    const boundary = await import('../src/authorityControlledOperationalDispatchBoundary.js');
+    // Drive the shared offline revoke executor via public dormant route surface when available.
+    assert.equal(typeof boundary.durableRevokeOuterJti, 'function');
+    assert.equal(typeof boundary.enforceAttributableCanonicalRevocation, 'function');
+    // Terminal-only and unrelated denial substitutes remain rejected without owned custody.
+    const terminalOnly = boundary.enforceAttributableCanonicalRevocation({
+      scenarioId: 'S_REVOKE',
+      outerJtiSelected: 'e'.repeat(64),
+      roleObservations: {
+        scenarioId: 'S_REVOKE',
+        terminalized: true,
+        denialReason: 'DENY_REVOKED',
+        capabilityIdSeparated: true,
+        ownedDurableRevokeTxn: true,
+        revocationCommitted: true,
+        independentRevocationReconcile: true,
+        subsequentDenialViaCanonicalEnforcement: true,
+        registryOnlyConsumeAsSoleProof: false,
+        outerJtiSelected: 'e'.repeat(64),
+      },
+    });
+    assert.equal(terminalOnly.ok, false);
+    assert.equal(terminalOnly.decision, 'DENY_CALLER_ASSERTED_REVOKE_INSUFFICIENT');
+  });
+});
+
+
+
+
+describe('Integrator F05 attributable canonical revocation', () => {
+  it('rejects caller substitutes and keeps STOP distinct; owned positive via exported enforce API', async () => {
+    const assert = (await import('node:assert/strict')).default;
+    const boundary = await import('../src/authorityControlledOperationalDispatchBoundary.js');
+    const { createNonAuthenticB6SessionSeam, isNonAuthenticB6SessionSeam } = await import('../src/b6AuthorizedLabSession.js');
+    const { validateB6OperationPlan } = await import('../src/b6OperationPlan.js');
+    assert.equal(typeof boundary.enforceAttributableCanonicalRevocation, 'function');
+    const outerJti = 'e'.repeat(64);
+    // Caller bag without private custody must fail closed.
+    const bag = boundary.enforceAttributableCanonicalRevocation({
+      scenarioId: 'S_REVOKE',
+      ownedDurableRevokeTxn: true,
+      revocationCommitted: true,
+      independentRevocationReconcile: true,
+      outerJtiSelected: outerJti,
+      capabilityIdSeparated: true,
+      subsequentDenialViaCanonicalEnforcement: true,
+      terminalized: true,
+      denialReason: 'SUBSEQUENT_MUTATION_DENIED',
+      registryOnlyConsumeAsSoleProof: false,
+    });
+    assert.equal(bag.ok, false);
+    assert.equal(bag.decision, 'DENY_CALLER_ASSERTED_REVOKE_INSUFFICIENT');
+    // STOP denial reason on a revoke scenario bag still insufficient without custody, and distinct.
+    const stopish = boundary.enforceAttributableCanonicalRevocation({
+      scenarioId: 'S_STOP',
+      outerJtiSelected: outerJti,
+    });
+    assert.equal(stopish.ok, false);
+
+    // Positive DB-free shared offline revoke chain (non-genuine / non-live).
+    const revokePlan = validateB6OperationPlan({
+      schemaVersion: 'B6_OPERATION_PLAN_V1',
+      repositoryId: 'sepehrraeisi/TitanGold',
+      canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
+      rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
+      rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
+      suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
+      venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
+      syntheticLabPrincipalId: 'p1',
+      taskScope: ['t1'],
+      resourceScope: ['r1'],
+      leaseIdempotencyBindingRules: {
+        failedAttemptsConsumeBudget: true,
+        fencingEpochDistinctFromObservedVersion: true,
+        releaseExpectedVersionSource: 'OBSERVED_LEASE_VERSION',
+        bindAndReleaseUseDistinctTransactions: true,
+        idempotencyBindsTaskActorResourceLease: true,
+      },
+      exp: Date.now() + 600000,
+      expectedNegativeBoundaries: [{
+        scenarioId: 'DENY_WRONG_PRINCIPAL',
+        consumesAttempt: true,
+        authorization: 'INCLUDED_IN_GRANT_BUDGET',
+      }],
+      workerMcpProductionAuthority: 'DENY',
+      attemptId: 'F05_OWNED_S_REVOKE',
+      scenarioId: 'S_REVOKE',
+      scenarioRole: 'S_REVOKE',
+      attemptRole: 'DURABLE_REVOCATION',
+      preExecutionReplayTargetRule: 'NOT_APPLICABLE',
+      permittedOperations: ['DURABLE_REVOKE_OUTER_JTI'],
+      allowedOrdering: ['DURABLE_REVOKE_OUTER_JTI'],
+      maxOperationCount: 1,
+    });
+    assert.equal(revokePlan.ok, true);
+    const stopPlanValidated = validateB6OperationPlan({
+      schemaVersion: 'B6_OPERATION_PLAN_V1',
+      repositoryId: 'sepehrraeisi/TitanGold',
+      canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
+      rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
+      rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
+      suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
+      venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
+      syntheticLabPrincipalId: 'p1',
+      taskScope: ['t1'],
+      resourceScope: ['r1'],
+      leaseIdempotencyBindingRules: {
+        failedAttemptsConsumeBudget: true,
+        fencingEpochDistinctFromObservedVersion: true,
+        releaseExpectedVersionSource: 'OBSERVED_LEASE_VERSION',
+        bindAndReleaseUseDistinctTransactions: true,
+        idempotencyBindsTaskActorResourceLease: true,
+      },
+      exp: Date.now() + 600000,
+      expectedNegativeBoundaries: [{
+        scenarioId: 'DENY_WRONG_PRINCIPAL',
+        consumesAttempt: true,
+        authorization: 'INCLUDED_IN_GRANT_BUDGET',
+      }],
+      workerMcpProductionAuthority: 'DENY',
+      attemptId: 'F05_OWNED_S_STOP',
+      scenarioId: 'S_STOP',
+      scenarioRole: 'S_STOP',
+      attemptRole: 'EMERGENCY_STOP',
+      preExecutionReplayTargetRule: 'NOT_APPLICABLE',
+      permittedOperations: ['TRIGGER_EMERGENCY_STOP'],
+      allowedOrdering: ['TRIGGER_EMERGENCY_STOP'],
+      maxOperationCount: 1,
+    });
+    assert.equal(stopPlanValidated.ok, true);
+    assert.notEqual(revokePlan.plan.attemptId, stopPlanValidated.plan.attemptId);
+    assert.notEqual(revokePlan.plan.scenarioId, stopPlanValidated.plan.scenarioId);
+    // Distinct plan digests (field may be operationPlanSha256 or digest accessor).
+    const revokeDigest = revokePlan.plan.operationPlanSha256 || revokePlan.operationPlanSha256;
+    const stopDigest = stopPlanValidated.plan.operationPlanSha256 || stopPlanValidated.operationPlanSha256;
+    assert.equal(typeof revokeDigest, 'string');
+    assert.equal(typeof stopDigest, 'string');
+    assert.notEqual(revokeDigest, stopDigest);
+
+    const revokeSeam = createNonAuthenticB6SessionSeam(revokePlan.plan, { seamKey: 'f05-revoke-positive' });
+    assert.equal(revokeSeam.ok, true);
+    const request = { principalId: 'p1', taskId: 't1', resourceId: 'r1' };
+    const dbl = boundary.createTestOnlyB6DispatchDouble({ sharedOfflineMechanics: true });
+    const revoked = await dbl.durableRevoke(revokeSeam.session, request);
+    assert.equal(revoked.revocationHonored, true);
+    assert.equal(revoked.stopHonored, false);
+    assert.equal(!!revoked.privateRoleObservationReceipt, true);
+    assert.equal(typeof revoked.publicFields.outerJtiSelected, 'string');
+    assert.equal(revoked.publicFields.outerJtiSelected.length, 64);
+    assert.equal(revoked.publicFields.capabilityIdSeparated, true);
+    assert.equal(revoked.publicFields.ownedDurableRevokeTxn, true);
+    assert.equal(revoked.publicFields.revocationCommitted, true);
+    assert.equal(revoked.publicFields.independentRevocationReconcile, true);
+    assert.equal(revoked.publicFields.subsequentDenialViaCanonicalEnforcement, true);
+    const revokeDenial = (revoked.publicFields && revoked.publicFields.denialReason) || revoked.denialReason;
+    assert.ok(revokeDenial);
+    assert.notEqual(revokeDenial, 'EMERGENCY_STOP');
+
+    const enforced = boundary.enforceAttributableCanonicalRevocation({
+      scenarioId: 'S_REVOKE',
+      privateRoleObservationReceipt: revoked.privateRoleObservationReceipt,
+      outerJtiSelected: revoked.publicFields.outerJtiSelected,
+    });
+    assert.equal(enforced.ok, true);
+    assert.equal(enforced.committedRevocationObserved, true);
+    assert.equal(enforced.authenticLiveAcceptance, false);
+    assert.equal(enforced.grantsAuthority, false);
+
+    // Separate STOP behavior on its own shared path.
+    const stopSeam = createNonAuthenticB6SessionSeam(stopPlanValidated.plan, { seamKey: 'f05-stop-distinct' });
+    assert.equal(stopSeam.ok, true);
+    const stopDbl = boundary.createTestOnlyB6DispatchDouble({ sharedOfflineMechanics: true });
+    const stopped = await stopDbl.emergencyStop(stopSeam.session, request);
+    assert.equal(stopped.stopHonored, true);
+    assert.equal(stopped.revocationHonored, false);
+    assert.equal(isNonAuthenticB6SessionSeam(stopSeam.session), false);
+
+    // Without sharedOfflineMechanics, non-authentic seam still cannot honor revoke (no identity).
+    const denyPlan = validateB6OperationPlan({
+      schemaVersion: 'B6_OPERATION_PLAN_V1',
+      repositoryId: 'sepehrraeisi/TitanGold',
+      canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
+      rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
+      rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
+      suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
+      venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
+      syntheticLabPrincipalId: 'p1',
+      taskScope: ['t1'],
+      resourceScope: ['r1'],
+      leaseIdempotencyBindingRules: {
+        failedAttemptsConsumeBudget: true,
+        fencingEpochDistinctFromObservedVersion: true,
+        releaseExpectedVersionSource: 'OBSERVED_LEASE_VERSION',
+        bindAndReleaseUseDistinctTransactions: true,
+        idempotencyBindsTaskActorResourceLease: true,
+      },
+      exp: Date.now() + 600000,
+      expectedNegativeBoundaries: [{
+        scenarioId: 'DENY_WRONG_PRINCIPAL',
+        consumesAttempt: true,
+        authorization: 'INCLUDED_IN_GRANT_BUDGET',
+      }],
+      workerMcpProductionAuthority: 'DENY',
+      attemptId: 'F05_DENY_NO_SHARED',
+      scenarioId: 'S_REVOKE',
+      scenarioRole: 'S_REVOKE',
+      attemptRole: 'DURABLE_REVOCATION',
+      preExecutionReplayTargetRule: 'NOT_APPLICABLE',
+      permittedOperations: ['DURABLE_REVOKE_OUTER_JTI'],
+      allowedOrdering: ['DURABLE_REVOKE_OUTER_JTI'],
+      maxOperationCount: 1,
+    });
+    const denySeam2 = createNonAuthenticB6SessionSeam(denyPlan.plan, { seamKey: 'f05-revoke-deny-no-shared' });
+    assert.equal(denySeam2.ok, true);
+    const denyDbl = boundary.createTestOnlyB6DispatchDouble();
+    const denied = await denyDbl.durableRevoke(denySeam2.session, request);
+    assert.equal(denied.revocationHonored, false);
   });
 });

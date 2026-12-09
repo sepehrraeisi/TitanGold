@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
@@ -11,6 +12,7 @@ import {
   sanitizeRunnerFailureResult,
   sanitizeRunnerSuccessResult,
   verifyRetainedScenarioEvidenceSignature,
+  SEALED_EVIDENCE_CANONICAL_KEY_ORDER,
 } from '../src/sanitizedOperationalEvidence.js';
 
 const CANARY = 'CANARY_SECRET_B6_QA008_DO_NOT_LEAK';
@@ -530,10 +532,10 @@ describe('S2 B6 public seal schema and redaction', () => {
         attemptId: 'ATTEMPT_R',
         sessionRefCommitment: SHA,
         operationPlanSha256: SHA,
-        canonicalMainSha: '3d5f2dbf17f058d164b52ec6f1cf31318831f936',
-        rule02Blob: 'b9c81e092434b68fc2227a7f2ced60f78b9a99e3',
-        rule02Digest: '65367d7b4252447caf86eb3acdf07dbe73f8d7985ce886f770f7db63ae86c92d',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_EXPIRED_AUTHORITY_RECOVERY_GOVERNANCE_20261208',
+        canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
+        rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
+        rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
         authenticLiveAcceptance: false,
         grantsAuthority: false,
         authorityConsumptionCommitment: SHA_B,
@@ -565,11 +567,12 @@ describe('S2 B6 public seal schema and redaction', () => {
     delete ownerAttested.contentSha256;
     ownerAttested.contentSha256 = digestProjectedSealBody(ownerAttested);
     const ownerKept = projectSanitizedOperationalEvidence(ownerAttested);
-    assert.equal(ownerKept.programStatus, 'COMPLETE');
-    assert.equal(ownerKept.scenarioVerified, true);
+    // F04: synthetic/invalid signatures must not retain COMPLETE/verified.
+    assert.notEqual(ownerKept.programStatus, 'COMPLETE');
+    assert.equal(ownerKept.scenarioVerified, false);
     assert.equal(ownerKept.authenticLiveAcceptance, false);
     assert.equal(ownerKept.grantsAuthority, false);
-    assert.notEqual(ownerKept.acceptanceEvidenceIncomplete, true);
+    assert.equal(ownerKept.acceptanceEvidenceIncomplete, true);
     const ownerForged = projectSanitizedOperationalEvidence({
       ...ownerAttested,
       contentSha256: 'ab'.repeat(32),
@@ -645,10 +648,10 @@ describe('R07_signature_retention_and_downgrade', () => {
       attemptId: 'ATTEMPT_P',
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'f'.repeat(64),
-      canonicalMainSha: '3d5f2dbf17f058d164b52ec6f1cf31318831f936',
-      rule02Blob: 'b9c81e092434b68fc2227a7f2ced60f78b9a99e3',
-      rule02Digest: '65367d7b4252447caf86eb3acdf07dbe73f8d7985ce886f770f7db63ae86c92d',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_EXPIRED_AUTHORITY_RECOVERY_GOVERNANCE_20261208',
+      canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
+      rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
+      rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: '1'.repeat(64),
@@ -733,10 +736,10 @@ describe('PR361_REPL_T04_ROLE_OBSERVATIONS_MANDATORY', () => {
       attemptId: 'ATTEMPT_P',
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'f'.repeat(64),
-      canonicalMainSha: '3d5f2dbf17f058d164b52ec6f1cf31318831f936',
-      rule02Blob: 'b9c81e092434b68fc2227a7f2ced60f78b9a99e3',
-      rule02Digest: '65367d7b4252447caf86eb3acdf07dbe73f8d7985ce886f770f7db63ae86c92d',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_EXPIRED_AUTHORITY_RECOVERY_GOVERNANCE_20261208',
+      canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
+      rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
+      rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: '1'.repeat(64),
@@ -756,7 +759,20 @@ describe('PR361_REPL_T04_ROLE_OBSERVATIONS_MANDATORY', () => {
     };
     const contentSha256 = digestProjectedSealBody(base);
     const { publicKey, privateKey } = generateKeyPairSync('ed25519');
-    const signature = cryptoSign(null, Buffer.from(JSON.stringify(base), 'utf8'), privateKey).toString('base64');
+    // F04: signature preimage is the deterministic canonical nested body (same as digest).
+    const body = {};
+    for (const key of Object.keys(base)) body[key] = base[key];
+    // Reconstruct via digest helper contract: sign the same canonical serialization.
+    const canonical = {};
+    for (const key of SEALED_EVIDENCE_CANONICAL_KEY_ORDER) {
+      if (base[key] !== undefined) canonical[key] = base[key];
+    }
+    if (base.roleObservations !== undefined && canonical.roleObservations === undefined) {
+      canonical.roleObservations = base.roleObservations;
+    }
+    const preimage = JSON.stringify(canonical);
+    assert.equal(createHash('sha256').update(preimage, 'utf8').digest('hex'), contentSha256);
+    const signature = cryptoSign(null, Buffer.from(preimage, 'utf8'), privateKey).toString('base64');
     const retained = { ...base, contentSha256, signature };
     assert.equal(hasRetainedSignedMaterial(retained), true);
     const stripped = { ...retained };
@@ -767,5 +783,11 @@ describe('PR361_REPL_T04_ROLE_OBSERVATIONS_MANDATORY', () => {
       ...retained,
       signature: Buffer.alloc(64, 9).toString('base64'),
     }, publicKey).ok, false);
+    // Wrong key / mandatory field mutation rejects.
+    const { publicKey: otherPub } = generateKeyPairSync('ed25519');
+    assert.equal(verifyRetainedScenarioEvidenceSignature(retained, otherPub).ok, false);
+    const mutated = { ...retained, roleObservations: { ...base.roleObservations, bindCommitted: false } };
+    mutated.contentSha256 = digestProjectedSealBody(mutated);
+    assert.equal(verifyRetainedScenarioEvidenceSignature(mutated, publicKey).ok, false);
   });
 });

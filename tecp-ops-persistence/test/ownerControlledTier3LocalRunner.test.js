@@ -235,15 +235,15 @@ describe('S04_COMPLETE_SIGNED_RETENTION_DISCRIMINATORS_I_J', () => {
       attemptId: sealed.record.attemptId || 'ATTEMPT_S_STOP',
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'f'.repeat(64),
-      canonicalMainSha: '3d5f2dbf17f058d164b52ec6f1cf31318831f936',
-      rule02Blob: 'b9c81e092434b68fc2227a7f2ced60f78b9a99e3',
-      rule02Digest: '65367d7b4252447caf86eb3acdf07dbe73f8d7985ce886f770f7db63ae86c92d',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_EXPIRED_AUTHORITY_RECOVERY_GOVERNANCE_20261208',
+      canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
+      rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
+      rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: '1'.repeat(64),
       lifecycleTerminalReason: 'OK',
-      producerModule: 'TEST',
+      producerModule: 'authorityControlledOperationalDispatchBoundary',
       observationSchemaVersion: 'S02_MATRIX_V1',
       emergencyStopTriggered: true,
       checkpointAttributed: true,
@@ -281,3 +281,144 @@ describe('S04_COMPLETE_SIGNED_RETENTION_DISCRIMINATORS_I_J', () => {
   });
 });
 
+
+
+
+
+describe('PR361_FINAL_F04_RUNNER_VERIFY', () => {
+  it('integrates retained signature verification and rejects altered signed evidence', async () => {
+    const { generateKeyPairSync, sign: cryptoSign, createHash } = await import('node:crypto');
+    const { retainSealedScenarioEvidence } = await import('../scripts/ownerControlledTier3LocalRunner.js');
+    const {
+      hasRetainedSignedMaterial,
+      digestProjectedSealBody,
+      verifyRetainedScenarioEvidenceSignature,
+      SEALED_EVIDENCE_CANONICAL_KEY_ORDER,
+      projectSanitizedOperationalEvidence,
+    } = await import('../src/sanitizedOperationalEvidence.js');
+    const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
+
+    const roleObservations = {
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      observationStatus: 'OBSERVED',
+      programId: 'B6_OFFLINE_PROGRAM',
+      closeoutSetId: 'B6_OFFLINE_CLOSEOUT',
+      scenarioId: 'P_BIND_RELEASE',
+      programRole: 'P',
+      attemptId: 'ATTEMPT_P',
+      sessionRefCommitment: 'a'.repeat(64),
+      operationPlanSha256: 'f'.repeat(64),
+      canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
+      rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
+      rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      authorityConsumptionCommitment: '1'.repeat(64),
+      lifecycleTerminalReason: 'OK',
+      producerModule: 'authorityControlledOperationalDispatchBoundary',
+      observationSchemaVersion: 'S02_MATRIX_V1',
+      bindCommitted: true,
+      releaseCommitted: true,
+      freshContextRelease: true,
+      fencingTokenObserved: true,
+      leaseVersionContinuity: true,
+      identityExact: true,
+      bindTxnId: 'b1',
+      releaseTxnId: 'r2',
+      operationOrder: 'BIND_THEN_RELEASE',
+    };
+    const sealed = runtime.sealScenarioEvidence({
+      programId: 'B6_OFFLINE_PROGRAM',
+      closeoutSetId: 'B6_OFFLINE_CLOSEOUT',
+      scenarioId: 'P_BIND_RELEASE',
+      attemptId: 'ATTEMPT_P',
+      sessionRef: 'session-f04',
+      operationPlanSha256: 'f'.repeat(64),
+      authorityConsumptionSha256: '1'.repeat(64),
+      roleObservations,
+      lifecycleTerminalReason: 'OK',
+      fixtureClass: 'FIXTURE_STRUCTURAL',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+    assert.equal(sealed.ok, true);
+    assert.ok(sealed.record.roleObservations);
+
+    // Runner/harness consumer chain: retain → sanitizer projection.
+    const structuralSigned = {
+      ...sealed.record,
+      signature: Buffer.alloc(64, 3).toString('base64'),
+      signatureAlgorithm: 'ed25519',
+      signerKid: 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE',
+    };
+    const retained = retainSealedScenarioEvidence({ sealedRecords: [structuralSigned] });
+    assert.equal(retained.sealedRecords.length, 1);
+    assert.equal(hasRetainedSignedMaterial(retained.sealedRecords[0]), true);
+    const projected = projectSanitizedOperationalEvidence(retained.sealedRecords[0]);
+    assert.equal(hasRetainedSignedMaterial(projected), true);
+    assert.equal(projected.authenticLiveAcceptance, false);
+
+    // Incomplete scalar signed material rejected by runner.
+    const incomplete = retainSealedScenarioEvidence({
+      sealedRecords: [{
+        ...structuralSigned,
+        signature: Buffer.alloc(64, 9).toString('base64'),
+        signatureAlgorithm: 'ed25519',
+        // signerKid omitted
+      }],
+    });
+    // Explicit undefined overwrite may still keep key from spread; force removal.
+    const partial = { ...structuralSigned };
+    delete partial.signerKid;
+    const incomplete2 = retainSealedScenarioEvidence({ sealedRecords: [partial] });
+    assert.equal(incomplete2.sealedRecords.length, 0);
+
+    // Sanitizer cryptographic verify: valid / wrong key / mutated nested field.
+    const base = {
+      schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
+      programId: 'PROG',
+      scenarioId: 'P_BIND_RELEASE',
+      closeoutSetId: 'CLOSE',
+      attemptId: 'ATTEMPT_P',
+      operationPlanSha256: 'f'.repeat(64),
+      authorityConsumptionSha256: '1'.repeat(64),
+      sessionRefCommitment: 'a'.repeat(64),
+      presentationIdCommitment: 'b'.repeat(64),
+      presentationBindingCommitment: 'c'.repeat(64),
+      observationDigest: 'd'.repeat(64),
+      signatureAlgorithm: 'ed25519',
+      signerKid: 'fixture-kid',
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
+      roleObservations,
+    };
+    const contentSha256 = digestProjectedSealBody(base);
+    const canonical = {};
+    for (const key of SEALED_EVIDENCE_CANONICAL_KEY_ORDER) {
+      if (base[key] !== undefined) canonical[key] = base[key];
+    }
+    if (base.roleObservations !== undefined && canonical.roleObservations === undefined) {
+      canonical.roleObservations = base.roleObservations;
+    }
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const { publicKey: wrongKey } = generateKeyPairSync('ed25519');
+    const signature = cryptoSign(null, Buffer.from(JSON.stringify(canonical), 'utf8'), privateKey).toString('base64');
+    const retainedSigned = { ...base, contentSha256, signature };
+    assert.equal(verifyRetainedScenarioEvidenceSignature(retainedSigned, publicKey).ok, true);
+    assert.equal(verifyRetainedScenarioEvidenceSignature(retainedSigned, wrongKey).ok, false);
+    assert.equal(verifyRetainedScenarioEvidenceSignature({
+      ...retainedSigned,
+      signature: Buffer.alloc(64, 7).toString('base64'),
+    }, publicKey).ok, false);
+    const mutated = {
+      ...retainedSigned,
+      roleObservations: { ...roleObservations, bindCommitted: false },
+    };
+    mutated.contentSha256 = digestProjectedSealBody(mutated);
+    assert.equal(verifyRetainedScenarioEvidenceSignature(mutated, publicKey).ok, false);
+    assert.equal(typeof createHash, 'function');
+  });
+});

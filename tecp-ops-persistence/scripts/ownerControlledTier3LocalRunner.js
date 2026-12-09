@@ -61,12 +61,15 @@ import {
   projectLegacyRunnerEvidenceEnvelope,
   sanitizeRunnerFailureResult,
   sanitizeRunnerSuccessResult,
+  hasRetainedSignedMaterial,
+  verifyRetainedScenarioEvidenceSignature,
 } from '../src/sanitizedOperationalEvidence.js';
 import {
   isAuthenticLiveB6Acceptance,
   projectTrustedLatchedAggregateEvidence,
   serializeTrustedLatchedAggregateEvidence,
   verifyScenarioEvidence,
+  projectAuthoritativelyAttestedScenarioEvidence,
 } from '../src/b6OwnerAuthorizedDisposableMutationRuntime.js';
 import {
   applyDisposableOpsPilotSchemaBootstrap,
@@ -87,10 +90,10 @@ import {
 } from './s2Tier3OwnerCapabilityVerifier.js';
 
 export const OPS_PILOT_B6_RUNNER_PR368_PIN_SYNC = Object.freeze({
-  canonicalMainSha: '3d5f2dbf17f058d164b52ec6f1cf31318831f936',
-  rule02Blob: 'b9c81e092434b68fc2227a7f2ced60f78b9a99e3',
-  rule02Digest: '65367d7b4252447caf86eb3acdf07dbe73f8d7985ce886f770f7db63ae86c92d',
-  governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_EXPIRED_AUTHORITY_RECOVERY_GOVERNANCE_20261208',
+  canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
+  rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
+  rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
+  governanceRevision: 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
 });
 export const OWNER_RUNNER_MODE = 'OWNER_CONTROLLED_TIER3_LOCAL_RUNNER_DEFAULT_DENY';
 export const OWNER_RUNNER_RELATIVE_PATH = OPS_PILOT_OWNER_RUNNER_RELATIVE_PATH;
@@ -612,7 +615,7 @@ export function retainSealedScenarioEvidence(b6Route) {
       || retainedRecord.signatureAlgorithm != null
       || retainedRecord.signerKid != null
     );
-    const hasCompleteSignedMaterial = (
+    const hasScalarSignedMaterial = (
       typeof retainedRecord.signature === 'string'
       && retainedRecord.signature.length >= 32
       && retainedRecord.signatureAlgorithm === 'ed25519'
@@ -633,12 +636,84 @@ export function retainSealedScenarioEvidence(b6Route) {
       && typeof retainedRecord.sessionRefCommitment === 'string'
       && /^[0-9a-f]{64}$/.test(retainedRecord.sessionRefCommitment)
     );
-    if ((hasAnySignedField || check.scenarioVerified === true) && !hasCompleteSignedMaterial) {
+    // Structural fixtures may retain scalar signed fields with scenarioVerified=false.
+    if ((hasAnySignedField || check.scenarioVerified === true) && !hasScalarSignedMaterial) {
       rejectedReasons.push('DENY_SIGNATURE_RETENTION');
       continue;
     }
-    retained.push(retainedRecord);
-    verificationFlags.push(check.scenarioVerified === true && hasCompleteSignedMaterial === true);
+    // F04: complete nested signed body; caller-selected keys never enter authoritative verify.
+    const hasCompleteSignedMaterial = hasRetainedSignedMaterial(retainedRecord) === true;
+    const callerSelectedKey = route.retainedSignaturePublicKey
+      || (route.scenarioEvidence && route.scenarioEvidence.retainedSignaturePublicKey)
+      || null;
+    if (callerSelectedKey != null) {
+      rejectedReasons.push('DENY_CALLER_TRUST_MATERIAL');
+      continue;
+    }
+    if (check.scenarioVerified === true && !hasCompleteSignedMaterial) {
+      rejectedReasons.push('DENY_NESTED_SIGNED_BODY_INCOMPLETE');
+      continue;
+    }
+    // Fixture math via sanitizer; authoritative COMPLETE only via runtime private trust owner.
+    const fixtureVerifyPublicKey = route.fixtureVerifyPublicKey || null;
+    const sanitized = hasCompleteSignedMaterial
+      ? projectAuthoritativelyAttestedScenarioEvidence(retainedRecord, { fixtureVerifyPublicKey })
+      : projectSanitizedOperationalEvidence(retainedRecord, { fixtureVerifyPublicKey });
+    let effective = retainedRecord;
+    if (sanitized && typeof sanitized === 'object') {
+      if (hasCompleteSignedMaterial && sanitized.signatureVerification
+        && sanitized.signatureVerification.ok === true
+        && sanitized.signatureVerification.canonicalTrustResolved === true
+        && sanitized.programStatus === 'COMPLETE') {
+        // Verified signed path: adopt runtime-authoritative projection.
+        effective = sanitized;
+      } else {
+        // Unsigned/structural or failed verify: keep canonical sealed digests for closeout,
+        // but apply sanitizer downgrade flags (do not claim COMPLETE/verified).
+        effective = Object.freeze({
+          ...retainedRecord,
+          scenarioVerified: false,
+          programStatus: (sanitized.programStatus === 'COMPLETE')
+            ? 'INCOMPLETE'
+            : (sanitized.programStatus || retainedRecord.programStatus || 'INCOMPLETE'),
+          acceptanceEvidenceIncomplete: sanitized.acceptanceEvidenceIncomplete === true
+            || retainedRecord.fixtureClass === 'FIXTURE_STRUCTURAL',
+          signatureVerification: sanitized.signatureVerification || null,
+          authenticLiveAcceptance: false,
+          grantsAuthority: false,
+        });
+      }
+    }
+    // F04: authoritative verify requires sanitizer canonicalTrustResolved — never caller keys.
+    if (check.scenarioVerified === true || check.programStatus === 'COMPLETE' || hasCompleteSignedMaterial) {
+      const authOk = effective.signatureVerification
+        && effective.signatureVerification.ok === true
+        && effective.signatureVerification.canonicalTrustResolved === true
+        && effective.programStatus === 'COMPLETE';
+      const fixtureMathOk = effective.signatureVerification
+        && effective.signatureVerification.ok === true
+        && effective.signatureVerification.fixtureMathOnly === true
+        && effective.signatureVerification.nonAuthoritative === true;
+      if (check.scenarioVerified === true || check.programStatus === 'COMPLETE') {
+        if (!authOk) {
+          rejectedReasons.push(
+            (effective.signatureVerification && effective.signatureVerification.decision)
+            || 'DENY_TRUST_UNPROVISIONED',
+          );
+          continue;
+        }
+      }
+      void fixtureMathOk;
+    }
+    retained.push(effective);
+    verificationFlags.push(
+      effective.scenarioVerified === true
+      && hasCompleteSignedMaterial === true
+      && effective.signatureVerification
+      && effective.signatureVerification.ok === true
+      && effective.signatureVerification.canonicalTrustResolved === true
+      && effective.programStatus === 'COMPLETE',
+    );
   }
   const scenarioVerified = retained.length > 0
     && rejectedReasons.length === 0

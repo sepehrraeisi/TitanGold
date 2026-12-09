@@ -1,5 +1,24 @@
 import { createHash, verify as cryptoVerify } from 'node:crypto';
 
+/** F04: sanitizer has no public trust issuance or resolver registration.
+ * Authoritative COMPLETE cannot be established here. Canonical trust ownership
+ * lives privately in the runtime installation owner module.
+ * This module only: (1) structural projection/redaction, (2) non-authoritative
+ * fixture math via fixtureVerifyPublicKey, (3) fail-closed downgrade for COMPLETE claims.
+ */
+
+/** @deprecated Public attach is permanently disabled — never establishes trust. */
+export function attachCanonicalOwnedTrustBrand(_trust) {
+  return null;
+}
+
+/** @deprecated Brand checks always false in sanitizer — ownership is runtime-private. */
+export function isBrandedCanonicalOwnedTrust(_value) {
+  return false;
+}
+
+
+
 /**
  * TECP-OPS-PILOT-001 S2 B6 — schema-aware public evidence projection.
  * Legacy A/B runner containers are preserved. Free-form strings, raw secrets,
@@ -259,6 +278,7 @@ export const SEALED_EVIDENCE_CANONICAL_KEY_ORDER = Object.freeze([
   'grantsAuthority',
   'attestationPurpose',
   'attestationRole',
+  'roleObservations',
   'signaturePresent',
   'signatureAlgorithm',
   'signerKid',
@@ -346,7 +366,16 @@ export function verifyRetainedScenarioEvidenceSignature(retained, publicKey) {
       reasons: Object.freeze(['PUBLIC_KEY_REQUIRED']),
     });
   }
-  const digest = digestProjectedSealBody(retained);
+  // F04: deterministic canonical serialization preserving complete nested signed content.
+  const body = {};
+  for (const key of SEALED_EVIDENCE_CANONICAL_KEY_ORDER) {
+    if (retained[key] !== undefined) body[key] = retained[key];
+  }
+  if (retained.roleObservations !== undefined && body.roleObservations === undefined) {
+    body.roleObservations = retained.roleObservations;
+  }
+  const preimage = JSON.stringify(body);
+  const digest = createHash('sha256').update(preimage, 'utf8').digest('hex');
   if (digest !== retained.contentSha256) {
     return Object.freeze({
       ok: false,
@@ -354,15 +383,6 @@ export function verifyRetainedScenarioEvidenceSignature(retained, publicKey) {
       reasons: Object.freeze(['CONTENT_SHA256_MISMATCH']),
     });
   }
-  // Reconstruct the production consumer preimage used by offline fixture signing:
-  // JSON body without signature/contentSha256, matching digestProjectedSealBody field set.
-  const body = {};
-  for (const key of SEALED_EVIDENCE_CANONICAL_KEY_ORDER) {
-    if (retained[key] !== undefined) body[key] = retained[key];
-  }
-  // Include roleObservations in signed retained material verification preimage.
-  if (retained.roleObservations !== undefined) body.roleObservations = retained.roleObservations;
-  const preimage = JSON.stringify(body);
   let signatureBytes;
   try {
     signatureBytes = Buffer.from(String(retained.signature), 'base64');
@@ -459,7 +479,7 @@ export function hasRetainedSignedMaterial(projected) {
   return true;
 }
 
-function enforceSignedRetentionOrDowngrade(out) {
+function enforceSignedRetentionOrDowngrade(out, options = {}) {
   if (!isPlainObject(out)) return out;
   const claimsCompleteOrVerified = (
     out.scenarioVerified === true
@@ -469,9 +489,106 @@ function enforceSignedRetentionOrDowngrade(out) {
     out.scenarioVerified = false;
     out.programStatus = 'INCOMPLETE';
     out.acceptanceEvidenceIncomplete = true;
+    return out;
+  }
+  // F04: mathematical fixture verification is separated from authoritative COMPLETE.
+  // Caller-selected / record-supplied / options.*PublicKey never enter the authoritative branch.
+  if (claimsCompleteOrVerified && hasRetainedSignedMaterial(out)) {
+    const callerKeyPresent = (
+      (options && options.retainedSignaturePublicKey != null)
+      || (options && options.canonicalOwnedTrustPublicKey != null)
+      || out.retainedSignaturePublicKey != null
+    );
+    if (callerKeyPresent) {
+      out.signatureVerification = Object.freeze({
+        ok: false,
+        decision: 'DENY_CALLER_TRUST_MATERIAL',
+        reasons: Object.freeze(['CALLER_SELECTED_KEY_NOT_OPERATIONAL_TRUST']),
+        nonAuthoritative: true,
+      });
+      downgradeVerifiedComplete(out);
+      return out;
+    }
+    const fixtureDomain = (
+      out.fixtureClass === 'FIXTURE_STRUCTURAL'
+      || out.fixtureClass === 'FIXTURE_CRYPTO_NON_AUTHORITATIVE'
+      || out.fixtureClass === 'INDEPENDENTLY_ATTESTED'
+      || out.signerKid === 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE'
+    );
+    if (fixtureDomain) {
+      const fixtureKey = options && options.fixtureVerifyPublicKey
+        ? options.fixtureVerifyPublicKey
+        : null;
+      if (fixtureKey) {
+        const math = verifyRetainedScenarioEvidenceSignature(out, fixtureKey);
+        out.signatureVerification = Object.freeze({
+          ...math,
+          nonAuthoritative: true,
+          fixtureMathOnly: true,
+          decision: math && math.ok === true
+            ? 'ALLOW_FIXTURE_MATH_VERIFY_NON_AUTHORITATIVE'
+            : (math && math.decision) || 'DENY_SIGNATURE_MISMATCH',
+        });
+      } else {
+        out.signatureVerification = Object.freeze({
+          ok: false,
+          decision: 'DENY_FIXTURE_NOT_OPERATIONAL_TRUST',
+          reasons: Object.freeze(['FIXTURE_CRYPTO_NOT_OPERATIONAL_TRUST']),
+          nonAuthoritative: true,
+        });
+      }
+      downgradeVerifiedComplete(out);
+      out.programStatus = 'FIXTURE_STRUCTURAL';
+      return out;
+    }
+    // Authoritative COMPLETE is intentionally unreachable in the sanitizer.
+    // Canonical trust ownership is privately bound in the runtime installation owner.
+    if (options && (options.canonicalOwnedTrust != null
+      || options.canonicalOwnedTrustPublicKey != null
+      || options.retainedSignaturePublicKey != null)) {
+      downgradeVerifiedComplete(out);
+      out.signatureVerification = Object.freeze({
+        ok: false,
+        decision: 'DENY_CALLER_TRUST_MATERIAL',
+        reasons: Object.freeze(['CALLER_TRUST_OPTION_NOT_OWNER']),
+        canonicalTrustResolved: false,
+        provisioned: false,
+      });
+      return out;
+    }
+    downgradeVerifiedComplete(out);
+    out.signatureVerification = Object.freeze({
+      ok: false,
+      decision: 'DENY_TRUST_UNPROVISIONED',
+      reasons: Object.freeze(['SANITIZER_HAS_NO_AUTHORITATIVE_TRUST_OWNERSHIP']),
+      canonicalTrustResolved: false,
+      provisioned: false,
+    });
+    return out;
+  }
+
+  // F04: explicit non-authoritative fixture math even when COMPLETE was already
+  // structurally downgraded — never promotes to COMPLETE.
+  if (!out.signatureVerification
+    && options && options.fixtureVerifyPublicKey
+    && hasRetainedSignedMaterial(out)) {
+    const math = verifyRetainedScenarioEvidenceSignature(out, options.fixtureVerifyPublicKey);
+    out.signatureVerification = Object.freeze({
+      ...math,
+      nonAuthoritative: true,
+      fixtureMathOnly: true,
+      decision: math && math.ok === true
+        ? 'ALLOW_FIXTURE_MATH_VERIFY_NON_AUTHORITATIVE'
+        : (math && math.decision) || 'DENY_SIGNATURE_MISMATCH',
+    });
+    if (out.programStatus === 'COMPLETE' || out.scenarioVerified === true) {
+      downgradeVerifiedComplete(out);
+    }
+    out.programStatus = 'FIXTURE_STRUCTURAL';
   }
   return out;
 }
+
 
 function isSealShaped(value) {
   return SEAL_SHAPE_MARKERS.some((key) => Object.prototype.hasOwnProperty.call(value, key));
@@ -486,6 +603,9 @@ export function digestProjectedSealBody(projected) {
   const source = isPlainObject(projected) ? projected : {};
   for (const key of SEALED_EVIDENCE_CANONICAL_KEY_ORDER) {
     if (source[key] !== undefined) body[key] = source[key];
+  }
+  if (source.roleObservations !== undefined && body.roleObservations === undefined) {
+    body.roleObservations = source.roleObservations;
   }
   return createHash('sha256').update(JSON.stringify(body), 'utf8').digest('hex');
 }
@@ -523,10 +643,15 @@ function countersContradict(out) {
 }
 
 function independentlyAttestedComplete(out) {
-  if (out.signerKid === 'S2_B6_OWNED_SCENARIO_TRUST_V1') return false;
-  if (out.fixtureClass === 'FIXTURE_STRUCTURAL' || out.fixtureClass === 'INDEPENDENTLY_ATTESTED' || out.fixtureClass === 'FIXTURE_CRYPTO_NON_AUTHORITATIVE') {
+  // F04: COMPLETE only after prior cryptographic verification succeeded.
+  // Labels alone never authorize; reject-all without verify is also forbidden.
+  if (!out || typeof out !== 'object') return false;
+  if (out.fixtureClass === 'FIXTURE_STRUCTURAL' || out.fixtureClass === 'INDEPENDENTLY_ATTESTED'
+    || out.fixtureClass === 'FIXTURE_CRYPTO_NON_AUTHORITATIVE') {
     return false;
   }
+  if (!(out.signatureVerification && out.signatureVerification.ok === true)) return false;
+  if (out.signerKid === 'S2_B6_OWNED_SCENARIO_TRUST_V1') return false;
   return out.programStatus === 'COMPLETE'
     && out.scenarioVerified === true
     && out.signatureAlgorithm === 'ed25519'
@@ -574,7 +699,6 @@ function finalizeProjectedObject(out) {
     out.acceptanceClass = NON_AUTHENTIC_ACCEPTANCE_CLASS;
   }
   const bodyBefore = digestProjectedSealBody(out);
-  applyProgramStatusFailClosed(out);
   if (countersContradict(out)) out.acceptanceEvidenceIncomplete = true;
   if (!isSealShaped(out)) return out;
   out.authenticLiveAcceptance = false;
@@ -583,18 +707,28 @@ function finalizeProjectedObject(out) {
     if (out[key] === undefined) out.acceptanceEvidenceIncomplete = true;
   }
   const bodyAfterMutation = digestProjectedSealBody(out);
-  // Recomputing contentSha256 is not enough: a changed canonical body cannot
-  // keep programStatus COMPLETE or scenarioVerified true.
   if (bodyAfterMutation !== bodyBefore || out.acceptanceEvidenceIncomplete === true) {
     if (out.programStatus === 'COMPLETE' || out.scenarioVerified === true) {
       downgradeVerifiedComplete(out);
     }
   }
-  out.contentSha256 = digestProjectedSealBody(out);
-  enforceSignedRetentionOrDowngrade(out);
-  applyProgramStatusFailClosed(out);
-  // Re-assert: COMPLETE/verified without retained signed material cannot survive.
-  enforceSignedRetentionOrDowngrade(out);
+  // Preserve contentSha256 only for complete retained signed material so the
+  // signed preimage is not rewritten before trust-contextual verification.
+  // Incomplete/caller digests are recomputed from the projected body.
+  if (hasRetainedSignedMaterial(out)
+    && typeof out.contentSha256 === 'string'
+    && /^[0-9a-f]{64}$/.test(out.contentSha256)) {
+    // keep out.contentSha256
+  } else {
+    out.contentSha256 = digestProjectedSealBody(out);
+  }
+  // F04: no crypto/trust verification here — outer projectSanitizedOperationalEvidence
+  // runs enforceSignedRetentionOrDowngrade with resolver/fixture context.
+  // Only structurally fail CLOSED when COMPLETE is claimed without retained signed material.
+  if ((out.scenarioVerified === true || out.programStatus === 'COMPLETE')
+    && !hasRetainedSignedMaterial(out)) {
+    downgradeVerifiedComplete(out);
+  }
   return out;
 }
 
@@ -759,7 +893,7 @@ function withRedactionStatus(projected) {
   return sealGeneric(Object.freeze(next));
 }
 
-export function projectSanitizedOperationalEvidence(input) {
+export function projectSanitizedOperationalEvidence(input, options = {}) {
   if (!isPlainObject(input)) {
     return withRedactionStatus({
       ok: false,
@@ -769,14 +903,53 @@ export function projectSanitizedOperationalEvidence(input) {
   }
   const projected = projectSchemaObject(input, 0);
   // RETAIN_ROLE_OBSERVATIONS_FOR_S04: mandatory signed nested observations must survive projection.
+  let merged = projected;
   if (isPlainObject(input.roleObservations)) {
     const retainedObs = sanitizeRoleObservationsForRetention(input.roleObservations, 0);
     if (retainedObs && typeof retainedObs === 'object') {
-      const merged = Object.freeze({ ...projected, roleObservations: Object.freeze(retainedObs) });
-      return withRedactionStatus(merged);
+      merged = { ...projected, roleObservations: Object.freeze(retainedObs) };
     }
   }
-  return withRedactionStatus(projected);
+  // F04: signed retention + crypto gate. Caller/record keys never promote to COMPLETE.
+  const mutable = { ...merged };
+  // Strip record-supplied trust material before any verification branch.
+  if (mutable.retainedSignaturePublicKey) delete mutable.retainedSignaturePublicKey;
+  if (Object.prototype.hasOwnProperty.call(mutable, 'canonicalOwnedTrustPublicKey')) {
+    delete mutable.canonicalOwnedTrustPublicKey;
+  }
+  // Optional non-authoritative fixture math only — never an authoritative key channel.
+  const fixtureVerifyPublicKey = (options && options.fixtureVerifyPublicKey) || null;
+  const rejectedCallerKey = (
+    (options && options.retainedSignaturePublicKey != null)
+    || (options && options.canonicalOwnedTrustPublicKey != null)
+    || (input && input.retainedSignaturePublicKey != null)
+  );
+  if (rejectedCallerKey) {
+    mutable.signatureVerification = Object.freeze({
+      ok: false,
+      decision: 'DENY_CALLER_TRUST_MATERIAL',
+      reasons: Object.freeze(['CALLER_SELECTED_KEY_NOT_OPERATIONAL_TRUST']),
+      nonAuthoritative: true,
+    });
+    downgradeVerifiedComplete(mutable);
+  } else {
+    enforceSignedRetentionOrDowngrade(mutable, {
+      fixtureVerifyPublicKey,
+    });
+  }
+  applyProgramStatusFailClosed(mutable);
+  // After trust/fixture downgrades, align public contentSha256 with the final body
+  // unless authoritative COMPLETE verification preserved the signed preimage digest.
+  const authoritativeComplete = (
+    mutable.programStatus === 'COMPLETE'
+    && mutable.signatureVerification
+    && mutable.signatureVerification.ok === true
+    && mutable.signatureVerification.canonicalTrustResolved === true
+  );
+  if (!authoritativeComplete) {
+    mutable.contentSha256 = digestProjectedSealBody(mutable);
+  }
+  return withRedactionStatus(Object.freeze(mutable));
 }
 
 /**
