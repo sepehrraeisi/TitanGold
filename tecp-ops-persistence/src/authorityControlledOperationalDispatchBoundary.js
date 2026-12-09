@@ -1462,10 +1462,10 @@ function commonObsFields(spec) {
   const sessionRefCommitment = spec.sessionRefCommitment;
   const operationPlanSha256 = spec.operationPlanSha256;
   const plan = spec.plan || null;
-  const approvedMain = 'cd826d6fc9efa8f212ffe34845aeae247b9c2244';
-  const approvedBlob = 'f34420b48a8b384b83983174c376c11149082784';
-  const approvedDigest = '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b';
-  const approvedGov = 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208';
+  const approvedMain = '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a';
+  const approvedBlob = '64c30c6965e72ac02d37d6e5944653ac617435d9';
+  const approvedDigest = '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace';
+  const approvedGov = 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209';
   const canonicalMainSha = (plan && typeof plan.canonicalMainSha === 'string' && plan.canonicalMainSha.length === 40)
     ? plan.canonicalMainSha
     : approvedMain;
@@ -1918,10 +1918,10 @@ async function executeSharedReplaySeed(spec) {
     attemptId: c.attemptId,
     sessionRefCommitment: c.sessionRefCommitment,
     operationPlanSha256: c.operationPlanSha256,
-    canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
-    rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
-    rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
-    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
+    canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
+    rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
+    rule02Digest: '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
+    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|R_REPLAY|' + String(c.attemptId) + '|PENDING'),
@@ -2087,10 +2087,10 @@ async function executeSharedReplayProbe(spec) {
     attemptId: c.attemptId,
     sessionRefCommitment: c.sessionRefCommitment,
     operationPlanSha256: c.operationPlanSha256,
-    canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
-    rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
-    rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
-    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
+    canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
+    rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
+    rule02Digest: '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
+    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|R_REPLAY|' + String(c.attemptId) + '|PENDING'),
@@ -2251,10 +2251,10 @@ async function executeSharedEmergencyStop(spec) {
     attemptId: c.attemptId,
     sessionRefCommitment: c.sessionRefCommitment,
     operationPlanSha256: c.operationPlanSha256,
-    canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
-    rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
-    rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
-    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
+    canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
+    rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
+    rule02Digest: '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
+    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|S_STOP|' + String(c.attemptId) + '|PENDING'),
@@ -2501,10 +2501,10 @@ export async function revokeOuterJtiInOwnedTransaction(client, registries, ident
     operationPlanSha256: (plan && typeof plan.operationPlanSha256 === 'string' && plan.operationPlanSha256.length === 64)
       ? plan.operationPlanSha256
       : sha256HexBoundary(JSON.stringify({ attemptId: (plan && plan.attemptId) || 'S_REVOKE', role: 'S_REVOKE' })),
-    canonicalMainSha: 'cd826d6fc9efa8f212ffe34845aeae247b9c2244',
-    rule02Blob: 'f34420b48a8b384b83983174c376c11149082784',
-    rule02Digest: '386a832cbb3c2dd27faea6126e8d16801edb274302ea273d054d0a7722e4312b',
-    governanceRevision: scope.governanceRevision || 'OPS_PILOT_001_S2_B6_PR361_CONSOLIDATED_FINAL_CORRECTION_GOVERNANCE_20261208',
+    canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
+    rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
+    rule02Digest: '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
+    governanceRevision: scope.governanceRevision || 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|UNKNOWN|' + String((plan && plan.attemptId) || 'S_REVOKE') + '|PENDING'),
