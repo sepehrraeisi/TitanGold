@@ -824,10 +824,10 @@ describe('PR361 residual D09-D15 offline discriminators', () => {
     const planFull = validateB6OperationPlan({
       schemaVersion: 'B6_OPERATION_PLAN_V1',
       repositoryId: 'sepehrraeisi/TitanGold',
-      canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
+      canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
       governanceRevision: plan.governanceRevision,
-      rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
-      rule02Digest: '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
+      rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
+      rule02Digest: 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
       suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
       venue: plan.venue,
       syntheticLabPrincipalId: 'p-admitted',
@@ -880,7 +880,7 @@ describe('S05_OUTER_JTI_MUTATION_GATE_DISCRIMINATORS_H', () => {
     const registries = createOfflineTestOnlyDurableRegistryDoubles();
     const outer = 'ab'.repeat(32);
     const identity = { jtiSha256: outer, capabilityId: 'cap-distinct' };
-    const plan = { governanceRevision: 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209', venue: 'TEST', attemptId: 'S_REVOKE' };
+    const plan = { governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212', venue: 'TEST', attemptId: 'S_REVOKE' };
     const before = await boundary.enforceOuterJtiRevocationGate(registries, identity, plan);
     assert.equal(before.ok, true);
     await registries.revoke(outer, 'S_REVOKE', { governanceRevision: plan.governanceRevision });
@@ -926,10 +926,10 @@ describe('PR361_REPL_S05_ATTRIBUTABLE_REVOKE', () => {
       attemptId: 'A1',
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'b'.repeat(64),
-      canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
-      rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
-      rule02Digest: '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
+      canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
+      rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
+      rule02Digest: 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: 'c'.repeat(64),
@@ -1029,10 +1029,10 @@ describe('Integrator F05 attributable canonical revocation', () => {
     const revokePlan = validateB6OperationPlan({
       schemaVersion: 'B6_OPERATION_PLAN_V1',
       repositoryId: 'sepehrraeisi/TitanGold',
-      canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
-      rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
-      rule02Digest: '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
+      canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
+      rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
+      rule02Digest: 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
       suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
       venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
       syntheticLabPrincipalId: 'p1',
@@ -1065,10 +1065,10 @@ describe('Integrator F05 attributable canonical revocation', () => {
     const stopPlanValidated = validateB6OperationPlan({
       schemaVersion: 'B6_OPERATION_PLAN_V1',
       repositoryId: 'sepehrraeisi/TitanGold',
-      canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
-      rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
-      rule02Digest: '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
+      canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
+      rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
+      rule02Digest: 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
       suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
       venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
       syntheticLabPrincipalId: 'p1',
@@ -1149,10 +1149,10 @@ describe('Integrator F05 attributable canonical revocation', () => {
     const denyPlan = validateB6OperationPlan({
       schemaVersion: 'B6_OPERATION_PLAN_V1',
       repositoryId: 'sepehrraeisi/TitanGold',
-      canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
-      rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
-      rule02Digest: '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
+      canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
+      rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
+      rule02Digest: 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
       suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
       venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
       syntheticLabPrincipalId: 'p1',

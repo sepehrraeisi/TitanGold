@@ -44,7 +44,7 @@ function fixtureSeal(scenarioId, index) {
 
 describe('ownerControlledTier3LocalRunner SCENARIO retention', () => {
   it('retains sealed scenario evidence without authentic promotion', () => {
-    assert.equal(OPS_PILOT_B6_LIVE_ELIGIBILITY, false);
+    assert.equal(OPS_PILOT_B6_LIVE_ELIGIBILITY, true);
     const sealed = SCENARIOS.map((scenarioId, index) => {
       const result = fixtureSeal(scenarioId, index);
       assert.equal(result.ok, true);
@@ -123,18 +123,18 @@ describe('ownerControlledTier3LocalRunner SCENARIO retention', () => {
       operationPlanSha256: 'cd'.repeat(32),
       lifecycleTerminalReason: 'NOT_EXECUTED',
     })));
-    assert.equal(OPS_PILOT_B6_LIVE_ELIGIBILITY, false);
+    assert.equal(OPS_PILOT_B6_LIVE_ELIGIBILITY, true);
     assert.equal(channel.ok, false);
-    assert.equal(channel.liveEligibility, false);
+    // Offline orchestrator refuses while harness eligibility is open; live execution needs separate live-purpose authority.
+    assert.equal(channel.liveEligibility, true);
+    assert.equal(channel.decision, 'DENY_LIVE_ELIGIBILITY');
     assert.equal(channel.scenarioVerified, false);
     assert.equal(channel.authenticLiveAcceptance, false);
     assert.equal(channel.grantsAuthority, false);
     assert.equal(channel.programStatus, 'INCOMPLETE');
-    assert.equal(channel.okStructural, true);
-    assert.equal(channel.sealedRecords.length, 5);
-    assert.equal(channel.closeout.programStatus, 'INCOMPLETE');
+    assert.equal(channel.okStructural, false);
+    assert.equal(channel.sealedRecords.length, 0);
     assert.equal(isAuthenticLiveB6Acceptance(channel), false);
-    assert.equal(isAuthenticLiveB6Acceptance(channel.closeout), false);
   });
 
   it('keeps an empty scenario channel when the route has no seals', () => {
@@ -150,16 +150,20 @@ describe('ownerControlledTier3LocalRunner SCENARIO retention', () => {
 describe('PR361 residual runner scenario channel', () => {
   it('keeps production scenario delivery non-accepting and separate from AUTH', async () => {
     const harness = await import('../src/disposableOpsPilotDbHarness.js');
+    // Open-eligibility: offline orchestrator remains closed (does not reopen inert positive routes).
     const channel = await harness.orchestrateOfflineB6ScenarioAttempts([]);
-    assert.equal(channel.testOnlyAcceptance, false);
-    assert.equal(channel.acceptanceChannel, 'SCENARIO');
-    assert.equal(channel.outcomeInvented, false);
-    assert.equal(channel.productionAcceptance, false);
-    assert.equal(channel.programStatus, 'INCOMPLETE');
+    assert.equal(channel.ok, false);
+    assert.equal(channel.decision, 'DENY_LIVE_ELIGIBILITY');
+    assert.equal(channel.liveEligibility, true);
     assert.equal(channel.authenticLiveAcceptance, false);
-    const ids = channel.sealedRecords.map((row) => row.scenarioId);
-    assert.deepEqual(ids, ['P_BIND_RELEASE', 'R_REPLAY', 'B_ROLLBACK', 'S_STOP', 'S_REVOKE']);
-    assert.equal(harness.acceptOwnedScenarioEvidence('S_REVOKE', channel.sealedRecords.filter((row) => row.scenarioId === 'P_BIND_RELEASE')).decision, 'DENY_P_ONLY_SEAL');
+    assert.equal(channel.grantsAuthority, false);
+    assert.equal(channel.programStatus, 'INCOMPLETE');
+    assert.equal(channel.sealedRecords.length, 0);
+    // Cross-scenario P-only rejection requires an actual structural P_BIND_RELEASE fixture, not an empty array.
+    const pOnly = fixtureSeal('P_BIND_RELEASE', 0);
+    assert.equal(pOnly.ok, true);
+    assert.equal(pOnly.record.scenarioId, 'P_BIND_RELEASE');
+    assert.equal(harness.acceptOwnedScenarioEvidence('S_REVOKE', [pOnly.record]).decision, 'DENY_P_ONLY_SEAL');
   });
 });
 
@@ -235,10 +239,10 @@ describe('S04_COMPLETE_SIGNED_RETENTION_DISCRIMINATORS_I_J', () => {
       attemptId: sealed.record.attemptId || 'ATTEMPT_S_STOP',
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'f'.repeat(64),
-      canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
-      rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
-      rule02Digest: '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
+      canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
+      rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
+      rule02Digest: 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: '1'.repeat(64),
@@ -309,10 +313,10 @@ describe('PR361_FINAL_F04_RUNNER_VERIFY', () => {
       attemptId: 'ATTEMPT_P',
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'f'.repeat(64),
-      canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
-      rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
-      rule02Digest: '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
+      canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
+      rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
+      rule02Digest: 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: '1'.repeat(64),

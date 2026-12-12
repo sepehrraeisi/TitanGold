@@ -15,7 +15,7 @@ import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join, resolve, sep } from 'node:path';
 
-import {
+import { OPS_PILOT_B6_LIVE_ELIGIBILITY,
   ONE_SHOT_STATES,
   OPS_PILOT_APPROVED_TEST_ACTIONS,
   OPS_PILOT_DB_EXECUTION_AUTHORIZED,
@@ -2674,8 +2674,9 @@ describe('S2 B6 R5 executable contract discriminators', () => {
     const localExpectation = classifyLocalRule02Context(localRule02);
     const governance = verifier.readActualB6Rule02Governance();
     assertReaderMatchesIndependentExpectation(governance, localExpectation);
-    assert.equal(governance.effectiveLiveEligibility, false);
-    assert.equal(governance.fileNo, true);
+    assert.equal(governance.effectiveLiveEligibility, OPS_PILOT_B6_LIVE_ELIGIBILITY === true);
+    assert.equal(governance.fileNo, false);
+    assert.equal(governance.fileYes, true);
     const validated = planMod.validateB6OperationPlan({
       schemaVersion: 'B6_OPERATION_PLAN_V1',
       repositoryId: 'sepehrraeisi/TitanGold',
@@ -2751,7 +2752,12 @@ describe('S2 B6 R5 executable contract discriminators', () => {
     assert.equal(pre.authorizesSql, false);
     assert.ok(pre.checks.includes('CALLER_ELIGIBILITY_IGNORED'));
     assert.ok(pre.reasons.includes('PLAN_DIGEST_MISMATCH'));
-    assert.ok(pre.reasons.includes('B6_LIVE_ELIGIBILITY=NO'));
+    if (OPS_PILOT_B6_LIVE_ELIGIBILITY === true) {
+      assert.equal(pre.reasons.includes('B6_LIVE_ELIGIBILITY=NO'), false);
+      assert.equal(pre.ok, false);
+    } else {
+      assert.ok(pre.reasons.includes('B6_LIVE_ELIGIBILITY=NO'));
+    }
     assert.equal(revocationCalls, 1);
     assert.equal(verifier.isGenuineConsumedB6Provenance({ authenticConsumedB6Grant: true }), false);
     const source = readFileSync(join(__dirname, '../scripts/s2Tier3OwnerCapabilityVerifier.js'), 'utf8');
@@ -2867,6 +2873,10 @@ describe('S2 B6 R5 executable contract discriminators', () => {
       provenance: { authenticConsumedB6Grant: true },
       plan: { attemptId: 'forged' },
     });
+    assert.equal(closed.ok, false);
+    assert.equal(closed.decision, 'DENY_LIVE_EXECUTION_AUTHORITY');
+    assert.ok((closed.reasons || []).includes('GENUINE_CONSUMED_PROVENANCE_REQUIRED'), closed);
+    assert.ok((closed.reasons || []).includes('LIFECYCLE_NOT_STARTED'), closed);
     assert.equal(closed.prepareInvocationCount, 0);
     assert.equal(closed.startInvocationCount, 0);
     assert.equal(closed.clientInvocationCount, 0);
@@ -2888,32 +2898,62 @@ describe('S2 B6 R5 executable contract discriminators', () => {
       ownerInstruction: 'CANARY_SECRET_B6_QA008_DO_NOT_LEAK',
     });
     assert.equal(inert.suiteInvocationCount, 0);
-    assert.ok(inert.schemaInvocationCount > 0);
-    assert.ok(inert.stages.includes('PREPARE'));
-    assert.ok(inert.stages.includes('START'));
-    assert.ok(inert.stages.includes('ADMIN_CLIENT_POSTGRES'));
-    assert.ok(inert.stages.includes('PREAMBLE_ONLY'));
-    assert.ok(inert.stages.includes('CLOSE_STOP_CLEANUP'));
-    assert.ok(inert.stages.indexOf('PREPARE') < inert.stages.indexOf('START'));
-    assert.ok(inert.stages.indexOf('START') < inert.stages.indexOf('ADMIN_CLIENT_POSTGRES'));
-    assert.ok(inert.stages.indexOf('ADMIN_CLIENT_POSTGRES') < inert.stages.indexOf('PREAMBLE_ONLY'));
-    assert.ok(inert.stages.indexOf('PREAMBLE_ONLY') < inert.stages.indexOf('CLOSE_STOP_CLEANUP'));
-    assert.equal(inert.lifecycleObservation.source, 'LIFECYCLE_OWNER');
-    assert.equal(inert.lifecycleObservation.producer, 'BOUNDARY_OR_LIFECYCLE');
-    assert.equal(inert.lifecycleObservation.clientEndValidated, true);
-    assert.equal(inert.lifecycleObservation.stopValidated, true);
-    assert.equal(inert.lifecycleObservation.cleanupValidated, true);
-    assert.ok(inert.stages.includes('APPLY_SCHEMAS'));
-    assert.ok(inert.stages.indexOf('PREAMBLE_ONLY') < inert.stages.indexOf('DLP_PROOF_CLIENT'));
-    assert.ok(inert.stages.indexOf('DLP_PROOF_CLIENT') < inert.stages.indexOf('APPLY_SCHEMAS'));
-    assert.ok(inert.stages.indexOf('APPLY_SCHEMAS') < inert.stages.indexOf('CLOSE_STOP_CLEANUP'));
-    assert.equal(inert.suiteInvocationCount, 0);
-    assert.equal(inert.B6_REAL_SUITE_EXECUTED, 'NO');
-    assert.equal(inert.B6_REAL_SQL_PROVEN, 'NO');
-    assert.equal(inert.AUTHENTIC_LIVE_AGGREGATE_PASS_OBSERVED, 'NO');
-    assert.equal(JSON.stringify(inert).includes('CANARY_SECRET_B6_QA008_DO_NOT_LEAK'), false);
-    assert.ok(ends.length >= 1);
-    assert.equal(h.OPS_PILOT_APPROVED_TEST_ACTIONS.length, 2);
+    if (OPS_PILOT_B6_LIVE_ELIGIBILITY === true) {
+      // Open-eligibility denial coverage (Core §40): inert production-shaped route refuses while eligibility is open.
+      assert.equal(inert.ok, false);
+      assert.equal(inert.decision, 'DENY_LIVE_EXECUTION_AUTHORITY');
+      assert.deepEqual([...(inert.reasons || [])], ['INERT_ROUTE_REFUSED_WHILE_ELIGIBILITY_OPEN']);
+      assert.equal(inert.liveEligible, true);
+      assert.equal(inert.prepareInvocationCount || 0, 0);
+      assert.equal(inert.startInvocationCount || 0, 0);
+      assert.equal(inert.clientInvocationCount || 0, 0);
+      assert.equal(inert.suiteInvocationCount || 0, 0);
+      assert.equal((inert.schemaInvocationCount || 0) > 0, false);
+      assert.equal(JSON.stringify(inert).includes('CANARY_SECRET_B6_QA008_DO_NOT_LEAK'), false);
+      assert.equal(h.OPS_PILOT_APPROVED_TEST_ACTIONS.length, 2);
+      const callerSql = await h.runB6InertProductionShapedRoute({
+        suitePath: exact,
+        purpose: h.OPS_PILOT_B6_CAPABILITY_PURPOSE,
+        repositoryHeadSha: HEAD,
+        authorizesRealSql: true,
+        spawnSyncFn: inertSpawner().spawnSyncFn,
+        inertClientFactory: () => ({ async connect() {}, async query() { return { rowCount: 0, rows: [] }; }, async end() {} }),
+      });
+      assert.equal(callerSql.ok, false);
+      assert.equal(callerSql.decision, 'DENY_LIVE_EXECUTION_AUTHORITY');
+      assert.deepEqual([...(callerSql.reasons || [])], ['CALLER_SQL_FLAG_FORBIDDEN']);
+      assert.equal(callerSql.prepareInvocationCount || 0, 0);
+      assert.equal(callerSql.suiteInvocationCount || 0, 0);
+    } else {
+      // Historical offline positive lifecycle coverage retained under Core §40 when eligibility was closed.
+      assert.ok(inert.schemaInvocationCount > 0);
+      assert.ok(inert.stages.includes('PREPARE'));
+      assert.ok(inert.stages.includes('START'));
+      assert.ok(inert.stages.includes('ADMIN_CLIENT_POSTGRES'));
+      assert.ok(inert.stages.includes('PREAMBLE_ONLY'));
+      assert.ok(inert.stages.includes('CLOSE_STOP_CLEANUP'));
+      assert.ok(inert.stages.indexOf('PREPARE') < inert.stages.indexOf('START'));
+      assert.ok(inert.stages.indexOf('START') < inert.stages.indexOf('ADMIN_CLIENT_POSTGRES'));
+      assert.ok(inert.stages.indexOf('ADMIN_CLIENT_POSTGRES') < inert.stages.indexOf('PREAMBLE_ONLY'));
+      assert.ok(inert.stages.indexOf('PREAMBLE_ONLY') < inert.stages.indexOf('CLOSE_STOP_CLEANUP'));
+      assert.equal(inert.lifecycleObservation.source, 'LIFECYCLE_OWNER');
+      assert.equal(inert.lifecycleObservation.producer, 'BOUNDARY_OR_LIFECYCLE');
+      assert.equal(inert.lifecycleObservation.clientEndValidated, true);
+      assert.equal(inert.lifecycleObservation.stopValidated, true);
+      assert.equal(inert.lifecycleObservation.cleanupValidated, true);
+      assert.ok(inert.stages.includes('APPLY_SCHEMAS'));
+      assert.ok(inert.stages.indexOf('PREAMBLE_ONLY') < inert.stages.indexOf('DLP_PROOF_CLIENT'));
+      assert.ok(inert.stages.indexOf('DLP_PROOF_CLIENT') < inert.stages.indexOf('APPLY_SCHEMAS'));
+      assert.ok(inert.stages.indexOf('APPLY_SCHEMAS') < inert.stages.indexOf('CLOSE_STOP_CLEANUP'));
+      assert.equal(inert.suiteInvocationCount, 0);
+      assert.equal(inert.B6_REAL_SUITE_EXECUTED, 'NO');
+      assert.equal(inert.B6_REAL_SQL_PROVEN, 'NO');
+      assert.equal(inert.AUTHENTIC_LIVE_AGGREGATE_PASS_OBSERVED, 'NO');
+      assert.equal(JSON.stringify(inert).includes('CANARY_SECRET_B6_QA008_DO_NOT_LEAK'), false);
+      assert.ok(ends.length >= 1);
+      assert.equal(h.OPS_PILOT_APPROVED_TEST_ACTIONS.length, 2);
+    }
+
   });
 });
 
@@ -2937,7 +2977,7 @@ it('IA01_LIVE_mode_requires_verifier_capability_not_inert_ticket', async () => {
     purpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,
   });
   assert.equal(publicClosed.ok, false);
-  assert.equal(publicClosed.invoked, false);
+  assert.equal(publicClosed.invoked === true, false);
 });
 
 describe('S2 B6 R6 discriminating defects', () => {
@@ -2958,7 +2998,7 @@ describe('S2 B6 R6 discriminating defects', () => {
     assertReaderMatchesIndependentExpectation(governance, localExpectation);
     assert.equal(governance.blob, blob);
     assert.equal(governance.digest, digest);
-    assert.equal(governance.effectiveLiveEligibility, false);
+    assert.equal(governance.effectiveLiveEligibility, OPS_PILOT_B6_LIVE_ELIGIBILITY === true);
     assert.notEqual(governance.blob, '14af10516cf0eefd924a9c8d9ce917b88caf1afb');
     assert.notEqual(governance.blob, '8a9af8dd371148f7673710f14653149279495581');
   });
@@ -3096,6 +3136,33 @@ describe('S2 B6 R6 discriminating defects', () => {
       repositoryHeadSha: inert.repositoryHeadSha,
     };
     writeFileSync('/tmp/s2b6_r6_e2e_trace.json', `${JSON.stringify(trace, null, 2)}\n`);
+    if (OPS_PILOT_B6_LIVE_ELIGIBILITY === true) {
+      // Open-eligibility denial coverage (Core §40): inert route refuses; no SQL/lifecycle activity.
+      assert.equal(inert.ok, false);
+      assert.equal(inert.decision, 'DENY_LIVE_EXECUTION_AUTHORITY');
+      assert.deepEqual([...(inert.reasons || [])], ['INERT_ROUTE_REFUSED_WHILE_ELIGIBILITY_OPEN']);
+      assert.equal(inert.liveEligible, true);
+      assert.equal(inert.authorizesRealSql === true, false);
+      assert.equal(inert.authenticLiveAcceptance === true, false);
+      assert.equal(inert.realSqlBootstrapInvoked === true, false);
+      assert.equal(inert.inertRealSqlAuthorityMints || 0, 0);
+      assert.equal(inert.prepareInvocationCount || 0, 0);
+      assert.equal(inert.suiteInvocationCount || 0, 0);
+      assert.equal((inert.stages || []).length, 0);
+      const callerSql = await h.runB6InertProductionShapedRoute({
+        suitePath: exact,
+        purpose: h.OPS_PILOT_B6_CAPABILITY_PURPOSE,
+        repositoryHeadSha: 'a'.repeat(40),
+        authorizesRealSql: true,
+        spawnSyncFn: inertSpawner().spawnSyncFn,
+        inertClientFactory: () => ({ async connect() {}, async query() { return { rowCount: 0, rows: [] }; }, async end() {} }),
+      });
+      assert.equal(callerSql.ok, false);
+      assert.equal(callerSql.decision, 'DENY_LIVE_EXECUTION_AUTHORITY');
+      assert.deepEqual([...(callerSql.reasons || [])], ['CALLER_SQL_FLAG_FORBIDDEN']);
+      assert.equal(callerSql.prepareInvocationCount || 0, 0);
+    } else {
+    // Historical offline positive structural aggregate coverage retained under Core §40 when eligibility was closed.
     assert.equal(inert.authorizesRealSql, false);
     assert.equal(inert.realSqlBootstrapInvoked, false);
     assert.equal(inert.inertRealSqlAuthorityMints, 0);
@@ -3127,6 +3194,7 @@ describe('S2 B6 R6 discriminating defects', () => {
     assert.equal(JSON.stringify(inert).includes('CANARY_SECRET_B6_QA008_DO_NOT_LEAK'), false);
     assert.equal(h.OPS_PILOT_APPROVED_TEST_ACTIONS.length, 2);
     assert.ok(ends.length >= 1);
+    }
   });
 });
 
@@ -3173,12 +3241,16 @@ describe('S2 B6 R7 connected graph and fresh plan expiry', () => {
       plan: { attemptId: 'r8-missing-provenance' },
     });
     assert.equal(missing.ok, false);
+    assert.equal(missing.decision, 'DENY_LIVE_EXECUTION_AUTHORITY');
+    assert.ok((missing.reasons || []).includes('GENUINE_CONSUMED_PROVENANCE_REQUIRED'), missing);
+    assert.ok((missing.reasons || []).includes('LIFECYCLE_NOT_STARTED'), missing);
     assert.equal(missing.authenticLiveAcceptance, false);
     assert.equal(missing.authorizesRealSql === true, false);
     assert.equal(missing.prepareInvocationCount, 0);
-    assert.ok(missing.reasons.includes('B6_LIVE_ELIGIBILITY_CLOSED'));
+    assert.equal(missing.startInvocationCount || 0, 0);
+    assert.equal(missing.suiteInvocationCount || 0, 0);
     assert.equal(JSON.stringify(missing).includes('BIND_COMMITTED'), false);
-    assert.equal(h.OPS_PILOT_B6_LIVE_ELIGIBILITY, false);
+    assert.equal(h.OPS_PILOT_B6_LIVE_ELIGIBILITY, true);
     assert.equal(h.OPS_PILOT_APPROVED_TEST_ACTIONS.length, 2);
   });
 
@@ -3278,7 +3350,12 @@ describe('S2 B6 R7 connected graph and fresh plan expiry', () => {
     assert.ok(pre.checks.includes('FRESH_PLAN_EXP'));
     assert.ok(pre.checks.includes('FRESH_CLAIMS_EXP'));
     assert.equal(revocationCalls, 1);
-    assert.ok(pre.reasons.includes('B6_LIVE_ELIGIBILITY=NO'));
+    if (OPS_PILOT_B6_LIVE_ELIGIBILITY === true) {
+      assert.equal(pre.reasons.includes('B6_LIVE_ELIGIBILITY=NO'), false);
+      assert.equal(pre.ok, false);
+    } else {
+      assert.ok(pre.reasons.includes('B6_LIVE_ELIGIBILITY=NO'));
+    }
   });
 });
 
@@ -3432,7 +3509,7 @@ describe('T-F01-B runner retention and T-F02 active governance', () => {
     assert.equal(injected.prepareInvocationCount || 0, 0);
     assert.equal(JSON.stringify(injected).includes('AUTHENTIC_LIVE_ACCEPTANCE'), false);
     assert.equal(harness.OPS_PILOT_APPROVED_TEST_ACTIONS.length, 2);
-    assert.equal(harness.OPS_PILOT_B6_LIVE_ELIGIBILITY, false);
+    assert.equal(harness.OPS_PILOT_B6_LIVE_ELIGIBILITY, true);
   });
 
   it('validates active governance and Rule01 pins without canonical file mutation', async () => {
@@ -3452,9 +3529,9 @@ describe('T-F01-B runner retention and T-F02 active governance', () => {
     const { execFileSync } = await import('node:child_process');
     const { existsSync } = await import('node:fs');
     const canonical = resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync);
-    const activeLine = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209**';
-    const EXPECTED_CANONICAL_RULE02_RAW_SHA256 = '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace';
-    const EXPECTED_CANONICAL_RULE02_GIT_BLOB = '64c30c6965e72ac02d37d6e5944653ac617435d9';
+    const activeLine = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212**';
+    const EXPECTED_CANONICAL_RULE02_RAW_SHA256 = 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c';
+    const EXPECTED_CANONICAL_RULE02_GIT_BLOB = '2901264c960427fe059024e515b9cdb11003c726';
     const canonRaw = createHash('sha256').update(canonical, 'utf8').digest('hex');
     const canonBlob = gitBlobSha40FromText(canonical);
     assert.equal(canonRaw, EXPECTED_CANONICAL_RULE02_RAW_SHA256);
@@ -3465,14 +3542,14 @@ describe('T-F01-B runner retention and T-F02 active governance', () => {
     const helper = verifier.evaluateB6ActiveGovernanceText(canonical);
     assert.equal(helper.authoritative, false);
     assert.equal(helper.ok, true);
-    assert.equal(helper.governanceRevision, 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209');
+    assert.equal(helper.governanceRevision, 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212');
     // Invoke reader only AFTER independent expectation is established.
     const governance = verifier.readActualB6Rule02Governance();
     assertReaderMatchesIndependentExpectation(governance, localExpectation);
     assert.equal(governance.source, 'CANONICAL_RULE02_FILE');
     assert.equal(governance.gateProgramId, 'TECP-OPS-PILOT-001-CONTROLLED-ONE-TO-FIVE-CURSOR');
     assert.equal(governance.remediationContext, 'TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY');
-    assert.equal(governance.effectiveLiveEligibility, false);
+    assert.equal(governance.effectiveLiveEligibility, OPS_PILOT_B6_LIVE_ELIGIBILITY === true);
     const historicalOnly = canonical.replace(activeLine, '**STATUS = HISTORICAL_MARKER_ONLY**');
     const historical = verifier.evaluateB6ActiveGovernanceText(historicalOnly);
     assert.equal(historical.ok, false);
@@ -3636,13 +3713,13 @@ function classifyLocalRule02Context(localText) {
       mandatoryReasons: Object.freeze(['STALE_ACTIVE_GOVERNANCE_REVISION']),
     });
   }
-  if (digest === '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace' && blob === '64c30c6965e72ac02d37d6e5944653ac617435d9') {
+  if (digest === 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c' && blob === '2901264c960427fe059024e515b9cdb11003c726') {
     return Object.freeze({
       context: 'EXPECTED_OK',
       digest,
       blob,
       expectedOk: true,
-      expectedRevision: 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
+      expectedRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
       mandatoryReasons: Object.freeze([]),
     });
   }
@@ -3677,13 +3754,16 @@ function assertReaderMatchesIndependentExpectation(governance, expectation) {
   for (const reason of expectation.mandatoryReasons) {
     assert.ok(governance.reasons && governance.reasons.includes(reason), governance.reasons);
   }
-  assert.equal(governance.effectiveLiveEligibility, false);
+  const expectEffective = expectation.context === 'EXPECTED_OK'
+    && expectation.expectedOk === true
+    && OPS_PILOT_B6_LIVE_ELIGIBILITY === true;
+  assert.equal(governance.effectiveLiveEligibility, expectEffective);
 }
 
 function assertCanonicalRule02FixtureBytes(text) {
   const raw = createHash('sha256').update(String(text), 'utf8').digest('hex');
   const blob = gitBlobSha40FromText(text);
-  if (raw !== '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace' || blob !== '64c30c6965e72ac02d37d6e5944653ac617435d9') {
+  if (raw !== 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c' || blob !== '2901264c960427fe059024e515b9cdb11003c726') {
     throw new Error(`CANONICAL_RULE02_FIXTURE_MISMATCH raw=${raw} blob=${blob}`);
   }
   return String(text);
@@ -3696,7 +3776,7 @@ function resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync)
     candidates.push(readFileSync(envPath, 'utf8'));
   }
     const trustedRefs = [
-    '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
+    'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
     'cd826d6f',
     '853d0132',
     '7338352d23585711412630804dd3688687642fba',
@@ -3747,8 +3827,8 @@ function resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync)
 
 
 describe('PR355 minimum two-path proof-correction discriminators', () => {
-  const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209**';
-  const REVISION = 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209';
+  const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212**';
+  const REVISION = 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212';
   const REM_LINE = '**TECP_OPS_PILOT_001_S2_B6_R9_REMEDIATION_SUB_SLICE_ID = TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY**';
   const REM_VALUE = 'TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY';
 
@@ -3781,7 +3861,7 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
     const allow = verifier.evaluateB6ActiveGovernanceText(canonical);
     assert.equal(allow.ok, true);
     assert.equal(allow.authoritative, false);
-    assert.equal(allow.governanceRevision, REVISION); // F-synced OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209
+    assert.equal(allow.governanceRevision, REVISION); // F-synced OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212
 
     const forms = [
       ['plain', `GOVERNANCE_REVISION = ${REVISION}`],
@@ -4043,8 +4123,8 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
 
     // Finding E fixture rejection discriminators
     const canonical = resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync);
-    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace');
-    assert.equal(gitBlobSha40FromText(canonical), '64c30c6965e72ac02d37d6e5944653ac617435d9');
+    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c');
+    assert.equal(gitBlobSha40FromText(canonical), '2901264c960427fe059024e515b9cdb11003c726');
     const oneByte = `${canonical}x`;
     let rejected = false;
     try {
@@ -4053,7 +4133,7 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
       rejected = true;
     }
     assert.equal(rejected, true);
-    const revisionMarker = 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209';
+    const revisionMarker = 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212';
     assert.equal(canonical.includes(revisionMarker), true);
     // Keep revision substring; alter one leading byte so digest/blob diverge.
     const altered = `X${canonical.slice(1)}`;
@@ -4068,15 +4148,15 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
     // Old governance bytes must not pass as canonical positive fixture.
     let rejectedOld = false;
     try {
-      assertCanonicalRule02FixtureBytes(canonical.replace('OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209', 'OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202'));
+      assertCanonicalRule02FixtureBytes(canonical.replace('OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212', 'OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202'));
     } catch {
       rejectedOld = true;
     }
     assert.equal(rejectedOld, true);
 
     // Finding A: Snapshot CLOSEOUT/SUPERSEDED qualifiers must not escape cardinality checks
-    const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209**';
-    const REVISION = 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209';
+    const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212**';
+    const REVISION = 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212';
     function withSnapshotTitle(src, title) {
       return src.replace(/^## Canonical Project Progress Snapshot.*$/m, `## ${title}`);
     }
@@ -4189,11 +4269,11 @@ describe('PR355 final evidence-contract independent proof negatives', () => {
     const { execFileSync } = await import('node:child_process');
     const { existsSync } = await import('node:fs');
     const canonical = resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync);
-    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace');
-    assert.equal(gitBlobSha40FromText(canonical), '64c30c6965e72ac02d37d6e5944653ac617435d9');
+    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c');
+    assert.equal(gitBlobSha40FromText(canonical), '2901264c960427fe059024e515b9cdb11003c726');
     assert.throws(() => assertCanonicalRule02FixtureBytes(`${canonical}x`));
-    assert.equal(verifier.B6_CANONICAL_GOVERNANCE_REVISION, 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209');
-    assert.equal(governance.effectiveLiveEligibility, false);
+    assert.equal(verifier.B6_CANONICAL_GOVERNANCE_REVISION, 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212');
+    assert.equal(governance.effectiveLiveEligibility, OPS_PILOT_B6_LIVE_ELIGIBILITY === true);
   });
 });
 
@@ -4316,10 +4396,10 @@ describe('Integrator F02 observation contract counterexamples', () => {
       attemptId: 'attempt-1',
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'b'.repeat(64),
-      canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
-      rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
-      rule02Digest: '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
+      canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
+      rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
+      rule02Digest: 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: 'c'.repeat(64),
