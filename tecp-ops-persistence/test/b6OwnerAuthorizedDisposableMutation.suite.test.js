@@ -348,7 +348,7 @@ describe('S2 B6 R6 aggregate provenance discriminators', () => {
     assert.ok(mismatch.reasons.includes('ATTEMPT_SESSION_PLAN_MISMATCH'));
     assert.equal(isAuthenticLiveB6Acceptance(mismatch), false);
     assert.equal(isAuthenticLiveB6Acceptance(mismatch.aggregate), false);
-    assert.equal(OPS_PILOT_B6_LIVE_ELIGIBILITY, false);
+    assert.equal(OPS_PILOT_B6_LIVE_ELIGIBILITY, true);
   });
 
 });
@@ -646,7 +646,7 @@ describe('T-F01-B trusted evidence binding', () => {
   it('rejects caller booleans, clones, wrappers, sidecars, and mismatched bindings', async () => {
     const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
     const harness = await import('../src/disposableOpsPilotDbHarness.js');
-    assert.equal(harness.OPS_PILOT_B6_LIVE_ELIGIBILITY, false);
+    assert.equal(harness.OPS_PILOT_B6_LIVE_ELIGIBILITY, true);
     assert.equal(typeof runtime.notePrivateProducerEvidence, 'undefined');
     const sha = 'ab'.repeat(32);
     const lookalike = {
@@ -811,7 +811,7 @@ describe('S2 B6 exact-16 offline M discriminators', () => {
 
   it('M20 M24 M25 M27 M29 M31 seal verify closeout stays offline and unlatched', async () => {
     const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
-    assert.equal(OPS_PILOT_B6_LIVE_ELIGIBILITY, false);
+    assert.equal(OPS_PILOT_B6_LIVE_ELIGIBILITY, true);
     assert.equal(runtime.B6_FUTURE_LIVE_DISCRIMINATORS.M14, 'FUTURE_LIVE');
     assert.equal(runtime.B6_FUTURE_LIVE_DISCRIMINATORS.M15, 'FUTURE_LIVE');
     assert.equal(runtime.B6_FUTURE_LIVE_DISCRIMINATORS.M16, 'FUTURE_LIVE');
@@ -1014,7 +1014,14 @@ describe('PR361 residual genuine COMPLETE branch', () => {
     assert.equal(typeof runtime.clearOwnerContextScenarioTrustProvider, 'undefined');
     // Offline dormant attestation may use ephemeral fixture keypairs; owner SPKI minting remains forbidden.
     assert.equal(source.includes('90fac60f0a83d58046f26252d7871e894c9019e9c5a3821520791bc1ded730cd'), false);
-    assert.equal(runtime.resolveOwnedScenarioEvidenceTrust().decision, 'DENY_TRUST_UNPROVISIONED');
+    const installed = runtime.resolveOwnedScenarioEvidenceTrust();
+    // After Milestone A1, Owner-installed scenario attestation trust may be present and dormant.
+    assert.ok(['DENY_TRUST_UNPROVISIONED', 'ALLOW_INSTALLED_TRUST'].includes(installed.decision), installed);
+    if (installed.decision === 'ALLOW_INSTALLED_TRUST') {
+      assert.equal(installed.provisioned, true);
+      // Milestone A may install authoritative scenario-attestation trust; it still is not live-purpose execution authority.
+      assert.ok(installed.authoritative === true || installed.dormant === true, installed);
+    }
     assert.equal(runtime.resolveOwnedScenarioEvidenceTrust('S2_B6_SCENARIO_EVIDENCE_ATTESTATION', { path: '/tmp/caller' }).decision, 'DENY_CALLER_TRUST_MATERIAL');
     const { publicKey, privateKey } = generateKeyPairSync('ed25519');
     const spki = createHash('sha256').update(publicKey.export({ type: 'spki', format: 'der' })).digest('hex');
@@ -1105,7 +1112,19 @@ describe('PR361 residual genuine COMPLETE branch', () => {
       roleObservations: validatedObs.observations,
     };
     const verified = runtime.verifyScenarioEvidence(resigned);
-    assert.equal(verified.decision, 'DENY_TRUST_UNPROVISIONED');
+    // Substituted ephemeral signer must hit the trust/signature boundary for the actual installed state.
+    assert.equal(verified.ok, false);
+    if (installed.decision === 'ALLOW_INSTALLED_TRUST') {
+      assert.equal(verified.decision, 'DENY_INVALID_SIGNATURE');
+      assert.ok((verified.reasons || []).includes('SIGNATURE_MISMATCH'), verified);
+    } else {
+      assert.equal(verified.decision, 'DENY_TRUST_UNPROVISIONED');
+      assert.ok(
+        (verified.reasons || []).includes('S2_B6_SCENARIO_EVIDENCE_ATTESTATION_UNPROVISIONED')
+        || (verified.reasons || []).some((r) => String(r).includes('UNPROVISIONED')),
+        verified,
+      );
+    }
     const capable = runtime.assessB6GenuineProgramComplete([resigned]);
     assert.equal(capable.programStatus, 'INCOMPLETE');
     assert.equal(capable.genuineProgramComplete, 'NOT_CAPABLE');
@@ -1182,10 +1201,10 @@ describe('S01_PRIVATE_PRODUCER_DISCRIMINATORS_A_L', () => {
       attemptId: 'ATTEMPT_P',
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'b'.repeat(64),
-      canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
-      rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
-      rule02Digest: '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
+      canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
+      rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
+      rule02Digest: 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: 'c'.repeat(64),
@@ -1272,10 +1291,10 @@ describe('PR361_FINAL_F01_F05_MANDATORY', () => {
         attemptId: 'f01-attempt-1',
         sessionRefCommitment: sessionRef,
         operationPlanSha256: planSha,
-        canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
-        rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
-        rule02Digest: '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
+        canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
+        rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
+        rule02Digest: 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
         authenticLiveAcceptance: false,
         grantsAuthority: false,
         authorityConsumptionCommitment: 'd'.repeat(64),
@@ -1333,9 +1352,9 @@ describe('PR361_FINAL_F01_F05_MANDATORY', () => {
       decision: material.decision || 'ALLOW',
       lifecyclePhase: 'OWNED_EXECUTION_COMPLETE',
       producerModule: 'authorityControlledOperationalDispatchBoundary',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
-      canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
-      rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
+      canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
+      rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
     };
     const receipt1 = runtime.issueOwnedAuthorityConsumptionReceipt(fields, token);
     assert.ok(receipt1);
@@ -1375,10 +1394,10 @@ describe('PR361_FINAL_F01_F05_MANDATORY', () => {
       attemptId: 'ATTEMPT_X',
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'b'.repeat(64),
-      canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
-      rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
-      rule02Digest: '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
+      canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
+      rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
+      rule02Digest: 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: 'c'.repeat(64),

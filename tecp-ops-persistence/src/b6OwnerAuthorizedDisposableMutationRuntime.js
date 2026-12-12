@@ -1792,10 +1792,10 @@ export const SCENARIO_TRUST_DOMAIN = 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION';
 const OWNER_TRUST_BRAND = Symbol('s2.b6.ownerScenarioTrust');
 const SELF_OWNED_TRUST_KID = 'S2_B6_OWNED_SCENARIO_TRUST_V1';
 const FIXTURE_CRYPTO_KID = 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE';
-export const B6_APPROVED_CANONICAL_MAIN_SHA = '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a';
-export const B6_APPROVED_RULE02_BLOB = '64c30c6965e72ac02d37d6e5944653ac617435d9';
-export const B6_APPROVED_RULE02_SHA256 = '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace';
-export const B6_APPROVED_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209';
+export const B6_APPROVED_CANONICAL_MAIN_SHA = 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52';
+export const B6_APPROVED_RULE02_BLOB = '2901264c960427fe059024e515b9cdb11003c726';
+export const B6_APPROVED_RULE02_SHA256 = 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c';
+export const B6_APPROVED_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212';
 
 const FIXED_SCENARIO_ATTESTATION_DIR = '/etc/titangold/s2-b6/scenario-attestation';
 
@@ -2739,12 +2739,12 @@ export function produceOwnedDomainScenarioAttestation(input = {}) {
     grantsAuthority: false,
     lifecycleTerminalReason,
     fixtureClass: 'OWNED_DOMAIN_ATTESTATION',
-    canonicalMainSha: isSha1Hex(input.canonicalMainSha) ? input.canonicalMainSha : '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
-    rule02Blob: isSha1Hex(input.rule02Blob) ? input.rule02Blob : '64c30c6965e72ac02d37d6e5944653ac617435d9',
-    rule02Digest: isSha256Hex(input.rule02Digest) ? input.rule02Digest : '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
+    canonicalMainSha: isSha1Hex(input.canonicalMainSha) ? input.canonicalMainSha : 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
+    rule02Blob: isSha1Hex(input.rule02Blob) ? input.rule02Blob : '2901264c960427fe059024e515b9cdb11003c726',
+    rule02Digest: isSha256Hex(input.rule02Digest) ? input.rule02Digest : 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
     governanceRevision: isScenarioCode(input.governanceRevision)
       ? input.governanceRevision
-      : 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
+      : 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
     roleObservations: canonicalObservations,
   };
   const canonical = canonicalSealBody(body);

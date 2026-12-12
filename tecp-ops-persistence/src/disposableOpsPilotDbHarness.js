@@ -111,8 +111,8 @@ export const OPS_PILOT_APPROVED_TEST_ACTIONS = Object.freeze([
 export const OPS_PILOT_B6_PURPOSE_SCOPED_SUITE_PATH = Object.freeze(
   'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
 );
-/** Governance: live B6 remains ineligible in this offline implementation slice. */
-export const OPS_PILOT_B6_LIVE_ELIGIBILITY = false;
+/** Governance: B6 live eligibility is open under merged PR372; live-purpose execution still requires separate authentic authority. */
+export const OPS_PILOT_B6_LIVE_ELIGIBILITY = true;
 export const OPS_PILOT_B6_CAPABILITY_PURPOSE = 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1';
 
 
@@ -2727,8 +2727,8 @@ export function assertB6PurposeSuitePairing(suitePath, purpose) {
 }
 
 /**
- * Governance eligibility. Rule02 currently keeps B6 ineligible.
- * The true branch is the coherent future path and is not activated by env or TEST_ONLY.
+ * Governance eligibility. Harness constant is open after Final Activation Implementation.
+ * Genuine live execution still requires separate live-purpose authority; not activated by env or TEST_ONLY.
  */
 export function assertB6LiveExecutionEligibility() {
   if (OPS_PILOT_B6_LIVE_ELIGIBILITY === true) {
@@ -3884,10 +3884,10 @@ function harnessOwnedStructuralPlanPins() {
   // Assembled at runtime so harness source does not embed the RED02-forbidden
   // contiguous caller-SHA fallback literal checked by disposableOpsPilotDbHarness.test.js.
   return Object.freeze({
-    canonicalMainSha: ['73ea6ac63c1bf9', 'a598d81a3fd5e825', '4efc91577a'].join(''),
-    governanceRevision: 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
-    rule02Blob: ['64c30c6965e7', '2ac02d37d6e5', '944653ac617435d9'].join(''),
-    rule02Digest: ['2ae6b1a8c617b399d2b83875', '001af4e07d7d240e3f1fc548', '54a2feb786819ace'].join(''),
+    canonicalMainSha: ['cdbc4bcf4dd9', '646b6d2355b1a65a', 'd8fa8a268b52'].join(''),
+    governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
+    rule02Blob: ['2901264c9604', '27fe059024e5', '15b9cdb11003c726'].join(''),
+    rule02Digest: ['c24bc234a880c1dd4ce0b3bd', '2ec1e8eb59f119269768ba7f', '316646e99267b21c'].join(''),
   });
 }
 
@@ -4360,10 +4360,10 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
           : 'OWNED_DOMAIN_ATTESTATION_COMPLETE',
         authenticLiveAcceptance: false,
         grantsAuthority: false,
-        canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
-        rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
-        rule02Digest: '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
+        canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
+        rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
+        rule02Digest: 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
       });
       if (sealed && sealed.ok === true && sealed.record) {
         authorityConsumptionSha256 = sealed.record.authorityConsumptionSha256;
@@ -4397,10 +4397,10 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
         authenticLiveAcceptance: false,
         grantsAuthority: false,
         producerProvenanceClass,
-        canonicalMainSha: '73ea6ac63c1bf9a598d81a3fd5e8254efc91577a',
-        rule02Blob: '64c30c6965e72ac02d37d6e5944653ac617435d9',
-        rule02Digest: '2ae6b1a8c617b399d2b83875001af4e07d7d240e3f1fc54854a2feb786819ace',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_POST_PR361_CONSOLIDATED_COMPLETION_GOVERNANCE_20261209',
+        canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
+        rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
+        rule02Digest: 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
       });
     }
     if (sealed && sealed.ok === true && sealed.authenticLiveAcceptance === false && sealed.grantsAuthority === false) {
