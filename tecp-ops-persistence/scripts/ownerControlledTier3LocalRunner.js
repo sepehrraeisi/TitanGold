@@ -69,6 +69,7 @@ import {
   projectTrustedLatchedAggregateEvidence,
   serializeTrustedLatchedAggregateEvidence,
   verifyScenarioEvidence,
+  projectRoleScenarioExecution,
   projectAuthoritativelyAttestedScenarioEvidence,
 } from '../src/b6OwnerAuthorizedDisposableMutationRuntime.js';
 import {
@@ -90,10 +91,10 @@ import {
 } from './s2Tier3OwnerCapabilityVerifier.js';
 
 export const OPS_PILOT_B6_RUNNER_PR368_PIN_SYNC = Object.freeze({
-  canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
-  rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
-  rule02Digest: 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
-  governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
+  canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
+  rule02Blob: '490444967afad82a3ee4a77e90022a23f8087140',
+  rule02Digest: '32a8924b9ca8326608a62d71fcbdbf3084f65b7b3f7efda393eb62f80fefbf31',
+  governanceRevision: 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212',
 });
 export const OWNER_RUNNER_MODE = 'OWNER_CONTROLLED_TIER3_LOCAL_RUNNER_DEFAULT_DENY';
 export const OWNER_RUNNER_RELATIVE_PATH = OPS_PILOT_OWNER_RUNNER_RELATIVE_PATH;
@@ -962,6 +963,10 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
     });
     const retained = retainTrustedB6RouteEvidence(b6Route, expectedCurrentExecutionBinding);
     const scenarioRetained = retainSealedScenarioEvidence(b6Route);
+    const verifierMod = await import('./s2Tier3OwnerCapabilityVerifier.js');
+    const scenarioExecution = projectRoleScenarioExecution(scenarioRetained, {
+      provenance: b6Route.provenance,
+    });
     return {
       ok: b6Route.ok === true,
       allowed: b6Route.ok === true,
@@ -978,8 +983,8 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
       attemptId: retained.attemptId,
       sessionRef: retained.sessionRef,
       operationPlanSha256: retained.operationPlanSha256,
-      liveExecuted: retained.liveExecuted === true,
-      sqlProven: retained.sqlProven === true,
+      liveExecuted: retained.liveExecuted === true || scenarioExecution.liveExecuted === true,
+      sqlProven: retained.sqlProven === true || scenarioExecution.sqlProven === true,
       trustedSerialization: retained.trustedSerialization,
       trustedSerializationAuthoritative: false,
       evidence: evidenceEnvelope({

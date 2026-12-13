@@ -452,6 +452,10 @@ function sanitizeRoleObservationsForRetention(value, depth = 0) {
   for (const [key, child] of Object.entries(value)) {
     if (key === 'roleObservations') continue; // retained via sanitizeRoleObservationsForRetention
     if (PUBLIC_PREIMAGE_DENY.has(key)) continue;
+    if (key === 'privateSeedCustodyBound') {
+      if (typeof child === 'boolean') out[key] = child;
+      continue;
+    }
     if (SECRET_WORD.test(key)) continue;
     const next = sanitizeRoleObservationsForRetention(child, depth + 1);
     if (next !== undefined) out[key] = next;
@@ -1019,9 +1023,18 @@ export function sanitizeRunnerSuccessResult(result) {
       'signerKid',
       'fixtureClass',
       'attestationRole',
+      'attemptId',
+      'authorityConsumptionSha256',
+      'governanceRevision',
+      'canonicalMainSha',
+      'rule02Blob',
+      'rule02Digest',
+      'lifecycleTerminalReason',
+      'programRole',
     ]) {
       if (result[key] !== undefined) payload[key] = result[key];
     }
+    if (isPlainObject(result.roleObservations)) payload.roleObservations = result.roleObservations;
     if (Object.prototype.hasOwnProperty.call(result, 'grantsAuthority')) payload.grantsAuthority = false;
   }
   return projectSanitizedOperationalEvidence(payload);

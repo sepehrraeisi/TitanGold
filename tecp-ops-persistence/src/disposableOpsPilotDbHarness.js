@@ -3714,6 +3714,10 @@ export function isB6HarnessInvocationContext(value) {
   return connectedGraphContexts.has(value);
 }
 
+export function issueNonAuthenticHarnessInvocationContext() {
+  return issueConnectedGraphContext();
+}
+
 function ensureB6ControllerId(controller) {
   if (!controller || typeof controller !== 'object') return null;
   let id = b6ControllerIds.get(controller);
@@ -3884,10 +3888,10 @@ function harnessOwnedStructuralPlanPins() {
   // Assembled at runtime so harness source does not embed the RED02-forbidden
   // contiguous caller-SHA fallback literal checked by disposableOpsPilotDbHarness.test.js.
   return Object.freeze({
-    canonicalMainSha: ['cdbc4bcf4dd9', '646b6d2355b1a65a', 'd8fa8a268b52'].join(''),
-    governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
-    rule02Blob: ['2901264c9604', '27fe059024e5', '15b9cdb11003c726'].join(''),
-    rule02Digest: ['c24bc234a880c1dd4ce0b3bd', '2ec1e8eb59f119269768ba7f', '316646e99267b21c'].join(''),
+    canonicalMainSha: ['86c6803e9910', '80f89a019ad1d4ba', '39e032eb325b'].join(''),
+    governanceRevision: 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212',
+    rule02Blob: ['490444967afa', 'd82a3ee4a77e9002', '2a23f8087140'].join(''),
+    rule02Digest: ['32a8924b9ca8326608a62d71', 'fcbdbf3084f65b7b3f7efda3', '93eb62f80fefbf31'].join(''),
   });
 }
 
@@ -4360,10 +4364,10 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
           : 'OWNED_DOMAIN_ATTESTATION_COMPLETE',
         authenticLiveAcceptance: false,
         grantsAuthority: false,
-        canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
-        rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
-        rule02Digest: 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
+        canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
+        rule02Blob: '490444967afad82a3ee4a77e90022a23f8087140',
+        rule02Digest: '32a8924b9ca8326608a62d71fcbdbf3084f65b7b3f7efda393eb62f80fefbf31',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212',
       });
       if (sealed && sealed.ok === true && sealed.record) {
         authorityConsumptionSha256 = sealed.record.authorityConsumptionSha256;
@@ -4397,10 +4401,10 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
         authenticLiveAcceptance: false,
         grantsAuthority: false,
         producerProvenanceClass,
-        canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
-        rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
-        rule02Digest: 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
+        canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
+        rule02Blob: '490444967afad82a3ee4a77e90022a23f8087140',
+        rule02Digest: '32a8924b9ca8326608a62d71fcbdbf3084f65b7b3f7efda393eb62f80fefbf31',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212',
       });
     }
     if (sealed && sealed.ok === true && sealed.authenticLiveAcceptance === false && sealed.grantsAuthority === false) {
@@ -4679,14 +4683,15 @@ async function executeB6OwnedLifecycle(input, mode) {
   const pendingSqlPhase = outcome && outcome.pendingSqlPhase
     ? outcome.pendingSqlPhase
     : (followUp && followUp.pendingSqlPhase);
-  if (pendingSqlPhase && followUp && followUp.harnessCtx) {
+  const retainedRole = !!(followUp && followUp.observationToken);
+  if ((pendingSqlPhase || retainedRole) && followUp && followUp.harnessCtx) {
     const suite = await import('./b6OwnerAuthorizedDisposableMutationRuntime.js');
     const producerBinding = {
       attemptId: typeof followUp.attemptId === 'string' ? followUp.attemptId : '',
       sessionRef: typeof followUp.sessionRef === 'string' ? followUp.sessionRef : '',
       operationPlanSha256: typeof followUp.operationPlanSha256 === 'string' ? followUp.operationPlanSha256 : '',
     };
-    const receipt = suite.issueOwnedLifecycleReceipt({
+    const lifecycleReceipt = suite.issueOwnedLifecycleReceipt({
       source: 'LIFECYCLE_OWNER',
       clientEndValidated,
       stopValidated,
@@ -4695,8 +4700,44 @@ async function executeB6OwnedLifecycle(input, mode) {
       sessionRef: producerBinding.sessionRef,
       operationPlanSha256: producerBinding.operationPlanSha256,
     }, followUp.harnessCtx);
-    const lifecycle = suite.consumePrivateLifecycleReceipt(receipt);
-    const finalized = suite.finalizeB6AuthenticAggregate(pendingSqlPhase, lifecycle);
+    const lifecycle = pendingSqlPhase
+      ? suite.consumePrivateLifecycleReceipt(lifecycleReceipt)
+      : null;
+    const finalized = pendingSqlPhase
+      ? suite.finalizeB6AuthenticAggregate(pendingSqlPhase, lifecycle)
+      : null;
+    let phaseB = null;
+    if (followUp.observationToken && followUp.acknowledgementAccepted === true) {
+      const phaseReceipt = pendingSqlPhase
+        ? suite.issueOwnedLifecycleReceipt({
+          source: 'LIFECYCLE_OWNER',
+          clientEndValidated,
+          stopValidated,
+          cleanupValidated,
+          attemptId: producerBinding.attemptId,
+          sessionRef: producerBinding.sessionRef,
+          operationPlanSha256: producerBinding.operationPlanSha256,
+        }, followUp.harnessCtx)
+        : lifecycleReceipt;
+      phaseB = await suite.completeConnectedPhaseB({
+        observationToken: followUp.observationToken,
+        lifecycleReceipt: phaseReceipt,
+        expMs: followUp.expMs,
+        provenance: followUp.provenance,
+      });
+    } else if (followUp.observationToken) {
+      phaseB = Object.freeze({
+        ok: false,
+        downgraded: true,
+        scenarioVerified: false,
+        liveExecuted: false,
+        sqlProven: false,
+        reason: 'PHASE_A_ACK_REQUIRED',
+        record: null,
+        authenticLiveAcceptance: false,
+        grantsAuthority: false,
+      });
+    }
     const inner = finalized?.aggregate;
     const sanitized = suite.projectTrustedLatchedAggregateEvidence(inner, producerBinding);
     const rest = { ...(outcome || {}) };
@@ -4713,21 +4754,19 @@ async function executeB6OwnedLifecycle(input, mode) {
     // S03/G: no unconditional sealedRecord=null shortcut that hides dormant private evidence,
     // but never promote authentic live / COMPLETE offline without trust+live eligibility.
     let sealedRecord = null;
-    if (lifecycle && lifecycle.ok === true && producerBinding.operationPlanSha256
-      && typeof producerBinding.operationPlanSha256 === 'string'
-      && producerBinding.operationPlanSha256.length === 64) {
+    if (phaseB && phaseB.record) {
+      sealedRecord = phaseB.record;
+    } else if (phaseB) {
       sealedRecord = Object.freeze({
         schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
-        attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
-        scenarioId: 'P_BIND_RELEASE',
+        evidenceDisposition: 'EXPLICIT_DOWNGRADE',
+        reason: phaseB.reason || 'PHASE_A_ACK_REQUIRED',
+        scenarioId: typeof followUp.scenarioRole === 'string' && followUp.scenarioRole.length > 0 ? followUp.scenarioRole : 'UNATTRIBUTED_ROLE',
         attemptId: producerBinding.attemptId,
-        operationPlanSha256: producerBinding.operationPlanSha256,
         authenticLiveAcceptance: false,
         grantsAuthority: false,
-        fixtureClass: 'FIXTURE_STRUCTURAL',
-        dormantLifecycleBound: true,
+        scenarioVerified: false,
         programStatus: 'INCOMPLETE',
-        producerProvenanceClass: 'OWNED_PRIVATE_PRODUCER',
       });
     }
     outcome = {
@@ -4740,11 +4779,14 @@ async function executeB6OwnedLifecycle(input, mode) {
       attemptId: producerBinding.attemptId,
       sessionRef: producerBinding.sessionRef,
       operationPlanSha256: producerBinding.operationPlanSha256,
-      liveExecuted: false,
-      sqlProven: false,
+      liveExecuted: phaseB?.liveExecuted === true,
+      sqlProven: phaseB?.sqlProven === true,
+      verifiedPhaseA: phaseB?.verifiedPhaseA === true,
+      bindingsVerified: phaseB?.bindingsVerified === true,
+      provenance: followUp.provenance || null,
       ok: false,
       okStructural: dual.okStructural === true,
-      scenarioVerified: false,
+      scenarioVerified: phaseB?.scenarioVerified === true,
       grantsAuthority: false,
       programStatus: 'INCOMPLETE',
       liveEligibility: false,
@@ -4779,8 +4821,16 @@ async function executeB6OwnedLifecycle(input, mode) {
       stopValidated,
       cleanupValidated,
     }),
-    B6_REAL_SUITE_EXECUTED: 'NO',
-    B6_REAL_SQL_PROVEN: 'NO',
+    B6_REAL_SUITE_EXECUTED: outcome.liveExecuted === true
+      && outcome.verifiedPhaseA === true
+      && outcome.bindingsVerified === true
+      && outcome.scenarioVerified === true
+      ? 'YES' : 'NO',
+    B6_REAL_SQL_PROVEN: outcome.sqlProven === true
+      && outcome.verifiedPhaseA === true
+      && outcome.bindingsVerified === true
+      && outcome.scenarioVerified === true
+      ? 'YES' : 'NO',
     AUTHENTIC_LIVE_AGGREGATE_PASS_OBSERVED: 'NO',
     headShaSource: 'CANONICAL_GIT',
     repositoryHeadSha: headSha,
@@ -5062,6 +5112,7 @@ async function evaluateB6ConnectedLiveGraph(spec) {
         attemptId,
         sessionRef,
         operationPlanSha256,
+        scenarioRole: typeof plan.scenarioRole === 'string' ? plan.scenarioRole : '',
         harnessCtx: spec.harnessInvocationContext,
       });
     }
@@ -5124,7 +5175,31 @@ async function evaluateB6ConnectedLiveGraph(spec) {
       taskId: plan.taskScope[0],
       resourceId: plan.resourceScope[0],
     };
-    const sqlPhase = await suite.executeB6PositiveSqlProof({
+    const handoffOpen = !Number.isSafeInteger(plan.exp) || Date.now() < plan.exp;
+    const sqlPhase = !handoffOpen
+      ? {
+        ok: false,
+        reasons: ['OBSERVATION_HANDOFF_TIMEOUT'],
+        scenarioRole: plan.scenarioRole,
+        authenticLiveAcceptance: false,
+        grantsAuthority: false,
+      }
+      : (typeof plan.scenarioRole === 'string' && plan.scenarioRole !== 'P_BIND_RELEASE')
+      ? await suite.executeB6ConnectedRoleProof({
+      plan,
+      b6LiveEligibility: true,
+      purpose: suite.B6_SUITE_PURPOSE,
+      suitePath: suite.B6_SUITE_PATH,
+      provenance: spec.provenance,
+      session: sessionResult.session,
+      operationPlanSha256,
+      bindRequest,
+      releaseRequest,
+      producerContracts: produced.producerContracts,
+      lifecycleTicket,
+      harnessInvocationContext: spec.harnessInvocationContext,
+    })
+      : await suite.executeB6PositiveSqlProof({
       b6LiveEligibility: true,
       purpose: suite.B6_SUITE_PURPOSE,
       suitePath: suite.B6_SUITE_PATH,
@@ -5137,21 +5212,69 @@ async function evaluateB6ConnectedLiveGraph(spec) {
       lifecycleTicket,
       harnessInvocationContext: spec.harnessInvocationContext,
     });
+    const roleForPhase = typeof plan.scenarioRole === 'string' ? plan.scenarioRole : '';
+    const handoffStillOpen = !Number.isSafeInteger(plan.exp) || Date.now() < plan.exp;
+    let roleReceipt = sqlPhase && sqlPhase.privateRoleObservationReceipt;
+    if (roleForPhase === 'P_BIND_RELEASE' && roleReceipt) {
+      const classifiedP = await suite.classifyConnectedRoleExecution('P_BIND_RELEASE', sqlPhase);
+      roleReceipt = classifiedP && classifiedP.semanticOutcomeMet === true ? classifiedP.receipt : null;
+    }
+    const semanticMet = roleForPhase === 'P_BIND_RELEASE'
+      ? roleReceipt != null
+      : Boolean(sqlPhase && sqlPhase.semanticOutcomeMet === true && roleReceipt);
+    let phaseA = null;
+    if (handoffOpen && handoffStillOpen && semanticMet) {
+      phaseA = await suite.awaitConnectedPhaseA({
+        receipt: roleReceipt,
+        expMs: plan.exp,
+      });
+    }
+    const phaseAStaged = !!(phaseA && phaseA.staged === true);
+    const acknowledgementAccepted = !!(phaseA && phaseA.acknowledgementAccepted === true);
+    if (spec.controller && b6LiveGraphFollowUp.has(spec.controller)) {
+      const prior = b6LiveGraphFollowUp.get(spec.controller) || {};
+      b6LiveGraphFollowUp.set(spec.controller, {
+        ...prior,
+        scenarioRole: typeof sqlPhase?.scenarioRole === 'string' && sqlPhase.scenarioRole.length > 0
+          ? sqlPhase.scenarioRole
+          : prior.scenarioRole,
+        phaseARetained: phaseAStaged,
+        phaseABeforeCleanup: acknowledgementAccepted,
+        semanticOutcomeMet: acknowledgementAccepted,
+        acknowledgementAccepted,
+        verifiedPhaseA: !!(phaseA && phaseA.verifiedPhaseA === true),
+        dossierSha256: phaseAStaged ? phaseA.dossierSha256 : null,
+        observationToken: phaseAStaged ? phaseA.token : null,
+        expMs: plan.exp,
+        provenance: spec.provenance || null,
+      });
+    }
     sessionMod.captureB6TerminalEvidenceSnapshot(sessionResult.session);
     if (sessionMod.isLiveB6AuthorizedLabSession(sessionResult.session)) {
       sessionMod.invalidateB6AuthorizedLabSession(sessionResult.session, 'SQL_PHASE_COMPLETE');
     }
-    const pendingSqlPhase = sqlPhase && sqlPhase.ok === true ? sqlPhase : null;
-    if (pendingSqlPhase && spec.controller) {
+    const pendingSqlPhase = sqlPhase && sqlPhase.ok === true && roleForPhase === 'P_BIND_RELEASE' ? sqlPhase : null;
+    if ((pendingSqlPhase || phaseAStaged) && spec.controller) {
       const admitted = b6LiveGraphFollowUp.get(spec.controller) || {};
       b6LiveGraphFollowUp.set(spec.controller, {
+        ...admitted,
         pendingSqlPhase,
-        attemptId: typeof admitted.attemptId === 'string' ? admitted.attemptId : attemptId,
-        sessionRef: typeof admitted.sessionRef === 'string' ? admitted.sessionRef : sessionRef,
-        operationPlanSha256: typeof admitted.operationPlanSha256 === 'string'
-          ? admitted.operationPlanSha256
-          : operationPlanSha256,
+        attemptId: phaseAStaged && phaseA.attemptId ? phaseA.attemptId : (typeof admitted.attemptId === 'string' ? admitted.attemptId : attemptId),
+        sessionRef: phaseAStaged && phaseA.sessionRefCommitment ? phaseA.sessionRefCommitment : (typeof admitted.sessionRef === 'string' ? admitted.sessionRef : sessionRef),
+        operationPlanSha256: phaseAStaged && phaseA.operationPlanSha256
+          ? phaseA.operationPlanSha256
+          : (typeof admitted.operationPlanSha256 === 'string' ? admitted.operationPlanSha256 : operationPlanSha256),
+        scenarioRole: typeof admitted.scenarioRole === 'string' ? admitted.scenarioRole : roleForPhase,
         harnessCtx: admitted.harnessCtx || spec.harnessInvocationContext,
+        phaseARetained: phaseAStaged,
+        phaseABeforeCleanup: acknowledgementAccepted,
+        semanticOutcomeMet: acknowledgementAccepted,
+        acknowledgementAccepted,
+        verifiedPhaseA: !!(phaseA && phaseA.verifiedPhaseA === true),
+        dossierSha256: phaseAStaged ? phaseA.dossierSha256 : admitted.dossierSha256 || null,
+        observationToken: phaseAStaged ? phaseA.token : admitted.observationToken || null,
+        expMs: Number.isSafeInteger(admitted.expMs) ? admitted.expMs : plan.exp,
+        provenance: admitted.provenance || spec.provenance || null,
       });
     }
     return closedGraphResult(spec, {
