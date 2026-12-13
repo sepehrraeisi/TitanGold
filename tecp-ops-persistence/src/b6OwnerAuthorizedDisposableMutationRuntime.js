@@ -5,7 +5,8 @@
  */
 
 import { createHash, createPublicKey, generateKeyPairSync, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
-import { lstatSync, readFileSync, readdirSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, writeFileSync } from 'node:fs';
+import { resolve as pathResolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { OPS_PILOT_B6_LIVE_ELIGIBILITY, isB6HarnessInvocationContext } from './disposableOpsPilotDbHarness.js';
 import {
@@ -528,11 +529,17 @@ async function caseRelease(ctx) {
     fencingEpochPresent,
     observedVersionPresent,
   });
+  let privateRoleObservationReceipt = null;
+  const boundary = await import('./authorityControlledOperationalDispatchBoundary.js');
+  if (boundary.peekPrivateRoleObservationReceipt(released.privateRoleObservationReceipt)) {
+    privateRoleObservationReceipt = released.privateRoleObservationReceipt;
+  }
   return {
     ok: true,
     caseId: 'FRESH_CONTEXT_RELEASE',
     observation,
     receipt: independentOperationReceipt('FRESH_CONTEXT_RELEASE', evidence),
+    privateRoleObservationReceipt,
   };
 }
 
@@ -876,6 +883,1091 @@ function sqlCaseRecord(caseId, canonical) {
  * Positive SQL proof. The gate is closed in this package, so the case
  * executors are not entered. They are implemented for a future authorized run.
  */
+export async function classifyConnectedRoleExecution(role, raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return Object.freeze({ semanticOutcomeMet: false, reason: 'EXECUTOR_RESULT_REQUIRED', receipt: null });
+  }
+  if (raw.privateObservations != null || raw.callerSuppliedObservation != null || raw.roleObservations != null) {
+    return Object.freeze({ semanticOutcomeMet: false, reason: 'CALLER_OBSERVATION_REJECTED', receipt: null });
+  }
+  const fields = raw.publicFields && typeof raw.publicFields === 'object' ? raw.publicFields : raw;
+  const receipt = raw.privateRoleObservationReceipt || null;
+  const decision = raw.decision;
+  const fail = (reason) => Object.freeze({
+    semanticOutcomeMet: false,
+    reason,
+    receipt: null,
+    mutationAdmissionOk: raw.ok === true,
+    decision,
+  });
+  if (raw.seedFailed === true) return fail('REPLAY_SEED_FAILED');
+  if (!receipt || receipt.kind !== 'B6_PRIVATE_ROLE_OBSERVATION_RECEIPT') return fail('PRIVATE_RECEIPT_REQUIRED');
+  const boundary = await import('./authorityControlledOperationalDispatchBoundary.js');
+  const peeked = boundary.peekPrivateRoleObservationReceipt(receipt);
+  if (!peeked || peeked.scenarioId !== role) return fail('PRIVATE_RECEIPT_REQUIRED');
+  const observed = peeked.roleObservations && typeof peeked.roleObservations === 'object' ? peeked.roleObservations : {};
+  if (role === 'P_BIND_RELEASE') {
+    const met = raw.ok === true
+      && decision !== 'DENY_REPLAY'
+      && decision !== 'DENY_REVOKED'
+      && observed.bindCommitted === true
+      && observed.releaseCommitted === true
+      && observed.freshContextRelease === true
+      && observed.operationOrder === 'BIND_THEN_RELEASE';
+    return Object.freeze({
+      semanticOutcomeMet: met,
+      reason: met ? 'POSITIVE_BIND_RELEASE' : 'POSITIVE_OBSERVATION_NOT_MET',
+      receipt: met ? receipt : null,
+      mutationAdmissionOk: raw.ok === true,
+      decision,
+    });
+  }
+  if (role === 'R_REPLAY') {
+    const met = raw.seedRetained === true
+      && decision === 'DENY_REPLAY'
+      && observed.replayDeniedAttributable === true
+      && observed.r1SeedCommitted === true
+      && observed.r2ProbeObserved === true;
+    return Object.freeze({
+      semanticOutcomeMet: met,
+      reason: met ? 'DENY_REPLAY' : 'REPLAY_SEMANTIC_NOT_MET',
+      receipt: met ? receipt : null,
+      mutationAdmissionOk: false,
+      decision,
+    });
+  }
+  if (role === 'B_ROLLBACK') {
+    const met = observed.boundedRollbackObserved === true
+      && observed.reconciliationIdentityExact === true
+      && observed.classifiedOutcome === 'ROLLBACK_OBSERVED'
+      && decision === 'ROLLBACK_OBSERVED';
+    return Object.freeze({
+      semanticOutcomeMet: met,
+      reason: met ? 'ROLLBACK_OBSERVED' : 'ROLLBACK_SEMANTIC_NOT_MET',
+      receipt: met ? receipt : null,
+      mutationAdmissionOk: false,
+      decision,
+    });
+  }
+  if (role === 'S_STOP') {
+    const met = observed.emergencyStopTriggered === true
+      && observed.subsequentMutationDeniedViaAdmit === true
+      && observed.denialReason === 'EMERGENCY_STOP'
+      && decision === 'DENY_STOP_OR_REVOCATION';
+    return Object.freeze({
+      semanticOutcomeMet: met,
+      reason: met ? 'EMERGENCY_STOP' : 'STOP_SEMANTIC_NOT_MET',
+      receipt: met ? receipt : null,
+      mutationAdmissionOk: false,
+      decision,
+    });
+  }
+  if (role === 'S_REVOKE') {
+    const met = decision === 'DENY_REVOKED'
+      && observed.revocationCommitted === true
+      && observed.independentRevocationReconcile === true
+      && (observed.subsequentDenialViaCanonicalEnforcement === true || observed.subsequentDenialViaCanonicalMutationAdmission === true)
+      && observed.denialReason === 'DENY_REVOKED';
+    return Object.freeze({
+      semanticOutcomeMet: met,
+      reason: met ? 'DENY_REVOKED' : 'REVOCATION_SEMANTIC_NOT_MET',
+      receipt: met ? receipt : null,
+      mutationAdmissionOk: false,
+      decision,
+    });
+  }
+  return fail('UNKNOWN_SCENARIO_ROLE');
+}
+
+export async function executeB6ConnectedRoleProof(input = {}) {
+  const plan = input.plan && typeof input.plan === 'object' ? input.plan : null;
+  const role = plan && typeof plan.scenarioRole === 'string' && plan.scenarioRole.length > 0
+    ? plan.scenarioRole
+    : 'P_BIND_RELEASE';
+  if (input.privateObservations != null || input.roleObservations != null) {
+    return Object.freeze({
+      ok: false,
+      semanticOutcomeMet: false,
+      reasons: Object.freeze(['CALLER_OBSERVATION_REJECTED']),
+      scenarioRole: role,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+  }
+  if (role === 'P_BIND_RELEASE') {
+    const result = await executeB6PositiveSqlProof(input);
+    if (!result || typeof result !== 'object') return result;
+    const classified = await classifyConnectedRoleExecution('P_BIND_RELEASE', result);
+    return {
+      ...result,
+      scenarioRole: 'P_BIND_RELEASE',
+      semanticOutcomeMet: classified.semanticOutcomeMet === true,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    };
+  }
+  const boundary = await import('./authorityControlledOperationalDispatchBoundary.js');
+  const session = input.session;
+  const request = input.bindRequest && typeof input.bindRequest === 'object' ? input.bindRequest : {};
+  const denied = (reasons, extra = {}) => Object.freeze({
+    ok: false,
+    semanticOutcomeMet: false,
+    reasons: Object.freeze(reasons),
+    scenarioRole: role,
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    ...extra,
+  });
+  if (!Object.prototype.hasOwnProperty.call(B6_CONNECTED_ROLE_EXECUTORS, role)) return denied(['UNKNOWN_SCENARIO_ROLE']);
+  try {
+    if (role === 'R_REPLAY') {
+      const seeded = await boundary.committedOperationalReplaySeed(session, request);
+      if (!seeded || seeded.ok !== true || seeded.seedRetained !== true) {
+        return denied(['REPLAY_SEED_FAILED'], {
+          seedFailed: true,
+          decision: seeded && seeded.decision,
+          privateRoleObservationReceipt: null,
+        });
+      }
+      const probed = await boundary.committedOperationalReplayProbe(session, request);
+      const raw = {
+        ...probed,
+        seedRetained: true,
+        seedFailed: false,
+        privateRoleObservationReceipt: probed && probed.privateRoleObservationReceipt,
+      };
+      const classified = await classifyConnectedRoleExecution(role, raw);
+      return Object.freeze({
+        ok: probed && probed.ok === true,
+        semanticOutcomeMet: classified.semanticOutcomeMet === true,
+        reasons: Object.freeze((probed && probed.reasons) || []),
+        decision: probed && probed.decision,
+        scenarioRole: role,
+        seedRetained: true,
+        privateRoleObservationReceipt: classified.receipt,
+        publicFields: probed && probed.publicFields,
+        phaseAObservation: probed || null,
+        authenticLiveAcceptance: false,
+        grantsAuthority: false,
+      });
+    }
+    let raw;
+    if (role === 'B_ROLLBACK') raw = await boundary.failureRollbackBoundedMutation(session, request);
+    else if (role === 'S_STOP') raw = await boundary.triggerEmergencyStopBounded(session, request);
+    else raw = await boundary.durableRevokeOuterJti(session, request);
+    const classified = await classifyConnectedRoleExecution(role, raw || {});
+    return Object.freeze({
+      ok: raw && raw.ok === true,
+      semanticOutcomeMet: classified.semanticOutcomeMet === true,
+      reasons: Object.freeze((raw && raw.reasons) || []),
+      decision: raw && raw.decision,
+      scenarioRole: role,
+      privateRoleObservationReceipt: classified.receipt,
+      publicFields: raw && raw.publicFields,
+      phaseAObservation: raw || null,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+  } catch {
+    return denied(['ROLE_EXECUTOR_FAILED_CLOSED']);
+  }
+}
+
+const OBSERVATION_TRANSFER_ROOT = '/home/titanlab/.tecp-ops-pilot/s2-b6-observation-transfer';
+const ATTESTATION_OUTBOX_ROOT = '/home/titanlab/.tecp-ops-pilot/s2-b6-attestation-outbox';
+
+function safeAttemptDir(attemptId) {
+  return typeof attemptId === 'string' && /^[A-Za-z0-9_.:-]{1,96}$/.test(attemptId);
+}
+
+export function stagePhaseAObservationDossier(input = {}) {
+  const boundaryPromise = import('./authorityControlledOperationalDispatchBoundary.js');
+  return boundaryPromise.then((boundary) => {
+    const receipt = input.receipt;
+    const binding = input.binding && typeof input.binding === 'object' ? input.binding : {};
+    const nowMs = Number.isSafeInteger(input.nowMs) ? input.nowMs : Date.now();
+    if (Number.isSafeInteger(input.expMs) && !(nowMs < input.expMs)) {
+      return Object.freeze({ ok: false, staged: false, reason: 'HANDOFF_EXPIRED', authenticLiveAcceptance: false, grantsAuthority: false });
+    }
+    const peeked = boundary.peekPrivateRoleObservationReceipt(receipt);
+    if (!peeked) {
+      return Object.freeze({ ok: false, staged: false, reason: 'PRIVATE_RECEIPT_REQUIRED', authenticLiveAcceptance: false, grantsAuthority: false });
+    }
+    const sessionRefCommitment = isSha256Hex(binding.sessionRefCommitment)
+      ? binding.sessionRefCommitment
+      : (typeof binding.sessionRef === 'string' && /^[0-9a-f]{64}$/.test(binding.sessionRef)
+        ? sha256Utf8(binding.sessionRef)
+        : '');
+    if (peeked.attemptId !== binding.attemptId || peeked.scenarioId !== binding.scenarioId) {
+      return Object.freeze({ ok: false, staged: false, reason: 'OBSERVATION_BINDING_MISMATCH', authenticLiveAcceptance: false, grantsAuthority: false });
+    }
+    if (peeked.operationPlanSha256 !== binding.operationPlanSha256 || peeked.sessionRefCommitment !== sessionRefCommitment) {
+      return Object.freeze({ ok: false, staged: false, reason: 'OBSERVATION_BINDING_MISMATCH', authenticLiveAcceptance: false, grantsAuthority: false });
+    }
+    const token = boundary.consumePrivateRoleObservationReceipt(receipt);
+    const material = boundary.readConsumedPrivateRoleObservation(token);
+    if (!token || !material) {
+      return Object.freeze({ ok: false, staged: false, reason: 'RECEIPT_NOT_IN_CUSTODY', authenticLiveAcceptance: false, grantsAuthority: false });
+    }
+    if (!safeAttemptDir(material.attemptId)) {
+      return Object.freeze({ ok: false, staged: false, reason: 'ATTEMPT_ID_UNSAFE', token, authenticLiveAcceptance: false, grantsAuthority: false });
+    }
+    const dossier = {
+      schemaVersion: 'B6_UNSIGNED_OBSERVATION_DOSSIER_V1',
+      proofClass: 'UNSIGNED_OBSERVATION_CLAIM',
+      attemptId: material.attemptId,
+      scenarioId: material.scenarioId,
+      operationPlanSha256: material.operationPlanSha256,
+      sessionRefCommitment: material.sessionRefCommitment,
+      decision: material.decision,
+      producerModule: material.producerModule,
+      roleObservations: material.roleObservations,
+      authorityCommitment: material.authorityCommitment,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    };
+    const canonical = JSON.stringify(dossier);
+    const dossierSha256 = sha256Utf8(canonical);
+    const root = typeof input.transferRoot === 'string' ? input.transferRoot : OBSERVATION_TRANSFER_ROOT;
+    const dir = `${root}/${material.attemptId}`;
+    mkdirSync(dir, { recursive: true, mode: 0o750 });
+    writeFileSync(`${dir}/dossier.json`, `${canonical}\n`, { mode: 0o640 });
+    return Object.freeze({
+      ok: true,
+      staged: true,
+      acknowledged: false,
+      dossierSha256,
+      attemptId: material.attemptId,
+      scenarioId: material.scenarioId,
+      token,
+      transferDir: dir,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+  });
+}
+
+const PROTECTED_ACK_ROOT = '/etc/titangold/s2-b6/owner-observation-ack';
+const PROTECTED_ACK_ORIGIN = 'S2_B6_PROTECTED_OWNER_ACK_V1';
+const TEST_ACK_ORIGIN = 'TEST_ONLY_NON_AUTHORITATIVE';
+const CLEANUP_RESERVE_MS = 20000;
+const PHASE_B_RESERVE_MS = 30000;
+const MIN_OBSERVATION_MS = 20000;
+const HANDOFF_RESERVE_MS = CLEANUP_RESERVE_MS + PHASE_B_RESERVE_MS;
+
+export function deriveConnectedHandoffWindows(expMs, nowMs) {
+  if (!Number.isSafeInteger(expMs) || !Number.isSafeInteger(nowMs)) {
+    return Object.freeze({ ok: false, reason: 'HANDOFF_DEADLINE_REQUIRED' });
+  }
+  if (nowMs >= expMs) return Object.freeze({ ok: false, reason: 'HANDOFF_EXPIRED', remainingMs: expMs - nowMs });
+  const remainingMs = expMs - nowMs;
+  if (remainingMs <= HANDOFF_RESERVE_MS + MIN_OBSERVATION_MS) {
+    return Object.freeze({ ok: false, reason: 'INSUFFICIENT_AUTHORIZED_WINDOW', remainingMs });
+  }
+  return Object.freeze({
+    ok: true,
+    remainingMs,
+    observationDeadlineMs: expMs - HANDOFF_RESERVE_MS,
+    phaseBDeadlineMs: expMs,
+    cleanupReserveMs: CLEANUP_RESERVE_MS,
+    phaseBReserveMs: PHASE_B_RESERVE_MS,
+    minObservationMs: MIN_OBSERVATION_MS,
+  });
+}
+
+export function classifyPrivatelyObservedExecution(material, options = {}) {
+  const none = Object.freeze({ liveExecuted: false, sqlProven: false });
+  if (!options || options.fixture === true || options.provenanceGenuine !== true || options.lifecycleVerified !== true
+    || options.authoritativePhaseA !== true || options.bindingsVerified !== true) {
+    return none;
+  }
+  const scenarioId = material && typeof material.scenarioId === 'string' ? material.scenarioId : '';
+  const obs = material && material.roleObservations && typeof material.roleObservations === 'object'
+    ? material.roleObservations : null;
+  if (!obs) return none;
+  if (scenarioId === 'P_BIND_RELEASE') {
+    const sql = obs.bindCommitted === true && obs.releaseCommitted === true
+      && obs.freshContextRelease === true && obs.operationOrder === 'BIND_THEN_RELEASE';
+    return Object.freeze({ liveExecuted: sql, sqlProven: sql });
+  }
+  if (scenarioId === 'R_REPLAY') {
+    const observed = obs.replayDeniedAttributable === true && obs.r1SeedCommitted === true && obs.r2ProbeObserved === true;
+    return Object.freeze({ liveExecuted: observed, sqlProven: observed });
+  }
+  if (scenarioId === 'B_ROLLBACK') {
+    const observed = obs.boundedRollbackObserved === true && obs.reconciliationIdentityExact === true
+      && obs.classifiedOutcome === 'ROLLBACK_OBSERVED';
+    return Object.freeze({ liveExecuted: observed, sqlProven: observed });
+  }
+  if (scenarioId === 'S_STOP') {
+    const observed = obs.emergencyStopTriggered === true && obs.subsequentMutationDeniedViaAdmit === true
+      && obs.denialReason === 'EMERGENCY_STOP';
+    return Object.freeze({ liveExecuted: observed, sqlProven: false });
+  }
+  if (scenarioId === 'S_REVOKE') {
+    const observed = obs.revocationCommitted === true && obs.independentRevocationReconcile === true
+      && obs.denialReason === 'DENY_REVOKED';
+    return Object.freeze({ liveExecuted: observed, sqlProven: false });
+  }
+  return none;
+}
+
+function sessionCommitmentMatches(sessionRef, commitment) {
+  if (typeof commitment !== 'string' || !/^[0-9a-f]{64}$/.test(commitment)) return false;
+  if (sessionRef === commitment) return true;
+  return typeof sessionRef === 'string' && sessionRef.length > 0 && sha256Utf8(sessionRef) === commitment;
+}
+
+const privateRoleExecutionCustody = new Map();
+
+function rememberPrivateRoleExecution(record, facts) {
+  if (!record || typeof record.contentSha256 !== 'string' || !facts) return;
+  privateRoleExecutionCustody.set(record.contentSha256, Object.freeze({
+    attemptId: facts.attemptId,
+    sessionRefCommitment: facts.sessionRefCommitment,
+    operationPlanSha256: facts.operationPlanSha256,
+    scenarioId: facts.scenarioId,
+    authoritativePhaseA: facts.authoritativePhaseA === true,
+    bindingsVerified: facts.bindingsVerified === true,
+    lifecycleVerified: facts.lifecycleVerified === true,
+    fixture: facts.fixture === true,
+  }));
+}
+
+export function readConnectedRoleExecutionCustody(record) {
+  if (!record || typeof record.contentSha256 !== 'string') return null;
+  const slot = privateRoleExecutionCustody.get(record.contentSha256);
+  if (!slot) return null;
+  if (slot.attemptId !== record.attemptId
+    || slot.sessionRefCommitment !== record.sessionRefCommitment
+    || slot.operationPlanSha256 !== record.operationPlanSha256
+    || slot.scenarioId !== record.scenarioId) {
+    return null;
+  }
+  return slot;
+}
+
+export function projectRoleScenarioExecution(scenarioRetained, options = {}) {
+  const records = scenarioRetained && Array.isArray(scenarioRetained.sealedRecords)
+    ? scenarioRetained.sealedRecords : [];
+  const provenanceGenuine = isGenuineConsumedB6Provenance(options && options.provenance) === true;
+  let liveExecuted = false;
+  let sqlProven = false;
+  for (const record of records) {
+    const check = verifyScenarioEvidence(record);
+    const verified = check && check.scenarioVerified === true
+      && check.authenticLiveAcceptance === false
+      && check.grantsAuthority === false;
+    const material = check && check.record ? check.record : record;
+    const slot = readConnectedRoleExecutionCustody(material) || readConnectedRoleExecutionCustody(record);
+    const kid = record && record.signerKid;
+    const fixture = !slot || slot.fixture === true || verified !== true
+      || kid === FIXTURE_CRYPTO_KID || (record && record.fixtureClass === 'FIXTURE_STRUCTURAL');
+    const derived = classifyPrivatelyObservedExecution(material, {
+      provenanceGenuine: provenanceGenuine === true && slot != null,
+      lifecycleVerified: slot != null && slot.lifecycleVerified === true,
+      authoritativePhaseA: slot != null && slot.authoritativePhaseA === true,
+      bindingsVerified: slot != null && slot.bindingsVerified === true,
+      fixture,
+    });
+    if (derived.liveExecuted === true) liveExecuted = true;
+    if (derived.sqlProven === true) sqlProven = true;
+  }
+  return Object.freeze({
+    liveExecuted,
+    sqlProven,
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+  });
+}
+const handoffByToken = new WeakMap();
+const consumedProtectedAcks = new Set();
+const nonAuthenticAckSeams = new WeakMap();
+const nonAuthenticFixtureKeys = new WeakMap();
+
+function downgradePhaseB(reason) {
+  return Object.freeze({
+    ok: false,
+    downgraded: true,
+    scenarioVerified: false,
+    cryptoVerified: false,
+    liveExecuted: false,
+    sqlProven: false,
+    verifiedPhaseA: false,
+    bindingsVerified: false,
+    reason,
+    record: null,
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+  });
+}
+
+function protectedPath(root, attemptId, leaf) {
+  if (!safeAttemptDir(attemptId)) return null;
+  const expected = `${root}/${attemptId}/${leaf}`;
+  if (pathResolve(expected) !== expected) return null;
+  if (!expected.startsWith(`${root}/`)) return null;
+  return expected;
+}
+
+function rejectSymlinkPath(absPath) {
+  const parts = absPath.split('/').filter((part) => part.length > 0);
+  let current = '';
+  for (const part of parts) {
+    current += `/${part}`;
+    let st;
+    try { st = lstatSync(current); } catch { return 'ABSENT'; }
+    if (st.isSymbolicLink()) return 'SYMLINK';
+  }
+  return null;
+}
+
+function readBoundedNoFollow(absPath, maxBytes) {
+  const link = rejectSymlinkPath(absPath);
+  if (link) return { ok: false, reason: link };
+  let fd;
+  try {
+    fd = openSync(absPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    const opened = fstatSync(fd);
+    if (!opened.isFile()) return { ok: false, reason: 'DESCRIPTOR_NOT_FILE' };
+    const buf = Buffer.alloc(maxBytes);
+    const n = readSync(fd, buf, 0, maxBytes, 0);
+    if (n >= maxBytes) return { ok: false, reason: 'UNBOUNDED' };
+    return {
+      ok: true,
+      text: buf.subarray(0, n).toString('utf8'),
+      opened: {
+        dev: opened.dev,
+        ino: opened.ino,
+        uid: opened.uid,
+        mode: opened.mode,
+        isFile: true,
+      },
+    };
+  } catch {
+    return { ok: false, reason: 'UNREADABLE' };
+  } finally {
+    if (fd != null) {
+      try { closeSync(fd); } catch { /* already closed */ }
+    }
+  }
+}
+
+export function createNonAuthenticOwnerAckSeam(options = {}) {
+  const delay = options && Number.isSafeInteger(options.deliverAfterMs) && options.deliverAfterMs > 0
+    ? options.deliverAfterMs : 0;
+  const readDelayMs = options && Number.isSafeInteger(options.readDelayMs) && options.readDelayMs > 0
+    ? options.readDelayMs : 0;
+  const seam = Object.freeze({ kind: 'B6_NON_AUTHENTIC_OWNER_ACK_SEAM', authoritative: false });
+  nonAuthenticAckSeams.set(seam, {
+    used: false, authoritative: false, deliverAfterMs: delay, deliverAt: null, readDelayMs,
+  });
+  return seam;
+}
+
+export function createNonAuthenticFixtureSignatureSeam(publicKey) {
+  if (!publicKey) return null;
+  const seam = Object.freeze({ kind: 'B6_NON_AUTHENTIC_FIXTURE_SIGNATURE_SEAM', authoritative: false });
+  nonAuthenticFixtureKeys.set(seam, publicKey);
+  return seam;
+}
+
+export function canonicalScenarioSigningBody(record) {
+  return canonicalSealBody(record);
+}
+
+export function recordOwnerObservationAcknowledgement(input = {}) {
+  if (!safeAttemptDir(input.attemptId) || !isSha256Hex(input.dossierSha256)) {
+    return Object.freeze({ ok: false, authoritative: false, verifiedPhaseA: false, reason: 'ACK_BINDING_REQUIRED' });
+  }
+  const root = typeof input.transferRoot === 'string' ? input.transferRoot : OBSERVATION_TRANSFER_ROOT;
+  const dossierPath = protectedPath(root, input.attemptId, 'dossier.json');
+  if (!dossierPath || !existsSync(dossierPath)) {
+    return Object.freeze({ ok: false, authoritative: false, verifiedPhaseA: false, reason: 'DOSSIER_ABSENT' });
+  }
+  const raw = readFileSync(dossierPath, 'utf8');
+  const actual = sha256Utf8(raw.endsWith('\n') ? raw.slice(0, -1) : raw);
+  if (actual !== input.dossierSha256) {
+    return Object.freeze({ ok: false, authoritative: false, verifiedPhaseA: false, reason: 'DOSSIER_DIGEST_MISMATCH' });
+  }
+  const body = JSON.stringify({
+    origin: TEST_ACK_ORIGIN,
+    authoritative: false,
+    verifiedPhaseA: false,
+    dossierSha256: input.dossierSha256,
+    attemptId: input.attemptId,
+  });
+  writeFileSync(`${root}/${input.attemptId}/acknowledgement.json`, `${body}\n`, { mode: 0o640 });
+  return Object.freeze({
+    ok: true,
+    authoritative: false,
+    verifiedPhaseA: false,
+    attemptId: input.attemptId,
+    dossierSha256: input.dossierSha256,
+    reason: 'TEST_ONLY_NON_AUTHORITATIVE',
+  });
+}
+
+export function readProtectedOwnerAcknowledgement(attemptId, dossierSha256) {
+  const ackPath = protectedPath(PROTECTED_ACK_ROOT, attemptId, 'acknowledgement.json');
+  if (!ackPath || !isSha256Hex(dossierSha256)) {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'ACK_BINDING_REQUIRED' });
+  }
+  const reuseKey = `${attemptId}:${dossierSha256}`;
+  if (consumedProtectedAcks.has(reuseKey)) {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'STALE_ACK_REUSE' });
+  }
+  let st;
+  try { st = lstatSync(ackPath); } catch {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'ACK_ABSENT' });
+  }
+  if (st.isSymbolicLink() || !st.isFile() || st.uid !== 0 || (st.mode & 0o022) !== 0) {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'ACK_ORIGIN_REJECTED' });
+  }
+  const parent = ackPath.slice(0, ackPath.lastIndexOf('/'));
+  let parentSt;
+  try { parentSt = lstatSync(parent); } catch {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'ACK_ORIGIN_REJECTED' });
+  }
+  if (parentSt.isSymbolicLink() || !parentSt.isDirectory() || parentSt.uid !== 0 || (parentSt.mode & 0o022) !== 0) {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'ACK_ORIGIN_REJECTED' });
+  }
+  const read = readBoundedNoFollow(ackPath, 4096);
+  if (read.ok !== true) {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: read.reason || 'ACK_UNREADABLE' });
+  }
+  if (!read.opened || read.opened.isFile !== true || read.opened.uid !== 0
+    || (read.opened.mode & 0o022) !== 0 || read.opened.dev !== st.dev || read.opened.ino !== st.ino) {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'ACK_ORIGIN_REJECTED' });
+  }
+  let parsed;
+  try { parsed = JSON.parse(read.text); } catch {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'ACK_MALFORMED' });
+  }
+  if (!parsed || parsed.origin !== PROTECTED_ACK_ORIGIN || parsed.authoritative !== true) {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'ACK_ORIGIN_REJECTED' });
+  }
+  if (parsed.attemptId !== attemptId || parsed.dossierSha256 !== dossierSha256) {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'ACK_BINDING_MISMATCH' });
+  }
+  consumedProtectedAcks.add(reuseKey);
+  return Object.freeze({
+    ok: true,
+    verifiedPhaseA: true,
+    authoritative: true,
+    attemptId,
+    dossierSha256,
+    reason: 'PROTECTED_OWNER_ACK',
+  });
+}
+
+export function readOwnerObservationAcknowledgement(attemptId, dossierSha256, transferRoot = OBSERVATION_TRANSFER_ROOT) {
+  const worker = protectedPath(transferRoot, attemptId, 'acknowledgement.json');
+  if (!worker || !existsSync(worker)) {
+    return readProtectedOwnerAcknowledgement(attemptId, dossierSha256);
+  }
+  return Object.freeze({
+    ok: false,
+    verifiedPhaseA: false,
+    authoritative: false,
+    reason: 'WORKER_ACK_NOT_OWNER_CONFIRMATION',
+  });
+}
+
+export async function awaitConnectedPhaseA(input = {}) {
+  const nowMs = Number.isSafeInteger(input.nowMs) ? input.nowMs : Date.now();
+  const expMs = Number.isSafeInteger(input.expMs) ? input.expMs : null;
+  if (expMs != null && !(nowMs < expMs)) {
+    return Object.freeze({
+      ok: false, staged: false, verifiedPhaseA: false, acknowledgementAccepted: false, reason: 'HANDOFF_EXPIRED',
+      authenticLiveAcceptance: false, grantsAuthority: false,
+    });
+  }
+  const boundary = await import('./authorityControlledOperationalDispatchBoundary.js');
+  const peeked = boundary.peekPrivateRoleObservationReceipt(input.receipt);
+  if (!peeked) {
+    return Object.freeze({
+      ok: false, staged: false, verifiedPhaseA: false, acknowledgementAccepted: false, reason: 'PRIVATE_RECEIPT_REQUIRED',
+      authenticLiveAcceptance: false, grantsAuthority: false,
+    });
+  }
+  const windows = deriveConnectedHandoffWindows(expMs, nowMs);
+  if (!windows.ok) {
+    return Object.freeze({
+      ok: false, staged: false, verifiedPhaseA: false, acknowledgementAccepted: false, reason: windows.reason,
+      authenticLiveAcceptance: false, grantsAuthority: false,
+    });
+  }
+  const observedBinding = {
+    attemptId: peeked.attemptId,
+    scenarioId: peeked.scenarioId,
+    operationPlanSha256: peeked.operationPlanSha256,
+    sessionRefCommitment: peeked.sessionRefCommitment,
+  };
+  const staged = await stagePhaseAObservationDossier({
+    receipt: input.receipt,
+    binding: peeked,
+    transferRoot: input.transferRoot,
+    expMs,
+    nowMs,
+  });
+  if (!staged || staged.staged !== true) {
+    return Object.freeze({
+      ok: false, staged: false, verifiedPhaseA: false, acknowledgementAccepted: false,
+      reason: staged && staged.reason ? staged.reason : 'DOSSIER_NOT_STAGED',
+      authenticLiveAcceptance: false, grantsAuthority: false,
+    });
+  }
+  if (expMs != null && !(Date.now() < expMs)) {
+    return Object.freeze({
+      ok: false, staged: true, verifiedPhaseA: false, acknowledgementAccepted: false, reason: 'HANDOFF_EXPIRED',
+      token: staged.token, dossierSha256: staged.dossierSha256, attemptId: staged.attemptId,
+      authenticLiveAcceptance: false, grantsAuthority: false,
+    });
+  }
+  let observationDeadline = windows.observationDeadlineMs;
+  if (Number.isSafeInteger(input.timeoutMs) && input.timeoutMs >= 0) {
+    observationDeadline = Math.min(observationDeadline, Date.now() + input.timeoutMs);
+  }
+  const pollAck = () => {
+    const protectedAck = readProtectedOwnerAcknowledgement(staged.attemptId, staged.dossierSha256);
+    if (protectedAck.ok === true && protectedAck.verifiedPhaseA === true) {
+      return { accepted: true, verified: true, reason: 'PROTECTED_OWNER_ACK', terminal: true };
+    }
+    if (nonAuthenticAckSeams.has(input.nonAuthenticAckSeam)) {
+      const seam = nonAuthenticAckSeams.get(input.nonAuthenticAckSeam);
+      if (seam.used === true) return { accepted: false, verified: false, reason: 'STALE_ACK_REUSE', terminal: true };
+      if (seam.deliverAt == null) seam.deliverAt = Date.now() + seam.deliverAfterMs;
+      if (Date.now() >= seam.deliverAt) {
+        if (seam.readDelayMs > 0) {
+          const readyAt = Date.now() + seam.readDelayMs;
+          while (Date.now() < readyAt) { /* the non-authentic read finishes before acceptance is decided */ }
+        }
+        seam.used = true;
+        seam.attemptId = staged.attemptId;
+        seam.dossierSha256 = staged.dossierSha256;
+        return { accepted: true, verified: false, reason: 'NON_AUTHENTIC_SEQUENCING_ACK', terminal: true };
+      }
+    }
+    return { accepted: false, verified: false, reason: protectedAck.reason || 'ACK_ABSENT', terminal: false };
+  };
+  const observationOpen = () => Date.now() < observationDeadline && Date.now() < expMs;
+  let polled = { accepted: false, verified: false, reason: 'ACK_ABSENT', terminal: false };
+  while (observationOpen()) {
+    const candidate = pollAck();
+    if (candidate.accepted === true) {
+      if (!observationOpen()) {
+        polled = { accepted: false, verified: false, reason: 'ACK_AFTER_DEADLINE', terminal: true };
+        break;
+      }
+      polled = candidate;
+      break;
+    }
+    if (candidate.terminal === true) {
+      polled = candidate;
+      break;
+    }
+    const remaining = Math.min(observationDeadline, expMs) - Date.now();
+    if (!(remaining > 0)) break;
+    await new Promise((resolve) => { setTimeout(resolve, Math.min(10, remaining)); });
+  }
+  if (polled.accepted !== true && polled.terminal !== true) {
+    const late = pollAck();
+    if (late.accepted === true) {
+      polled = { accepted: false, verified: false, reason: 'ACK_AFTER_DEADLINE', terminal: true };
+    } else if (!observationOpen()) {
+      polled = { accepted: false, verified: false, reason: 'ACK_TIMEOUT', terminal: true };
+    }
+  }
+  const acknowledgementAccepted = polled.accepted === true;
+  const verifiedPhaseA = acknowledgementAccepted && polled.verified === true;
+  const reason = acknowledgementAccepted
+    ? polled.reason
+    : (polled.reason === 'STALE_ACK_REUSE' || polled.reason === 'ACK_AFTER_DEADLINE'
+      ? polled.reason
+      : (Date.now() >= observationDeadline || Date.now() >= expMs ? 'ACK_TIMEOUT' : polled.reason));
+  const acknowledgedAt = acknowledgementAccepted ? Date.now() : null;
+  handoffByToken.set(staged.token, {
+    attemptId: observedBinding.attemptId,
+    scenarioId: observedBinding.scenarioId,
+    operationPlanSha256: observedBinding.operationPlanSha256,
+    sessionRefCommitment: observedBinding.sessionRefCommitment,
+    dossierSha256: staged.dossierSha256,
+    acknowledgementAccepted,
+    verifiedPhaseA,
+    authoritative: verifiedPhaseA === true,
+    ackAt: acknowledgedAt,
+    expMs,
+    phaseBDeadlineMs: windows.phaseBDeadlineMs,
+  });
+  return Object.freeze({
+    ok: acknowledgementAccepted,
+    staged: true,
+    acknowledgementAccepted,
+    verifiedPhaseA,
+    authoritative: verifiedPhaseA === true,
+    reason,
+    token: staged.token,
+    dossierSha256: staged.dossierSha256,
+    attemptId: observedBinding.attemptId,
+    scenarioId: observedBinding.scenarioId,
+    operationPlanSha256: observedBinding.operationPlanSha256,
+    sessionRefCommitment: observedBinding.sessionRefCommitment,
+    acknowledgedAt,
+    observationDeadlineMs: observationDeadline,
+    transferDir: staged.transferDir,
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+  });
+}
+
+export function completePhaseBIntake(input = {}) {
+  if (!input || input.liveExecuted != null || input.sqlProven != null || input.scenarioVerified != null
+    || input.phaseABeforeCleanup != null || input.material != null || input.acknowledgement != null) {
+    return downgradePhaseB('CALLER_SHAPED_PHASE_B_REJECTED');
+  }
+  return downgradePhaseB('USE_COMPLETE_CONNECTED_PHASE_B');
+}
+
+export async function completeConnectedPhaseB(input = {}) {
+  if (!input || input.liveExecuted != null || input.sqlProven != null || input.scenarioVerified != null
+    || input.material != null || input.phaseABeforeCleanup != null) {
+    return downgradePhaseB('CALLER_SHAPED_PHASE_B_REJECTED');
+  }
+  const lifecycle = consumePrivateLifecycleReceipt(input.lifecycleReceipt);
+  if (!lifecycle || lifecycle.ok !== true) return downgradePhaseB('TERMINAL_LIFECYCLE_UNVERIFIED');
+  const state = handoffByToken.get(input.observationToken);
+  if (!state || state.acknowledgementAccepted !== true || state.ackAt == null) {
+    return downgradePhaseB('PHASE_A_ACK_REQUIRED');
+  }
+  if (state.attemptId !== lifecycle.attemptId) return downgradePhaseB('PHASE_B_ATTEMPT_MISMATCH');
+  const boundary = await import('./authorityControlledOperationalDispatchBoundary.js');
+  const held = boundary.readConsumedPrivateRoleObservation(input.observationToken);
+  if (!held || held.attemptId !== state.attemptId || held.attemptId !== lifecycle.attemptId) {
+    return downgradePhaseB('PRIVATE_OBSERVATION_BINDING_REQUIRED');
+  }
+  if (held.scenarioId !== state.scenarioId) return downgradePhaseB('SCENARIO_BINDING_MISMATCH');
+  if (held.operationPlanSha256 !== state.operationPlanSha256 || held.operationPlanSha256 !== lifecycle.operationPlanSha256) {
+    return downgradePhaseB('PLAN_BINDING_MISMATCH');
+  }
+  if (!sessionCommitmentMatches(lifecycle.sessionRef, held.sessionRefCommitment)
+    || held.sessionRefCommitment !== state.sessionRefCommitment) {
+    return downgradePhaseB('SESSION_BINDING_MISMATCH');
+  }
+  const transferRootForDossier = typeof input.transferRoot === 'string' ? input.transferRoot : OBSERVATION_TRANSFER_ROOT;
+  const dossierPath = protectedPath(transferRootForDossier, state.attemptId, 'dossier.json');
+  const dossierRead = dossierPath ? readBoundedNoFollow(dossierPath, 65536) : { ok: false };
+  if (dossierRead.ok !== true) return downgradePhaseB('ACK_BINDING_MISMATCH');
+  const dossierCanonical = dossierRead.text.endsWith('\n') ? dossierRead.text.slice(0, -1) : dossierRead.text;
+  if (sha256Utf8(dossierCanonical) !== state.dossierSha256) return downgradePhaseB('ACK_BINDING_MISMATCH');
+  const storedDeadline = state.phaseBDeadlineMs;
+  const suppliedDeadline = Number.isSafeInteger(input.expMs) ? input.expMs : storedDeadline;
+  const phaseBDeadline = Math.min(storedDeadline, suppliedDeadline);
+  if (!Number.isSafeInteger(phaseBDeadline) || !(Date.now() < phaseBDeadline)) {
+    return downgradePhaseB('PHASE_B_DEADLINE_EXPIRED');
+  }
+  const attested = produceOwnedDomainScenarioAttestation({
+    scenarioId: held.scenarioId,
+    ownedPrivateObservationToken: input.observationToken,
+    canonicalMainSha: B6_APPROVED_CANONICAL_MAIN_SHA,
+    rule02Blob: B6_APPROVED_RULE02_BLOB,
+    rule02Digest: B6_APPROVED_RULE02_SHA256,
+    governanceRevision: B6_APPROVED_GOVERNANCE_REVISION,
+    lifecycleTerminalReason: 'CONNECTED_LIFECYCLE_OBSERVED',
+  });
+  if (!attested || attested.ok !== true || !attested.record) {
+    return Object.freeze({
+      ...downgradePhaseB(attested && attested.decision ? attested.decision : 'CANONICAL_BODY_DENIED'),
+      reasons: attested && attested.reasons ? attested.reasons : undefined,
+    });
+  }
+  const canonical = canonicalSealBody(attested.record);
+  if (sha256Utf8(canonical) !== attested.record.contentSha256) return downgradePhaseB('MODIFIED_DOSSIER');
+  const transferRoot = typeof input.transferRoot === 'string' ? input.transferRoot : OBSERVATION_TRANSFER_ROOT;
+  const signingPath = protectedPath(transferRoot, attested.record.attemptId, 'signing-body.json');
+  if (!signingPath) return downgradePhaseB('SIGNING_BODY_PATH_REJECTED');
+  if (!(Date.now() < phaseBDeadline)) return downgradePhaseB('PHASE_B_DEADLINE_EXPIRED');
+  writeFileSync(signingPath, canonical, { mode: 0o640 });
+  if (typeof input.afterUnsignedBody === 'function' && nonAuthenticFixtureKeys.has(input.fixtureSignatureSeam)) {
+    input.afterUnsignedBody({
+      canonicalBody: canonical,
+      contentSha256: attested.record.contentSha256,
+      attemptId: attested.record.attemptId,
+      signingPath,
+    });
+  }
+  const outbox = typeof input.outboxRoot === 'string' ? input.outboxRoot : ATTESTATION_OUTBOX_ROOT;
+  const sigPath = `${outbox}/${attested.record.attemptId}.signature`;
+  const expectedSig = pathResolve(sigPath);
+  if (expectedSig !== sigPath || !safeAttemptDir(attested.record.attemptId)) {
+    return downgradePhaseB('SIGNATURE_PATH_REJECTED');
+  }
+  const signatureWindowMs = Number.isSafeInteger(input.signatureWindowMs) && input.signatureWindowMs >= 0
+    ? input.signatureWindowMs : PHASE_B_RESERVE_MS;
+  const signatureDeadline = Math.min(phaseBDeadline, Date.now() + signatureWindowMs);
+  let parsed = null;
+  let signatureFailure = 'DOWNGRADE_MISSING_SIGNATURE';
+  const signatureStillOpen = () => Date.now() < signatureDeadline && Date.now() < phaseBDeadline;
+  while (signatureStillOpen()) {
+    let st;
+    try { st = lstatSync(sigPath); } catch { st = null; }
+    if (st && st.isSymbolicLink()) {
+      signatureFailure = 'DOWNGRADE_MALFORMED_SIGNATURE';
+      break;
+    }
+    if (st && st.isFile()) {
+      const read = readBoundedNoFollow(sigPath, 8192);
+      if (read.ok !== true) {
+        signatureFailure = 'DOWNGRADE_MALFORMED_SIGNATURE';
+      } else {
+        try { parsed = JSON.parse(read.text); } catch { parsed = null; }
+        if (parsed && parsed.attemptId === attested.record.attemptId && typeof parsed.signature === 'string' && typeof parsed.signerKid === 'string') {
+          if (!signatureStillOpen()) {
+            signatureFailure = 'DOWNGRADE_SIGNATURE_AFTER_DEADLINE';
+            parsed = null;
+            break;
+          }
+          signatureFailure = null;
+          break;
+        }
+        signatureFailure = parsed ? 'WRONG_ATTEMPT_SIGNATURE' : 'DOWNGRADE_MALFORMED_SIGNATURE';
+      }
+    }
+    if (Date.now() >= signatureDeadline || Date.now() >= phaseBDeadline) break;
+    await new Promise((resolve) => { setTimeout(resolve, 10); });
+  }
+  if (signatureFailure === 'DOWNGRADE_MISSING_SIGNATURE' && !signatureStillOpen()) {
+    let lateStat = null;
+    try { lateStat = lstatSync(sigPath); } catch { lateStat = null; }
+    if (lateStat && lateStat.isFile() && !lateStat.isSymbolicLink()) {
+      signatureFailure = 'DOWNGRADE_SIGNATURE_AFTER_DEADLINE';
+    }
+  }
+  if (signatureFailure) {
+    return Object.freeze({
+      ...downgradePhaseB(signatureFailure),
+      record: signatureFailure === 'DOWNGRADE_MISSING_SIGNATURE' ? attested.record : attested.record,
+      contentSha256: attested.record.contentSha256,
+    });
+  }
+  const current = readFileSync(signingPath, 'utf8');
+  if (current !== canonical || sha256Utf8(current) !== attested.record.contentSha256) {
+    return Object.freeze({ ...downgradePhaseB('MODIFIED_DOSSIER'), record: null });
+  }
+  const signed = Object.freeze({
+    ...attested.record,
+    signature: parsed.signature,
+    signatureAlgorithm: 'ed25519',
+    signerKid: parsed.signerKid,
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+  });
+  const trust = readFixedScenarioAttestation();
+  if (parsed.signerKid === (trust && trust.kid)) {
+    const verifier = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
+    const execution = classifyPrivatelyObservedExecution(held, {
+      provenanceGenuine: verifier.isGenuineConsumedB6Provenance(input.provenance) === true,
+      lifecycleVerified: lifecycle.ok === true,
+      authoritativePhaseA: state.verifiedPhaseA === true,
+      bindingsVerified: true,
+      fixture: false,
+    });
+    const verified = verifyScenarioEvidence(signed);
+    const installedVerified = verified.scenarioVerified === true && verified.ok === true;
+    if (!signatureStillOpen()) {
+      return Object.freeze({
+        ...downgradePhaseB('DOWNGRADE_SIGNATURE_AFTER_DEADLINE'),
+        record: null,
+        contentSha256: attested.record.contentSha256,
+      });
+    }
+    const acceptedRecord = verified.record || signed;
+    rememberPrivateRoleExecution(acceptedRecord, {
+      attemptId: state.attemptId,
+      sessionRefCommitment: state.sessionRefCommitment,
+      operationPlanSha256: state.operationPlanSha256,
+      scenarioId: state.scenarioId,
+      authoritativePhaseA: state.verifiedPhaseA === true,
+      bindingsVerified: true,
+      lifecycleVerified: lifecycle.ok === true,
+      fixture: false,
+    });
+    return Object.freeze({
+      ok: verified.ok === true,
+      downgraded: verified.scenarioVerified !== true,
+      scenarioVerified: verified.scenarioVerified === true,
+      cryptoVerified: verified.ok === true,
+      liveExecuted: installedVerified && execution.liveExecuted === true,
+      sqlProven: installedVerified && execution.sqlProven === true,
+      verifiedPhaseA: state.verifiedPhaseA === true,
+      bindingsVerified: true,
+      reason: verified.ok === true ? 'SIGNED_RECORD_VERIFIED' : (verified.decision || 'DOWNGRADE_SIGNATURE_REJECTED'),
+      record: verified.record || null,
+      contentSha256: attested.record.contentSha256,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+  }
+  if (parsed.signerKid === FIXTURE_CRYPTO_KID && nonAuthenticFixtureKeys.has(input.fixtureSignatureSeam)) {
+    const key = nonAuthenticFixtureKeys.get(input.fixtureSignatureSeam);
+    let cryptoOk = false;
+    try {
+      cryptoOk = cryptoVerify(null, Buffer.from(canonical, 'utf8'), key, Buffer.from(parsed.signature, 'base64')) === true;
+    } catch {
+      cryptoOk = false;
+    }
+    if (cryptoOk !== true) return Object.freeze({ ...downgradePhaseB('DOWNGRADE_SIGNATURE_REJECTED'), record: null });
+    const retained = verifyScenarioEvidence(signed);
+    if (typeof input.afterCryptographicVerification === 'function') {
+      await input.afterCryptographicVerification();
+    }
+    if (!signatureStillOpen()) {
+      return Object.freeze({
+        ...downgradePhaseB('DOWNGRADE_SIGNATURE_AFTER_DEADLINE'),
+        record: null,
+        contentSha256: attested.record.contentSha256,
+      });
+    }
+    rememberPrivateRoleExecution(retained.ok === true ? retained.record : signed, {
+      attemptId: state.attemptId,
+      sessionRefCommitment: state.sessionRefCommitment,
+      operationPlanSha256: state.operationPlanSha256,
+      scenarioId: state.scenarioId,
+      authoritativePhaseA: false,
+      bindingsVerified: true,
+      lifecycleVerified: lifecycle.ok === true,
+      fixture: true,
+    });
+    const fixtureExecution = classifyPrivatelyObservedExecution(held, {
+      provenanceGenuine: false,
+      lifecycleVerified: lifecycle.ok === true,
+      fixture: true,
+    });
+    return Object.freeze({
+      ok: retained.ok === true,
+      downgraded: true,
+      scenarioVerified: false,
+      cryptoVerified: true,
+      liveExecuted: fixtureExecution.liveExecuted === true,
+      sqlProven: fixtureExecution.sqlProven === true,
+      verifiedPhaseA: false,
+      bindingsVerified: false,
+      reason: 'NON_AUTHENTIC_SIGNATURE_VERIFIED',
+      record: retained.ok === true ? retained.record : signed,
+      contentSha256: attested.record.contentSha256,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+  }
+  return Object.freeze({ ...downgradePhaseB('DOWNGRADE_SIGNATURE_REJECTED'), record: null });
+}
+
+async function executeConnectedRoleOnSeam(input) {
+  const role = input.role;
+  const plan = input.plan;
+  const request = input.request && typeof input.request === 'object' ? input.request : {};
+  const sessionMod = await import('./b6AuthorizedLabSession.js');
+  const boundary = await import('./authorityControlledOperationalDispatchBoundary.js');
+  const seam = sessionMod.createNonAuthenticB6SessionSeam(plan, { seamKey: String(input.seamKey || plan.attemptId) });
+  const dbl = boundary.createTestOnlyB6DispatchDouble({ sharedOfflineMechanics: true });
+  let raw;
+  if (role === 'P_BIND_RELEASE') {
+    const bound = await dbl.bind(seam.session, request);
+    const released = await dbl.release(seam.session, request);
+    raw = {
+      ok: bound && bound.ok === true && released && released.ok === true,
+      decision: released && released.decision,
+      privateRoleObservationReceipt: released && released.privateRoleObservationReceipt,
+      scenarioRole: role,
+    };
+  } else if (role === 'R_REPLAY') {
+    const seeded = await dbl.replaySeed(seam.session, request, { simulateCommitted: input.failSeed !== true });
+    if (!seeded || seeded.ok !== true || seeded.seedRetained !== true) {
+      raw = { ok: false, seedFailed: true, decision: seeded && seeded.decision, scenarioRole: role };
+    } else {
+      const probed = await dbl.replayProbe(seam.session, request);
+      raw = { ...probed, seedRetained: true, seedFailed: false, privateRoleObservationReceipt: probed && probed.privateRoleObservationReceipt };
+    }
+  } else if (role === 'B_ROLLBACK') raw = await dbl.boundedRollback(seam.session, request);
+  else if (role === 'S_STOP') raw = await dbl.emergencyStop(seam.session, request);
+  else if (role === 'S_REVOKE') raw = await dbl.durableRevoke(seam.session, request);
+  else raw = { ok: false, decision: 'UNKNOWN_SCENARIO_ROLE', scenarioRole: role };
+  const classified = await classifyConnectedRoleExecution(role, raw || {});
+  return { raw, classified, seam };
+}
+
+export async function orchestrateConnectedRoleHandoff(input = {}) {
+  const events = [];
+  const executed = await executeConnectedRoleOnSeam(input);
+  const expired = input.expireBeforeHandoff === true
+    || (Number.isSafeInteger(input.expMs) && Date.now() >= input.expMs);
+  if (expired || executed.classified.semanticOutcomeMet !== true) {
+    events.push('cleanup');
+    if (typeof input.cleanup === 'function') await input.cleanup();
+    return Object.freeze({
+      events: Object.freeze(events),
+      classified: executed.classified,
+      rawDecision: executed.raw && executed.raw.decision,
+      rawOk: executed.raw && executed.raw.ok === true,
+      verifiedPhaseA: false,
+      acknowledgementAccepted: false,
+      phaseB: downgradePhaseB(expired ? 'HANDOFF_EXPIRED' : (executed.classified.reason || 'SEMANTIC_NOT_MET')),
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+    });
+  }
+  const prepared = await awaitConnectedPhaseA({
+    receipt: executed.classified.receipt,
+    expMs: input.expMs,
+    timeoutMs: input.timeoutMs,
+    transferRoot: input.transferRoot,
+    nonAuthenticAckSeam: input.nonAuthenticAckSeam,
+  });
+  if (prepared.staged === true) events.push('stage');
+  if (prepared.acknowledgementAccepted === true) events.push('ack');
+  events.push('cleanup');
+  if (typeof input.cleanup === 'function') await input.cleanup();
+  let phaseB = downgradePhaseB(prepared.reason || 'PHASE_A_ACK_REQUIRED');
+  if (prepared.token && input.harnessCtx) {
+    const lifecycleReceipt = issueOwnedLifecycleReceipt({
+      source: 'LIFECYCLE_OWNER',
+      clientEndValidated: input.lifecycleUnverified !== true,
+      stopValidated: input.lifecycleUnverified !== true,
+      cleanupValidated: input.lifecycleUnverified !== true,
+      attemptId: prepared.attemptId,
+      sessionRef: prepared.sessionRefCommitment,
+      operationPlanSha256: prepared.operationPlanSha256,
+    }, input.harnessCtx);
+    phaseB = await completeConnectedPhaseB({
+      observationToken: prepared.token,
+      lifecycleReceipt,
+      fixtureSignatureSeam: input.fixtureSignatureSeam,
+      outboxRoot: input.outboxRoot,
+      transferRoot: input.transferRoot,
+      afterUnsignedBody: input.afterUnsignedBody,
+      expMs: input.expMs,
+      signatureWindowMs: input.signatureWindowMs,
+      provenance: input.provenance,
+    });
+  }
+  return Object.freeze({
+    events: Object.freeze(events),
+    classified: executed.classified,
+    rawDecision: executed.raw && executed.raw.decision,
+    rawOk: executed.raw && executed.raw.ok === true,
+    prepared,
+    phaseB,
+    verifiedPhaseA: prepared.verifiedPhaseA === true,
+    acknowledgementAccepted: prepared.acknowledgementAccepted === true,
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+  });
+}
+
+export async function rehearseNonAuthenticConnectedRole(input = {}) {
+  return orchestrateConnectedRoleHandoff(input);
+}
+
 export async function executeB6PositiveSqlProof(input = {}) {
   if (input.privateObservations != null) {
     return deny('DENY_CALLER_SHAPED_OBSERVATION', [
@@ -926,10 +2018,21 @@ export async function executeB6PositiveSqlProof(input = {}) {
       forged: false,
     };
     if (outcome.receipt) caseRow.receipt = outcome.receipt;
+    if (outcome.privateRoleObservationReceipt) {
+      caseRow.privateRoleObservationReceipt = outcome.privateRoleObservationReceipt;
+    }
     cases.push(Object.freeze(caseRow));
   }
   const identity = getB6SessionIdentity(input.session);
   const plan = getB6SessionPlan(input.session);
+  const releaseCase = cases.find((row) => row && row.caseId === 'FRESH_CONTEXT_RELEASE');
+  let positiveReceipt = null;
+  if (releaseCase && releaseCase.privateRoleObservationReceipt) {
+    const boundary = await import('./authorityControlledOperationalDispatchBoundary.js');
+    if (boundary.peekPrivateRoleObservationReceipt(releaseCase.privateRoleObservationReceipt)) {
+      positiveReceipt = releaseCase.privateRoleObservationReceipt;
+    }
+  }
   const phase = Object.freeze({
     ok: true,
     decision: 'ALLOW_SQL_PHASE',
@@ -951,6 +2054,8 @@ export async function executeB6PositiveSqlProof(input = {}) {
     sqlProven: false,
     acceptanceClass: 'SQL_PHASE_ACCEPTANCE',
     authenticLiveAcceptance: false,
+    scenarioRole: 'P_BIND_RELEASE',
+    privateRoleObservationReceipt: positiveReceipt,
   });
   rememberProducer(phase);
   return phase;
@@ -1792,10 +2897,21 @@ export const SCENARIO_TRUST_DOMAIN = 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION';
 const OWNER_TRUST_BRAND = Symbol('s2.b6.ownerScenarioTrust');
 const SELF_OWNED_TRUST_KID = 'S2_B6_OWNED_SCENARIO_TRUST_V1';
 const FIXTURE_CRYPTO_KID = 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE';
-export const B6_APPROVED_CANONICAL_MAIN_SHA = 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52';
-export const B6_APPROVED_RULE02_BLOB = '2901264c960427fe059024e515b9cdb11003c726';
-export const B6_APPROVED_RULE02_SHA256 = 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c';
-export const B6_APPROVED_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212';
+export const B6_HISTORICAL_ACTIVATION_MAIN_SHA = 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52';
+export const B6_HISTORICAL_ACTIVATION_RULE02_BLOB = '2901264c960427fe059024e515b9cdb11003c726';
+export const B6_HISTORICAL_ACTIVATION_RULE02_SHA256 = 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c';
+export const B6_HISTORICAL_ACTIVATION_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212';
+export const B6_APPROVED_CANONICAL_MAIN_SHA = '86c6803e991080f89a019ad1d4ba39e032eb325b';
+export const B6_APPROVED_RULE02_BLOB = '490444967afad82a3ee4a77e90022a23f8087140';
+export const B6_APPROVED_RULE02_SHA256 = '32a8924b9ca8326608a62d71fcbdbf3084f65b7b3f7efda393eb62f80fefbf31';
+export const B6_APPROVED_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212';
+export const B6_CONNECTED_ROLE_EXECUTORS = Object.freeze({
+  P_BIND_RELEASE: 'POSITIVE_BIND_RELEASE',
+  R_REPLAY: 'COMMITTED_OPERATIONAL_REPLAY',
+  B_ROLLBACK: 'VERIFIED_BOUNDED_ROLLBACK',
+  S_STOP: 'EMERGENCY_STOP',
+  S_REVOKE: 'DURABLE_REVOCATION',
+});
 
 const FIXED_SCENARIO_ATTESTATION_DIR = '/etc/titangold/s2-b6/scenario-attestation';
 
@@ -2496,6 +3612,96 @@ function retainedSignatureFields(record) {
   return fields;
 }
 
+
+function sharedCanonicalScenarioBody(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    return { ok: false, decision: 'DENY_SEAL', reasons: ['RECORD_REQUIRED'] };
+  }
+  const body = {};
+  for (const key of SEAL_BODY_KEYS) body[key] = record[key];
+  const owned = record.fixtureClass === 'OWNED_DOMAIN_ATTESTATION';
+  if (owned || record.roleObservations != null) {
+    if (!record.roleObservations || typeof record.roleObservations !== 'object' || Array.isArray(record.roleObservations)) {
+      return { ok: false, decision: 'DENY_MISSING_OBSERVATIONS', reasons: ['ROLE_OBSERVATIONS_REQUIRED'] };
+    }
+    const validated = validateRoleObservations(record.scenarioId, record.roleObservations);
+    if (validated.ok !== true) {
+      return { ok: false, decision: validated.decision, reasons: validated.reasons };
+    }
+    if (computeObservationDigest(validated) !== record.observationDigest) {
+      return { ok: false, decision: 'DENY_CONTRADICTORY_OBSERVATIONS', reasons: ['OBSERVATION_DIGEST_MISMATCH'] };
+    }
+    body.roleObservations = record.roleObservations;
+  }
+  return { ok: true, body, canonical: canonicalSealBody(body) };
+}
+
+export function verifyEphemeralCanonicalSignature(record, publicKey) {
+  const nonAuthentic = {
+    scenarioVerified: false,
+    genuineIndependentTrust: false,
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+    productionAcceptance: false,
+  };
+  if (publicKey == null) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_EPHEMERAL_KEY_REQUIRED',
+      reasons: Object.freeze(['EPHEMERAL_KEY_REQUIRED']),
+      record: null,
+      canonicalBody: null,
+      ...nonAuthentic,
+    });
+  }
+  const shared = sharedCanonicalScenarioBody(record);
+  if (shared.ok !== true) {
+    return Object.freeze({
+      ok: false,
+      decision: shared.decision,
+      reasons: Object.freeze(shared.reasons),
+      record: null,
+      canonicalBody: null,
+      ...nonAuthentic,
+    });
+  }
+  if (sha256Utf8(shared.canonical) !== record.contentSha256) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_TAMPERED_CONTENT',
+      reasons: Object.freeze(['CONTENT_SHA256_MISMATCH']),
+      record: null,
+      canonicalBody: shared.canonical,
+      ...nonAuthentic,
+    });
+  }
+  const failure = signatureMatches(shared.canonical, publicKey, record.signature);
+  if (failure) {
+    return Object.freeze({
+      ok: false,
+      decision: 'DENY_INVALID_SIGNATURE',
+      reasons: Object.freeze([failure]),
+      record: null,
+      canonicalBody: shared.canonical,
+      ...nonAuthentic,
+    });
+  }
+  return Object.freeze({
+    ok: true,
+    decision: 'ALLOW_EPHEMERAL_CANONICAL_MATH',
+    reasons: Object.freeze(['EPHEMERAL_SIGNATURE_IS_NOT_GENUINE']),
+    canonicalBody: shared.canonical,
+    record: Object.freeze({
+      ...shared.body,
+      contentSha256: record.contentSha256,
+      signature: record.signature,
+      signatureAlgorithm: record.signatureAlgorithm || 'ed25519',
+      signerKid: record.signerKid,
+    }),
+    ...nonAuthentic,
+  });
+}
+
 function verifyIndependentlyAttestedScenario(record) {
   if (
     record.publicKey != null
@@ -2572,9 +3778,10 @@ function verifyIndependentlyAttestedScenario(record) {
   for (const key of SEAL_BODY_KEYS) {
     if (record[key] == null || record[key] === '') return denySeal('DENY_SEAL', ['MISSING_FIELD']);
   }
-  const body = {};
-  for (const key of SEAL_BODY_KEYS) body[key] = record[key];
-  const canonical = canonicalSealBody(body);
+  const shared = sharedCanonicalScenarioBody(record);
+  if (shared.ok !== true) return denySeal(shared.decision, shared.reasons);
+  const body = shared.body;
+  const canonical = shared.canonical;
   if (sha256Utf8(canonical) !== record.contentSha256) {
     return denySeal('DENY_TAMPERED_CONTENT', ['CONTENT_SHA256_MISMATCH']);
   }
@@ -2739,12 +3946,12 @@ export function produceOwnedDomainScenarioAttestation(input = {}) {
     grantsAuthority: false,
     lifecycleTerminalReason,
     fixtureClass: 'OWNED_DOMAIN_ATTESTATION',
-    canonicalMainSha: isSha1Hex(input.canonicalMainSha) ? input.canonicalMainSha : 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
-    rule02Blob: isSha1Hex(input.rule02Blob) ? input.rule02Blob : '2901264c960427fe059024e515b9cdb11003c726',
-    rule02Digest: isSha256Hex(input.rule02Digest) ? input.rule02Digest : 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
+    canonicalMainSha: isSha1Hex(input.canonicalMainSha) ? input.canonicalMainSha : B6_APPROVED_CANONICAL_MAIN_SHA,
+    rule02Blob: isSha1Hex(input.rule02Blob) ? input.rule02Blob : B6_APPROVED_RULE02_BLOB,
+    rule02Digest: isSha256Hex(input.rule02Digest) ? input.rule02Digest : B6_APPROVED_RULE02_SHA256,
     governanceRevision: isScenarioCode(input.governanceRevision)
       ? input.governanceRevision
-      : 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
+      : B6_APPROVED_GOVERNANCE_REVISION,
     roleObservations: canonicalObservations,
   };
   const canonical = canonicalSealBody(body);
@@ -2901,6 +4108,31 @@ export function verifyScenarioEvidence(record) {
   if (!record || typeof record !== 'object' || Array.isArray(record)) {
     return denySeal('DENY_SEAL', ['RECORD_REQUIRED']);
   }
+  if (record.signature != null && record.signerKid === FIXTURE_CRYPTO_KID
+    && record.fixtureClass === 'OWNED_DOMAIN_ATTESTATION') {
+    const unsigned = { ...record };
+    delete unsigned.signature;
+    delete unsigned.signatureAlgorithm;
+    delete unsigned.signerKid;
+    const structural = verifyScenarioEvidence(unsigned);
+    if (structural.ok !== true) return structural;
+    const shape = signatureMatches(canonicalSealBody(structural.record), null, record.signature);
+    if (shape) return denySeal('DENY_INVALID_SIGNATURE', [shape]);
+    return Object.freeze({
+      ...structural,
+      decision: 'ALLOW_NON_AUTHENTIC_FIXTURE_SIGNATURE',
+      scenarioVerified: false,
+      genuineIndependentTrust: false,
+      authenticLiveAcceptance: false,
+      grantsAuthority: false,
+      record: Object.freeze({
+        ...structural.record,
+        signature: record.signature,
+        signatureAlgorithm: record.signatureAlgorithm || 'ed25519',
+        signerKid: FIXTURE_CRYPTO_KID,
+      }),
+    });
+  }
   if (record.signature != null && record.fixtureClass !== 'FIXTURE_STRUCTURAL') {
     return verifyIndependentlyAttestedScenario(record);
   }
@@ -2947,21 +4179,12 @@ export function verifyScenarioEvidence(record) {
   for (const key of SEAL_BODY_KEYS) {
     if (record[key] == null || record[key] === '') return denySeal('DENY_SEAL', ['MISSING_FIELD']);
   }
-  const body = {};
-  for (const key of SEAL_BODY_KEYS) body[key] = record[key];
-  // F04: accept either nested-in-digest seals or post-seal observation attachment for retention.
-  const baseDigest = sha256Utf8(canonicalSealBody(body));
-  let digestOk = baseDigest === record.contentSha256;
-  if (!digestOk && record.roleObservations != null) {
-    digestOk = sha256Utf8(canonicalSealBody({
-      ...body,
-      roleObservations: record.roleObservations,
-    })) === record.contentSha256;
-  }
-  if (!digestOk) {
+  const shared = sharedCanonicalScenarioBody(record);
+  if (shared.ok !== true) return denySeal(shared.decision, shared.reasons);
+  const body = shared.body;
+  if (sha256Utf8(shared.canonical) !== record.contentSha256) {
     return denySeal('DENY_DIGEST', ['CONTENT_SHA256_MISMATCH']);
   }
-  if (record.roleObservations != null) body.roleObservations = record.roleObservations;
   if (record.signature != null) {
     const failure = signatureMatches(canonicalSealBody(body), null, record.signature);
     if (failure) return denySeal('DENY_INVALID_SIGNATURE', [failure]);

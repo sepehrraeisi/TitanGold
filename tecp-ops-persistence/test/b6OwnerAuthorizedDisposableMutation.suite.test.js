@@ -1101,15 +1101,16 @@ describe('PR361 residual genuine COMPLETE branch', () => {
       rule02Digest: runtime.B6_APPROVED_RULE02_SHA256,
       governanceRevision: runtime.B6_APPROVED_GOVERNANCE_REVISION,
     };
-    const canonical = runtime.canonicalScenarioSealText(body);
+    const canonicalObservations = runtime.canonicalizeRoleObservations(validatedObs.observations);
+    const completeBody = { ...body, roleObservations: canonicalObservations };
+    const canonical = runtime.canonicalScenarioSealText(completeBody);
     const signature = sign(null, Buffer.from(canonical, 'utf8'), privateKey).toString('base64');
     const resigned = {
-      ...body,
+      ...completeBody,
       contentSha256: sha(canonical),
       signature,
       signatureAlgorithm: 'ed25519',
       signerKid: kid,
-      roleObservations: validatedObs.observations,
     };
     const verified = runtime.verifyScenarioEvidence(resigned);
     // Substituted ephemeral signer must hit the trust/signature boundary for the actual installed state.
@@ -1201,10 +1202,10 @@ describe('S01_PRIVATE_PRODUCER_DISCRIMINATORS_A_L', () => {
       attemptId: 'ATTEMPT_P',
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'b'.repeat(64),
-      canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
-      rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
-      rule02Digest: 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
+      canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
+      rule02Blob: '490444967afad82a3ee4a77e90022a23f8087140',
+      rule02Digest: '32a8924b9ca8326608a62d71fcbdbf3084f65b7b3f7efda393eb62f80fefbf31',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: 'c'.repeat(64),
@@ -1291,10 +1292,10 @@ describe('PR361_FINAL_F01_F05_MANDATORY', () => {
         attemptId: 'f01-attempt-1',
         sessionRefCommitment: sessionRef,
         operationPlanSha256: planSha,
-        canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
-        rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
-        rule02Digest: 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
+        canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
+        rule02Blob: '490444967afad82a3ee4a77e90022a23f8087140',
+        rule02Digest: '32a8924b9ca8326608a62d71fcbdbf3084f65b7b3f7efda393eb62f80fefbf31',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212',
         authenticLiveAcceptance: false,
         grantsAuthority: false,
         authorityConsumptionCommitment: 'd'.repeat(64),
@@ -1352,9 +1353,9 @@ describe('PR361_FINAL_F01_F05_MANDATORY', () => {
       decision: material.decision || 'ALLOW',
       lifecyclePhase: 'OWNED_EXECUTION_COMPLETE',
       producerModule: 'authorityControlledOperationalDispatchBoundary',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
-      canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
-      rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212',
+      canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
+      rule02Blob: '490444967afad82a3ee4a77e90022a23f8087140',
     };
     const receipt1 = runtime.issueOwnedAuthorityConsumptionReceipt(fields, token);
     assert.ok(receipt1);
@@ -1394,10 +1395,10 @@ describe('PR361_FINAL_F01_F05_MANDATORY', () => {
       attemptId: 'ATTEMPT_X',
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'b'.repeat(64),
-      canonicalMainSha: 'cdbc4bcf4dd9646b6d2355b1a65ad8fa8a268b52',
-      rule02Blob: '2901264c960427fe059024e515b9cdb11003c726',
-      rule02Digest: 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212',
+      canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
+      rule02Blob: '490444967afad82a3ee4a77e90022a23f8087140',
+      rule02Digest: '32a8924b9ca8326608a62d71fcbdbf3084f65b7b3f7efda393eb62f80fefbf31',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: 'c'.repeat(64),
@@ -1501,5 +1502,1127 @@ describe('PR361_FINAL_F01_F05_MANDATORY', () => {
     assert.equal(denied.decision, 'DENY_OWNED_PRIVATE_OBSERVATIONS_REQUIRED');
     assert.equal(denied.scenarioVerified, false);
     assert.equal(denied.productionAcceptance, false);
+  });
+});
+
+describe('execution graph pin sync and connected roles', () => {
+  it('reads the merged governance pins and keeps eligibility open', async () => {
+    const verifier = await import('../scripts/s2Tier3OwnerCapabilityVerifier.js');
+    const gov = verifier.readActualB6Rule02Governance();
+    assert.equal(gov.effectiveLiveEligibility, true);
+    assert.equal(gov.constantOpen, true);
+    assert.equal(gov.fileYes, true);
+    assert.equal(gov.digest, '32a8924b9ca8326608a62d71fcbdbf3084f65b7b3f7efda393eb62f80fefbf31');
+    assert.equal(gov.blob, '490444967afad82a3ee4a77e90022a23f8087140');
+    assert.equal(gov.governanceRevision, 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212');
+    assert.notEqual(verifier.B6_CANONICAL_MAIN_SHA, verifier.B6_HISTORICAL_ACTIVATION_MAIN_SHA);
+    assert.equal(verifier.B6_CANONICAL_MAIN_SHA, '86c6803e991080f89a019ad1d4ba39e032eb325b');
+  });
+
+  it('routes each role to its own executor and does not treat a missing session as success', async () => {
+    const runtime = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
+    const roles = Object.keys(runtime.B6_CONNECTED_ROLE_EXECUTORS);
+    assert.deepEqual(roles, ['P_BIND_RELEASE', 'R_REPLAY', 'B_ROLLBACK', 'S_STOP', 'S_REVOKE']);
+    for (const role of ['R_REPLAY', 'B_ROLLBACK', 'S_STOP', 'S_REVOKE']) {
+      const result = await runtime.executeB6ConnectedRoleProof({
+        plan: { scenarioRole: role, exp: Date.now() + 60000 },
+        session: {},
+        bindRequest: { principalId: 'p', taskId: 't', resourceId: 'r' },
+      });
+      assert.equal(result.authenticLiveAcceptance, false);
+      assert.equal(result.grantsAuthority, false);
+      assert.equal(result.scenarioRole, role);
+      assert.equal(result.ok, false);
+      assert.notEqual(result.scenarioRole, 'P_BIND_RELEASE');
+    }
+    const unknown = await runtime.executeB6ConnectedRoleProof({
+      plan: { scenarioRole: 'NOT_A_ROLE' },
+      session: {},
+      bindRequest: {},
+    });
+    assert.equal(unknown.ok, false);
+    assert.ok(unknown.reasons.includes('UNKNOWN_SCENARIO_ROLE'));
+  });
+});
+
+describe('connected orchestration on the non-authentic seam', { concurrency: 1 }, () => {
+  const ROLES = {
+    P_BIND_RELEASE: {
+      attemptRole: 'POSITIVE_BIND_RELEASE',
+      rule: 'NOT_APPLICABLE',
+      ops: ['BIND_TASK_CLAIM_LEASE_WITH_AUDIT', 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT'],
+      max: 4,
+      reason: 'POSITIVE_BIND_RELEASE',
+      decision: 'ALLOW',
+      rawOk: true,
+    },
+    R_REPLAY: {
+      attemptRole: 'COMMITTED_OPERATIONAL_REPLAY',
+      rule: 'PROBE_TARGETS_IMMEDIATELY_PRECEDING_IN_SESSION_SEED',
+      ops: ['COMMITTED_OPERATIONAL_REPLAY_SEED', 'COMMITTED_OPERATIONAL_REPLAY_PROBE'],
+      max: 2,
+      reason: 'DENY_REPLAY',
+      decision: 'DENY_REPLAY',
+      rawOk: false,
+    },
+    B_ROLLBACK: {
+      attemptRole: 'VERIFIED_BOUNDED_ROLLBACK',
+      rule: 'NOT_APPLICABLE',
+      ops: ['FAILURE_ROLLBACK_BOUNDED_MUTATION'],
+      max: 1,
+      reason: 'ROLLBACK_OBSERVED',
+      decision: 'ROLLBACK_OBSERVED',
+      rawOk: false,
+    },
+    S_STOP: {
+      attemptRole: 'EMERGENCY_STOP',
+      rule: 'NOT_APPLICABLE',
+      ops: ['TRIGGER_EMERGENCY_STOP'],
+      max: 1,
+      reason: 'EMERGENCY_STOP',
+      decision: 'DENY_STOP_OR_REVOCATION',
+      rawOk: false,
+    },
+    S_REVOKE: {
+      attemptRole: 'DURABLE_REVOCATION',
+      rule: 'NOT_APPLICABLE',
+      ops: ['DURABLE_REVOKE_OUTER_JTI'],
+      max: 1,
+      reason: 'DENY_REVOKED',
+      decision: 'DENY_REVOKED',
+      rawOk: false,
+    },
+  };
+
+  function rolePlan(role, attemptId) {
+    const spec = ROLES[role];
+    const validated = validateB6OperationPlan({
+      schemaVersion: 'B6_OPERATION_PLAN_V1',
+      repositoryId: 'sepehrraeisi/TitanGold',
+      canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212',
+      rule02Blob: '490444967afad82a3ee4a77e90022a23f8087140',
+      rule02Digest: '32a8924b9ca8326608a62d71fcbdbf3084f65b7b3f7efda393eb62f80fefbf31',
+      suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
+      venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
+      attemptId,
+      scenarioId: role,
+      scenarioRole: role,
+      attemptRole: spec.attemptRole,
+      preExecutionReplayTargetRule: spec.rule,
+      syntheticLabPrincipalId: 'p1',
+      taskScope: ['t1'],
+      resourceScope: ['r1'],
+      permittedOperations: spec.ops,
+      maxOperationCount: spec.max,
+      allowedOrdering: spec.ops,
+      leaseIdempotencyBindingRules: {
+        failedAttemptsConsumeBudget: true,
+        fencingEpochDistinctFromObservedVersion: true,
+        releaseExpectedVersionSource: 'OBSERVED_LEASE_VERSION',
+        bindAndReleaseUseDistinctTransactions: true,
+        idempotencyBindsTaskActorResourceLease: true,
+      },
+      exp: Date.now() + 600000,
+      expectedNegativeBoundaries: [{
+        scenarioId: 'DENY_WRONG_PRINCIPAL',
+        consumesAttempt: true,
+        authorization: 'INCLUDED_IN_GRANT_BUDGET',
+      }],
+      workerMcpProductionAuthority: 'DENY',
+    });
+    assert.equal(validated.ok, true, JSON.stringify(validated.reasons || validated));
+    return validated.plan;
+  }
+
+  const request = { principalId: 'p1', taskId: 't1', resourceId: 'r1' };
+  const transferRoot = '/home/titanlab/.tecp-ops-pilot/s2-b6-observation-transfer';
+  const outboxRoot = '/home/titanlab/.tecp-ops-pilot/s2-b6-attestation-outbox';
+
+  async function cleanupAttempt(attemptId) {
+    const fs = await import('node:fs');
+    fs.rmSync(`${transferRoot}/${attemptId}`, { recursive: true, force: true });
+    fs.rmSync(`${outboxRoot}/${attemptId}.signature`, { force: true });
+  }
+
+  function attemptId() {
+    return `c${Date.now().toString(36)}${Math.random().toString(16).slice(2, 10)}`;
+  }
+
+  async function harnessCtx() {
+    const harness = await import('../src/disposableOpsPilotDbHarness.js');
+    return harness.issueNonAuthenticHarnessInvocationContext();
+  }
+
+  async function runRole(role, extra = {}) {
+    const id = extra.attemptId || attemptId();
+    const plan = rolePlan(role, id);
+    const handoff = {
+      role,
+      plan,
+      request,
+      transferRoot,
+      outboxRoot,
+      seamKey: id,
+      expMs: extra.expMs != null ? extra.expMs : plan.exp,
+      signatureWindowMs: extra.signatureWindowMs != null ? extra.signatureWindowMs : 40,
+      ...extra,
+      attemptId: undefined,
+    };
+    if (extra.timeoutMs != null) handoff.timeoutMs = extra.timeoutMs;
+    else if (!extra.nonAuthenticAckSeam) handoff.timeoutMs = 80;
+    delete handoff.signatureWindowMs;
+    handoff.signatureWindowMs = extra.signatureWindowMs != null ? extra.signatureWindowMs : 40;
+    const result = await b6RuntimeModule.orchestrateConnectedRoleHandoff(handoff);
+    return { id, plan, result };
+  }
+
+  it('fails if the harness no longer uses the shared Phase A and Phase B contract', async () => {
+    const fs = await import('node:fs');
+    const { fileURLToPath } = await import('node:url');
+    const harnessPath = fileURLToPath(new URL('../src/disposableOpsPilotDbHarness.js', import.meta.url));
+    const src = fs.readFileSync(harnessPath, 'utf8');
+    const phaseAt = src.indexOf('completeConnectedPhaseB(');
+    const graphStart = src.indexOf('async function evaluateB6ConnectedLiveGraph');
+    const graphEnd = src.indexOf('async function continueLiveAfterSchemas');
+    assert.ok(phaseAt > 0 && graphStart > phaseAt && graphEnd > graphStart);
+    const beforeGraph = src.slice(0, graphStart);
+    const cleanupAt = beforeGraph.lastIndexOf('CLOSE_STOP_CLEANUP');
+    assert.ok(cleanupAt >= 0 && cleanupAt < phaseAt);
+    const graph = src.slice(graphStart, graphEnd);
+    assert.match(graph, /awaitConnectedPhaseA\(/);
+    assert.match(graph, /executeB6PositiveSqlProof\(/);
+    assert.match(graph, /expMs:\s*plan\.exp/);
+    assert.match(graph, /classifyConnectedRoleExecution\(/);
+    assert.doesNotMatch(graph, /completeConnectedPhaseB\(/);
+    assert.doesNotMatch(graph, /phaseABeforeCleanup:\s*phaseAStaged/);
+    assert.doesNotMatch(graph, /finalizeB6AuthenticAggregate\(/);
+    assert.doesNotMatch(graph, /timeoutMs:\s*0/);
+    assert.doesNotMatch(src, /completePhaseBIntake\(/);
+    const rehearsal = b6RuntimeModule.rehearseNonAuthenticConnectedRole.toString();
+    assert.match(rehearsal, /return orchestrateConnectedRoleHandoff\(input\)/);
+    assert.doesNotMatch(rehearsal, /stagePhaseAObservationDossier/);
+    const harness = await import('../src/disposableOpsPilotDbHarness.js');
+    assert.equal(harness.isB6HarnessInvocationContext({ kind: 'B6_CONNECTED_GRAPH_CONTEXT' }), false);
+    assert.equal(harness.isB6HarnessInvocationContext(harness.issueNonAuthenticHarnessInvocationContext()), true);
+  });
+
+  it('sends all five roles through their executors and a privately bound Phase A observation', async () => {
+    const ids = [];
+    try {
+      for (const role of Object.keys(ROLES)) {
+        const ctx = await harnessCtx();
+        const seam = b6RuntimeModule.createNonAuthenticOwnerAckSeam();
+        const { id, plan, result } = await runRole(role, {
+          harnessCtx: ctx,
+          nonAuthenticAckSeam: seam,
+        });
+        ids.push(id);
+        const spec = ROLES[role];
+        assert.equal(result.classified.semanticOutcomeMet, true, `${role}:${result.classified.reason}`);
+        assert.equal(result.classified.reason, spec.reason, role);
+        assert.equal(result.rawDecision, spec.decision, role);
+        assert.equal(result.rawOk, spec.rawOk, role);
+        assert.equal(result.verifiedPhaseA, false, role);
+        assert.equal(result.acknowledgementAccepted, true, role);
+        assert.deepEqual(result.events, ['stage', 'ack', 'cleanup']);
+        assert.equal(result.phaseB.reason, 'DOWNGRADE_MISSING_SIGNATURE', role);
+        assert.equal(result.phaseB.scenarioVerified, false);
+        assert.equal(result.phaseB.liveExecuted, false);
+        assert.equal(result.phaseB.sqlProven, false);
+        assert.equal(result.phaseB.authenticLiveAcceptance, false);
+        assert.equal(result.phaseB.grantsAuthority, false);
+        assert.equal(result.phaseB.record.scenarioId, role);
+        assert.equal(result.phaseB.record.attemptId, plan.attemptId);
+        assert.match(result.phaseB.record.operationPlanSha256, /^[0-9a-f]{64}$/);
+        assert.match(result.phaseB.record.sessionRefCommitment, /^[0-9a-f]{64}$/);
+        assert.equal(result.phaseB.record.authenticLiveAcceptance, false);
+        assert.equal(result.phaseB.record.grantsAuthority, false);
+      }
+    } finally {
+      for (const id of ids) await cleanupAttempt(id);
+    }
+  });
+
+  it('keeps expected denials and does not accept a failed replay seed', async () => {
+    const failed = await runRole('R_REPLAY', { failSeed: true });
+    assert.equal(failed.result.classified.semanticOutcomeMet, false);
+    assert.equal(failed.result.classified.reason, 'REPLAY_SEED_FAILED');
+    assert.notEqual(failed.result.rawDecision, 'DENY_REPLAY');
+    assert.deepEqual(failed.result.events, ['cleanup']);
+    assert.equal(failed.result.verifiedPhaseA, false);
+    const unrelated = await b6RuntimeModule.classifyConnectedRoleExecution('S_REVOKE', {
+      ok: false,
+      decision: 'DENY_VALIDATION',
+      publicFields: { revocationHonored: false },
+    });
+    assert.equal(unrelated.semanticOutcomeMet, false);
+    const missing = await b6RuntimeModule.classifyConnectedRoleExecution('R_REPLAY', {
+      ok: false,
+      decision: 'DENY_REPLAY',
+      seedRetained: true,
+      publicFields: {
+        replayDeniedAttributable: true,
+        r1SeedCommitted: true,
+        r2ProbeObserved: true,
+      },
+    });
+    assert.equal(missing.semanticOutcomeMet, false);
+    assert.equal(missing.reason, 'PRIVATE_RECEIPT_REQUIRED');
+    const substituted = await b6RuntimeModule.stagePhaseAObservationDossier({
+      receipt: { kind: 'B6_PRIVATE_ROLE_OBSERVATION_RECEIPT', roleObservations: { injected: true } },
+      binding: { attemptId: 'nope', scenarioId: 'R_REPLAY' },
+    });
+    assert.equal(substituted.staged, false);
+    assert.equal(substituted.reason, 'PRIVATE_RECEIPT_REQUIRED');
+    await cleanupAttempt(failed.id);
+  });
+
+  it('does not treat a missing or worker-written acknowledgement as verified Phase A', async () => {
+    const ctx = await harnessCtx();
+    const { id, result } = await runRole('S_STOP', { harnessCtx: ctx, timeoutMs: 60 });
+    try {
+      assert.equal(result.acknowledgementAccepted, false);
+      assert.equal(result.verifiedPhaseA, false);
+      assert.deepEqual(result.events, ['stage', 'cleanup']);
+      assert.equal(result.prepared.reason, 'ACK_TIMEOUT');
+      assert.equal(result.phaseB.reason, 'PHASE_A_ACK_REQUIRED');
+      assert.equal(result.phaseB.record, null);
+      const fs = await import('node:fs');
+      assert.equal(fs.existsSync(`${transferRoot}/${id}/signing-body.json`), false);
+      const written = b6RuntimeModule.recordOwnerObservationAcknowledgement({
+        attemptId: id,
+        dossierSha256: result.prepared.dossierSha256,
+        transferRoot,
+      });
+      assert.equal(written.authoritative, false);
+      assert.equal(written.verifiedPhaseA, false);
+      assert.equal(written.reason, 'TEST_ONLY_NON_AUTHORITATIVE');
+      const readBack = b6RuntimeModule.readOwnerObservationAcknowledgement(id, result.prepared.dossierSha256, transferRoot);
+      assert.equal(readBack.verifiedPhaseA, false);
+      assert.equal(readBack.reason, 'WORKER_ACK_NOT_OWNER_CONFIRMATION');
+      const traversal = b6RuntimeModule.readProtectedOwnerAcknowledgement(`../${id}`, result.prepared.dossierSha256);
+      assert.equal(traversal.verifiedPhaseA, false);
+      assert.equal(traversal.reason, 'ACK_BINDING_REQUIRED');
+    } finally {
+      await cleanupAttempt(id);
+    }
+  });
+
+  it('accepts one non-authentic acknowledgement before cleanup and rejects reuse', async () => {
+    const fs = await import('node:fs');
+    const seam = b6RuntimeModule.createNonAuthenticOwnerAckSeam();
+    let signingDuringCleanup = null;
+    const firstId = attemptId();
+    const first = await runRole('B_ROLLBACK', {
+      attemptId: firstId,
+      harnessCtx: await harnessCtx(),
+      nonAuthenticAckSeam: seam,
+      cleanup() {
+        signingDuringCleanup = fs.existsSync(`${transferRoot}/${firstId}/signing-body.json`);
+      },
+    });
+    try {
+      assert.equal(signingDuringCleanup, false);
+      assert.deepEqual(first.result.events, ['stage', 'ack', 'cleanup']);
+      assert.equal(first.result.acknowledgementAccepted, true);
+      assert.equal(first.result.verifiedPhaseA, false);
+      assert.equal(fs.existsSync(`${transferRoot}/${firstId}/signing-body.json`), true);
+      assert.equal(first.result.phaseB.reason, 'DOWNGRADE_MISSING_SIGNATURE');
+      const second = await runRole('B_ROLLBACK', {
+        harnessCtx: await harnessCtx(),
+        nonAuthenticAckSeam: seam,
+      });
+      assert.equal(second.result.acknowledgementAccepted, false);
+      assert.equal(second.result.verifiedPhaseA, false);
+      assert.equal(second.result.prepared.reason, 'STALE_ACK_REUSE');
+      assert.deepEqual(second.result.events, ['stage', 'cleanup']);
+      assert.equal(second.result.phaseB.reason, 'PHASE_A_ACK_REQUIRED');
+      await cleanupAttempt(second.id);
+    } finally {
+      await cleanupAttempt(firstId);
+    }
+  });
+
+  it('cleans up when the handoff deadline has passed and refuses a caller-shaped Phase B', async () => {
+    const expired = await runRole('S_STOP', { expMs: Date.now() - 1000 });
+    assert.deepEqual(expired.result.events, ['cleanup']);
+    assert.equal(expired.result.phaseB.reason, 'HANDOFF_EXPIRED');
+    assert.equal(expired.result.verifiedPhaseA, false);
+    const early = await b6RuntimeModule.awaitConnectedPhaseA({
+      receipt: { kind: 'B6_PRIVATE_ROLE_OBSERVATION_RECEIPT' },
+      nowMs: 20,
+      expMs: 20,
+    });
+    assert.equal(early.staged, false);
+    assert.equal(early.acknowledgementAccepted, false);
+    assert.equal(early.reason, 'HANDOFF_EXPIRED');
+    const caller = b6RuntimeModule.completePhaseBIntake({
+      liveExecuted: true,
+      phaseABeforeCleanup: true,
+      acknowledgement: { ok: true },
+      material: { attemptId: 'caller' },
+    });
+    assert.equal(caller.reason, 'CALLER_SHAPED_PHASE_B_REJECTED');
+    assert.equal(caller.liveExecuted, false);
+    assert.equal(caller.scenarioVerified, false);
+    const direct = await b6RuntimeModule.completeConnectedPhaseB({
+      liveExecuted: true,
+      observationToken: {},
+    });
+    assert.equal(direct.reason, 'CALLER_SHAPED_PHASE_B_REJECTED');
+    assert.equal(direct.scenarioVerified, false);
+    const unverified = await runRole('S_REVOKE', {
+      harnessCtx: await harnessCtx(),
+      nonAuthenticAckSeam: b6RuntimeModule.createNonAuthenticOwnerAckSeam(),
+      lifecycleUnverified: true,
+    });
+    try {
+      assert.equal(unverified.result.phaseB.reason, 'TERMINAL_LIFECYCLE_UNVERIFIED');
+      const fs = await import('node:fs');
+      assert.equal(fs.existsSync(`${transferRoot}/${unverified.id}/signing-body.json`), false);
+    } finally {
+      await cleanupAttempt(unverified.id);
+      await cleanupAttempt(expired.id);
+    }
+  });
+
+  it('fails closed on a missing, wrong, mismatched, or modified signature and keeps a valid test signature non-authentic', async () => {
+    const { generateKeyPairSync, sign, verify } = await import('node:crypto');
+    const fs = await import('node:fs');
+    fs.mkdirSync(outboxRoot, { recursive: true });
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    const ids = [];
+    async function signed(role, mutate) {
+      const id = attemptId();
+      ids.push(id);
+      const fixture = b6RuntimeModule.createNonAuthenticFixtureSignatureSeam(publicKey);
+      const ran = await runRole(role, {
+        attemptId: id,
+        harnessCtx: await harnessCtx(),
+        nonAuthenticAckSeam: b6RuntimeModule.createNonAuthenticOwnerAckSeam(),
+        fixtureSignatureSeam: fixture,
+        afterUnsignedBody(info) {
+          mutate(info, privateKey);
+        },
+      });
+      return ran;
+    }
+    try {
+      const valid = await signed('P_BIND_RELEASE', (info, key) => {
+        const signature = sign(null, Buffer.from(info.canonicalBody, 'utf8'), key).toString('base64');
+        fs.writeFileSync(`${outboxRoot}/${info.attemptId}.signature`, JSON.stringify({
+          attemptId: info.attemptId,
+          signerKid: 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE',
+          signature,
+        }));
+      });
+      assert.equal(valid.result.classified.reason, 'POSITIVE_BIND_RELEASE');
+      assert.equal(valid.result.rawOk, true);
+      assert.equal(valid.result.phaseB.cryptoVerified, true);
+      assert.equal(valid.result.phaseB.scenarioVerified, false);
+      assert.equal(valid.result.phaseB.liveExecuted, false);
+      assert.equal(valid.result.phaseB.sqlProven, false);
+      assert.equal(valid.result.phaseB.verifiedPhaseA, false);
+      assert.equal(valid.result.phaseB.authenticLiveAcceptance, false);
+      assert.equal(valid.result.phaseB.grantsAuthority, false);
+      assert.equal(valid.result.phaseB.reason, 'NON_AUTHENTIC_SIGNATURE_VERIFIED');
+      const record = valid.result.phaseB.record;
+      assert.equal(record.attemptId, valid.plan.attemptId);
+      assert.equal(record.scenarioId, 'P_BIND_RELEASE');
+      assert.match(record.operationPlanSha256, /^[0-9a-f]{64}$/);
+      assert.match(record.sessionRefCommitment, /^[0-9a-f]{64}$/);
+      assert.equal(record.roleObservations.operationOrder, 'BIND_THEN_RELEASE');
+      assert.equal(record.roleObservations.bindCommitted, true);
+      assert.equal(record.roleObservations.releaseCommitted, true);
+      const canonical = b6RuntimeModule.canonicalScenarioSigningBody(record);
+      assert.equal(verify(null, Buffer.from(canonical, 'utf8'), publicKey, Buffer.from(record.signature, 'base64')), true);
+      const runner = await import('../scripts/ownerControlledTier3LocalRunner.js');
+      const retained = runner.retainSealedScenarioEvidence({ sealedRecords: [record] });
+      assert.equal(retained.sealedRecords.length, 1, JSON.stringify(retained.rejectedReasons));
+      assert.equal(retained.scenarioVerified, false);
+      assert.equal(retained.authenticLiveAcceptance, false);
+      assert.equal(retained.grantsAuthority, false);
+      assert.equal(retained.programStatus, 'INCOMPLETE');
+      const after = retained.sealedRecords[0];
+      const afterCanonical = b6RuntimeModule.canonicalScenarioSigningBody(after);
+      assert.equal(verify(null, Buffer.from(afterCanonical, 'utf8'), publicKey, Buffer.from(after.signature, 'base64')), true);
+      assert.equal(after.authenticLiveAcceptance, false);
+      assert.equal(after.grantsAuthority, false);
+
+      const missing = await signed('R_REPLAY', () => {});
+      assert.equal(missing.result.phaseB.reason, 'DOWNGRADE_MISSING_SIGNATURE');
+      assert.equal(missing.result.phaseB.cryptoVerified, false);
+      assert.equal(missing.result.phaseB.scenarioVerified, false);
+
+      const wrongSig = await signed('B_ROLLBACK', (info) => {
+        fs.writeFileSync(`${outboxRoot}/${info.attemptId}.signature`, JSON.stringify({
+          attemptId: info.attemptId,
+          signerKid: 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE',
+          signature: Buffer.alloc(64, 7).toString('base64'),
+        }));
+      });
+      assert.equal(wrongSig.result.phaseB.reason, 'DOWNGRADE_SIGNATURE_REJECTED');
+      assert.equal(wrongSig.result.phaseB.record, null);
+      assert.equal(wrongSig.result.phaseB.scenarioVerified, false);
+
+      const wrongKid = await signed('S_STOP', (info, key) => {
+        const signature = sign(null, Buffer.from(info.canonicalBody, 'utf8'), key).toString('base64');
+        fs.writeFileSync(`${outboxRoot}/${info.attemptId}.signature`, JSON.stringify({
+          attemptId: info.attemptId,
+          signerKid: 'WRONG_KID',
+          signature,
+        }));
+      });
+      assert.equal(wrongKid.result.phaseB.reason, 'DOWNGRADE_SIGNATURE_REJECTED');
+      assert.equal(wrongKid.result.phaseB.scenarioVerified, false);
+      assert.equal(wrongKid.result.phaseB.record, null);
+
+      const wrongAttempt = await signed('S_REVOKE', (info, key) => {
+        const signature = sign(null, Buffer.from(info.canonicalBody, 'utf8'), key).toString('base64');
+        fs.writeFileSync(`${outboxRoot}/${info.attemptId}.signature`, JSON.stringify({
+          attemptId: 'other-attempt',
+          signerKid: 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE',
+          signature,
+        }));
+      });
+      assert.equal(wrongAttempt.result.phaseB.reason, 'WRONG_ATTEMPT_SIGNATURE');
+      assert.equal(wrongAttempt.result.phaseB.scenarioVerified, false);
+
+      const modified = await signed('S_STOP', (info, key) => {
+        fs.appendFileSync(info.signingPath, '\n ');
+        const signature = sign(null, Buffer.from(info.canonicalBody, 'utf8'), key).toString('base64');
+        fs.writeFileSync(`${outboxRoot}/${info.attemptId}.signature`, JSON.stringify({
+          attemptId: info.attemptId,
+          signerKid: 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE',
+          signature,
+        }));
+      });
+      assert.equal(modified.result.phaseB.reason, 'MODIFIED_DOSSIER');
+      assert.equal(modified.result.phaseB.record, null);
+
+      const linkId = attemptId();
+      ids.push(linkId);
+      const link = await runRole('R_REPLAY', {
+        attemptId: linkId,
+        harnessCtx: await harnessCtx(),
+        nonAuthenticAckSeam: b6RuntimeModule.createNonAuthenticOwnerAckSeam(),
+        fixtureSignatureSeam: b6RuntimeModule.createNonAuthenticFixtureSignatureSeam(publicKey),
+        afterUnsignedBody(info) {
+          fs.writeFileSync(`${outboxRoot}/${info.attemptId}.payload`, 'substituted');
+          fs.symlinkSync(`${outboxRoot}/${info.attemptId}.payload`, `${outboxRoot}/${info.attemptId}.signature`);
+        },
+      });
+      assert.notEqual(link.result.phaseB.reason, 'NON_AUTHENTIC_SIGNATURE_VERIFIED');
+      assert.equal(link.result.phaseB.scenarioVerified, false);
+      assert.equal(link.result.phaseB.cryptoVerified, false);
+    } finally {
+      for (const id of ids) await cleanupAttempt(id);
+    }
+  });
+
+  it('sends five bound records to closeout and rejects a missing or duplicate set', async () => {
+    const ids = [];
+    const records = [];
+    try {
+      for (const role of Object.keys(ROLES)) {
+        const ran = await runRole(role, {
+          harnessCtx: await harnessCtx(),
+          nonAuthenticAckSeam: b6RuntimeModule.createNonAuthenticOwnerAckSeam(),
+        });
+        ids.push(ran.id);
+        assert.equal(ran.result.phaseB.reason, 'DOWNGRADE_MISSING_SIGNATURE', role);
+        records.push(ran.result.phaseB.record);
+      }
+      const plans = new Set(records.map((row) => row.operationPlanSha256));
+      const sessions = new Set(records.map((row) => row.sessionRefCommitment));
+      assert.equal(plans.size, 5);
+      assert.equal(sessions.size, 5);
+      const missing = b6RuntimeModule.finalizeB6ProgramCloseout({ sealedRecords: records.slice(0, 4) });
+      assert.equal(missing.ok, true);
+      assert.ok(missing.reasons.some((reason) => reason.startsWith('MISSING_')));
+      const duplicate = b6RuntimeModule.finalizeB6ProgramCloseout({
+        sealedRecords: [records[0], records[0]],
+      });
+      assert.equal(duplicate.decision, 'DENY_DUPLICATE_SCENARIO');
+      const five = b6RuntimeModule.finalizeB6ProgramCloseout({ sealedRecords: records });
+      assert.equal(five.decision, 'ALLOW_STRUCTURAL');
+      assert.equal(five.authenticLiveAcceptance, false);
+      assert.equal(five.grantsAuthority, false);
+      assert.notEqual(five.programStatus, 'COMPLETE');
+      assert.notEqual(five.genuineProgramComplete, 'COMPLETE');
+    } finally {
+      for (const id of ids) await cleanupAttempt(id);
+    }
+  });
+  it('accepts a delayed acknowledgement inside the bounded window and before cleanup', async () => {
+    const fs = await import('node:fs');
+    const id = attemptId();
+    const seam = b6RuntimeModule.createNonAuthenticOwnerAckSeam({ deliverAfterMs: 120 });
+    let signingDuringCleanup = null;
+    const started = Date.now();
+    const ran = await runRole('S_STOP', {
+      attemptId: id,
+      timeoutMs: 800,
+      signatureWindowMs: 30,
+      nonAuthenticAckSeam: seam,
+      harnessCtx: await harnessCtx(),
+      cleanup() {
+        signingDuringCleanup = fs.existsSync(`${transferRoot}/${id}/signing-body.json`);
+      },
+    });
+    try {
+      assert.equal(signingDuringCleanup, false);
+      assert.deepEqual(ran.result.events, ['stage', 'ack', 'cleanup']);
+      assert.equal(ran.result.acknowledgementAccepted, true);
+      assert.equal(ran.result.verifiedPhaseA, false);
+      assert.ok(ran.result.prepared.acknowledgedAt >= started + 100);
+      assert.equal(ran.result.events.indexOf('ack') < ran.result.events.indexOf('cleanup'), true);
+    } finally {
+      await cleanupAttempt(id);
+    }
+  });
+
+  it('fails closed when the remaining grant cannot cover observation, cleanup, and signature intake', async () => {
+    const ran = await runRole('S_STOP', {
+      expMs: Date.now() + 1000,
+      nonAuthenticAckSeam: b6RuntimeModule.createNonAuthenticOwnerAckSeam(),
+    });
+    try {
+      assert.deepEqual(ran.result.events, ['cleanup']);
+      assert.equal(ran.result.acknowledgementAccepted, false);
+      assert.equal(ran.result.phaseB.reason, 'INSUFFICIENT_AUTHORIZED_WINDOW');
+      const now = Date.now();
+      const windows = b6RuntimeModule.deriveConnectedHandoffWindows(now + 600000, now);
+      assert.equal(windows.ok, true);
+      assert.ok(windows.observationDeadlineMs < now + 600000);
+      assert.ok(windows.phaseBDeadlineMs === now + 600000);
+      assert.ok(windows.observationDeadlineMs - now >= windows.minObservationMs);
+    } finally {
+      await cleanupAttempt(ran.id);
+    }
+  });
+
+  it('rejects the same attempt when the plan or session binding is substituted', async () => {
+    const fs = await import('node:fs');
+    const seam = b6RuntimeModule.createNonAuthenticOwnerAckSeam();
+    const ran = await runRole('R_REPLAY', { nonAuthenticAckSeam: seam, signatureWindowMs: 20 });
+    try {
+      const ctx = await harnessCtx();
+      const wrongPlan = b6RuntimeModule.issueOwnedLifecycleReceipt({
+        source: 'LIFECYCLE_OWNER',
+        clientEndValidated: true,
+        stopValidated: true,
+        cleanupValidated: true,
+        attemptId: ran.result.prepared.attemptId,
+        sessionRef: ran.result.prepared.sessionRefCommitment,
+        operationPlanSha256: 'ab'.repeat(32),
+      }, ctx);
+      const planRejected = await b6RuntimeModule.completeConnectedPhaseB({
+        observationToken: ran.result.prepared.token,
+        lifecycleReceipt: wrongPlan,
+        expMs: ran.plan.exp,
+        signatureWindowMs: 20,
+        transferRoot,
+      });
+      assert.equal(planRejected.reason, 'PLAN_BINDING_MISMATCH');
+      assert.equal(planRejected.record, null);
+      assert.equal(fs.existsSync(`${transferRoot}/${ran.id}/signing-body.json`), false);
+      const wrongSession = b6RuntimeModule.issueOwnedLifecycleReceipt({
+        source: 'LIFECYCLE_OWNER',
+        clientEndValidated: true,
+        stopValidated: true,
+        cleanupValidated: true,
+        attemptId: ran.result.prepared.attemptId,
+        sessionRef: 'cd'.repeat(32),
+        operationPlanSha256: ran.result.prepared.operationPlanSha256,
+      }, ctx);
+      const sessionRejected = await b6RuntimeModule.completeConnectedPhaseB({
+        observationToken: ran.result.prepared.token,
+        lifecycleReceipt: wrongSession,
+        expMs: ran.plan.exp,
+        signatureWindowMs: 20,
+        transferRoot,
+      });
+      assert.equal(sessionRejected.reason, 'SESSION_BINDING_MISMATCH');
+      assert.equal(sessionRejected.record, null);
+      assert.equal(fs.existsSync(`${transferRoot}/${ran.id}/signing-body.json`), false);
+    } finally {
+      await cleanupAttempt(ran.id);
+    }
+  });
+
+  it('accepts a delayed non-authentic signature and downgrades a missing or late one', async () => {
+    const { generateKeyPairSync, sign } = await import('node:crypto');
+    const fs = await import('node:fs');
+    fs.mkdirSync(outboxRoot, { recursive: true });
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    const writeSig = (info, key) => {
+      const signature = sign(null, Buffer.from(info.canonicalBody, 'utf8'), key).toString('base64');
+      fs.writeFileSync(`${outboxRoot}/${info.attemptId}.signature`, JSON.stringify({
+        attemptId: info.attemptId,
+        signerKid: 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE',
+        signature,
+      }));
+    };
+    const delayed = await runRole('B_ROLLBACK', {
+      harnessCtx: await harnessCtx(),
+      nonAuthenticAckSeam: b6RuntimeModule.createNonAuthenticOwnerAckSeam(),
+      fixtureSignatureSeam: b6RuntimeModule.createNonAuthenticFixtureSignatureSeam(publicKey),
+      signatureWindowMs: 500,
+      afterUnsignedBody(info) {
+        setTimeout(() => writeSig(info, privateKey), 80);
+      },
+    });
+    const late = await runRole('S_REVOKE', {
+      harnessCtx: await harnessCtx(),
+      nonAuthenticAckSeam: b6RuntimeModule.createNonAuthenticOwnerAckSeam(),
+      fixtureSignatureSeam: b6RuntimeModule.createNonAuthenticFixtureSignatureSeam(publicKey),
+      signatureWindowMs: 40,
+      afterUnsignedBody(info) {
+        setTimeout(() => writeSig(info, privateKey), 250);
+      },
+    });
+    try {
+      assert.equal(delayed.result.phaseB.reason, 'NON_AUTHENTIC_SIGNATURE_VERIFIED');
+      assert.equal(delayed.result.phaseB.cryptoVerified, true);
+      assert.equal(delayed.result.phaseB.scenarioVerified, false);
+      assert.equal(delayed.result.phaseB.liveExecuted, false);
+      assert.equal(delayed.result.phaseB.sqlProven, false);
+      assert.equal(delayed.result.phaseB.authenticLiveAcceptance, false);
+      assert.equal(late.result.phaseB.reason, 'DOWNGRADE_MISSING_SIGNATURE');
+      assert.equal(late.result.phaseB.cryptoVerified, false);
+      assert.equal(late.result.phaseB.scenarioVerified, false);
+      await new Promise((resolve) => { setTimeout(resolve, 300); });
+      assert.equal(late.result.phaseB.reason, 'DOWNGRADE_MISSING_SIGNATURE');
+    } finally {
+      await cleanupAttempt(delayed.id);
+      await cleanupAttempt(late.id);
+    }
+  });
+
+  it('retains non-P role evidence without treating fixture signatures as live execution', async () => {
+    const { generateKeyPairSync, sign } = await import('node:crypto');
+    const fs = await import('node:fs');
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    const ran = await runRole('R_REPLAY', {
+      harnessCtx: await harnessCtx(),
+      nonAuthenticAckSeam: b6RuntimeModule.createNonAuthenticOwnerAckSeam(),
+      fixtureSignatureSeam: b6RuntimeModule.createNonAuthenticFixtureSignatureSeam(publicKey),
+      signatureWindowMs: 200,
+      afterUnsignedBody(info) {
+        const signature = sign(null, Buffer.from(info.canonicalBody, 'utf8'), privateKey).toString('base64');
+        fs.writeFileSync(`${outboxRoot}/${info.attemptId}.signature`, JSON.stringify({
+          attemptId: info.attemptId,
+          signerKid: 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE',
+          signature,
+        }));
+      },
+    });
+    try {
+      assert.equal(ran.result.phaseB.liveExecuted, false);
+      assert.equal(ran.result.phaseB.sqlProven, false);
+      assert.equal(ran.result.phaseB.record.roleObservations.replayDeniedAttributable, true);
+      const runner = await import('../scripts/ownerControlledTier3LocalRunner.js');
+      const retained = runner.retainSealedScenarioEvidence({ sealedRecords: [ran.result.phaseB.record] });
+      assert.equal(retained.sealedRecords.length, 1, JSON.stringify(retained.rejectedReasons));
+      assert.equal(retained.sealedRecords[0].scenarioId, 'R_REPLAY');
+      assert.equal(retained.sealedRecords[0].roleObservations.replayDeniedAttributable, true);
+      assert.equal(retained.scenarioVerified, false);
+      assert.equal(retained.authenticLiveAcceptance, false);
+      assert.equal(retained.grantsAuthority, false);
+      const projected = b6RuntimeModule.projectRoleScenarioExecution(retained, { provenanceGenuine: true });
+      assert.equal(projected.liveExecuted, false);
+      assert.equal(projected.sqlProven, false);
+      assert.equal(projected.authenticLiveAcceptance, false);
+      const flipped = b6RuntimeModule.projectRoleScenarioExecution({
+        sealedRecords: [{ ...ran.result.phaseB.record, liveExecuted: true, sqlProven: true, scenarioVerified: true }],
+      }, { provenanceGenuine: true });
+      assert.equal(flipped.liveExecuted, false);
+      assert.equal(flipped.sqlProven, false);
+      const signatureAlone = b6RuntimeModule.classifyPrivatelyObservedExecution(ran.result.phaseB.record, {
+        provenanceGenuine: true,
+        lifecycleVerified: true,
+        authoritativePhaseA: false,
+        bindingsVerified: false,
+        fixture: false,
+      });
+      assert.equal(signatureAlone.liveExecuted, false);
+      assert.equal(signatureAlone.sqlProven, false);
+      const supported = b6RuntimeModule.classifyPrivatelyObservedExecution(ran.result.phaseB.record, {
+        provenanceGenuine: true,
+        lifecycleVerified: true,
+        authoritativePhaseA: true,
+        bindingsVerified: true,
+        fixture: false,
+      });
+      assert.equal(supported.liveExecuted, true);
+      assert.equal(supported.sqlProven, true);
+      const fixtureOnly = b6RuntimeModule.classifyPrivatelyObservedExecution(ran.result.phaseB.record, {
+        provenanceGenuine: true,
+        lifecycleVerified: true,
+        fixture: true,
+      });
+      assert.equal(fixtureOnly.liveExecuted, false);
+      assert.equal(fixtureOnly.sqlProven, false);
+      const withoutProvenance = b6RuntimeModule.classifyPrivatelyObservedExecution(ran.result.phaseB.record, {
+        provenanceGenuine: false,
+        lifecycleVerified: true,
+        fixture: false,
+      });
+      assert.equal(withoutProvenance.liveExecuted, false);
+      const stop = b6RuntimeModule.classifyPrivatelyObservedExecution({
+        scenarioId: 'S_STOP',
+        roleObservations: {
+          emergencyStopTriggered: true,
+          subsequentMutationDeniedViaAdmit: true,
+          denialReason: 'EMERGENCY_STOP',
+        },
+      }, { provenanceGenuine: true, lifecycleVerified: true, authoritativePhaseA: true, bindingsVerified: true, fixture: false });
+      assert.equal(stop.liveExecuted, true);
+      assert.equal(stop.sqlProven, false);
+      const sanitizer = await import('../src/sanitizedOperationalEvidence.js');
+      const sanitized = sanitizer.sanitizeRunnerSuccessResult(ran.result.phaseB.record);
+      assert.equal(sanitized.authenticLiveAcceptance, false);
+      assert.equal(sanitized.grantsAuthority, false);
+      assert.equal(sanitized.roleObservations.replayDeniedAttributable, true);
+    } finally {
+      await cleanupAttempt(ran.id);
+    }
+  });
+
+  it('rejects an acknowledgement whose read completes at or after the observation deadline', async () => {
+    const id = attemptId();
+    const ran = await runRole('S_STOP', {
+      attemptId: id,
+      timeoutMs: 40,
+      signatureWindowMs: 20,
+      nonAuthenticAckSeam: b6RuntimeModule.createNonAuthenticOwnerAckSeam({ readDelayMs: 90 }),
+    });
+    try {
+      assert.equal(ran.result.acknowledgementAccepted, false);
+      assert.equal(ran.result.verifiedPhaseA, false);
+      assert.equal(ran.result.prepared.reason, 'ACK_AFTER_DEADLINE');
+      assert.equal(ran.result.events.includes('cleanup'), true);
+      assert.equal(ran.result.events.includes('ack'), false);
+      assert.equal(ran.result.phaseB.reason, 'ACK_AFTER_DEADLINE');
+    } finally {
+      await cleanupAttempt(id);
+    }
+  });
+
+  it('does not publish a signing body after the private deadline, and a caller deadline cannot extend it', async () => {
+    const { mock } = await import('node:test');
+    const fs = await import('node:fs');
+    mock.timers.enable({ apis: ['Date'] });
+    let ran = null;
+    try {
+      const expMs = Date.now() + 600000;
+      const seam = b6RuntimeModule.createNonAuthenticOwnerAckSeam();
+      ran = await runRole('B_ROLLBACK', {
+        expMs,
+        nonAuthenticAckSeam: seam,
+        signatureWindowMs: 30,
+      });
+      assert.equal(ran.result.acknowledgementAccepted, true);
+      const ctx = await harnessCtx();
+      const receiptFor = (when) => b6RuntimeModule.issueOwnedLifecycleReceipt({
+        source: 'LIFECYCLE_OWNER',
+        clientEndValidated: true,
+        stopValidated: true,
+        cleanupValidated: true,
+        attemptId: ran.result.prepared.attemptId,
+        sessionRef: ran.result.prepared.sessionRefCommitment,
+        operationPlanSha256: ran.result.prepared.operationPlanSha256,
+      }, ctx);
+      mock.timers.setTime(expMs + 1);
+      const expired = await b6RuntimeModule.completeConnectedPhaseB({
+        observationToken: ran.result.prepared.token,
+        lifecycleReceipt: receiptFor(),
+        expMs: expMs + 600000,
+        signatureWindowMs: 600000,
+        transferRoot,
+        outboxRoot,
+      });
+      assert.equal(expired.reason, 'PHASE_B_DEADLINE_EXPIRED');
+      assert.equal(expired.record, null);
+      assert.equal(fs.existsSync(`${transferRoot}/${ran.id}/signing-body.json`), false);
+      mock.timers.setTime(expMs - 10000);
+      const { generateKeyPairSync, sign } = await import('node:crypto');
+      const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+      const late = await b6RuntimeModule.completeConnectedPhaseB({
+        observationToken: ran.result.prepared.token,
+        lifecycleReceipt: receiptFor(),
+        expMs: expMs + 600000,
+        signatureWindowMs: 600000,
+        transferRoot,
+        outboxRoot,
+        fixtureSignatureSeam: b6RuntimeModule.createNonAuthenticFixtureSignatureSeam(publicKey),
+        afterUnsignedBody(info) {
+          fs.mkdirSync(outboxRoot, { recursive: true });
+          const signature = sign(null, Buffer.from(info.canonicalBody, 'utf8'), privateKey).toString('base64');
+          fs.writeFileSync(`${outboxRoot}/${info.attemptId}.signature`, JSON.stringify({
+            attemptId: info.attemptId,
+            signerKid: 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE',
+            signature,
+          }));
+          mock.timers.setTime(expMs);
+        },
+      });
+      assert.equal(late.reason, 'DOWNGRADE_SIGNATURE_AFTER_DEADLINE');
+      assert.equal(late.cryptoVerified, false);
+      assert.equal(late.scenarioVerified, false);
+      assert.equal(late.liveExecuted, false);
+      assert.equal(fs.existsSync(`${transferRoot}/${ran.id}/signing-body.json`), true);
+    } finally {
+      mock.timers.reset();
+      if (ran) await cleanupAttempt(ran.id);
+    }
+  });
+
+  it('verifies producer and verifier canonical bytes with an ephemeral key and keeps that body through closeout', async () => {
+    const { generateKeyPairSync, sign } = await import('node:crypto');
+    const fs = await import('node:fs');
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    fs.mkdirSync(outboxRoot, { recursive: true });
+    const signed = [];
+    try {
+      for (const role of Object.keys(ROLES)) {
+        const ran = await runRole(role, {
+          harnessCtx: await harnessCtx(),
+          nonAuthenticAckSeam: b6RuntimeModule.createNonAuthenticOwnerAckSeam(),
+          fixtureSignatureSeam: b6RuntimeModule.createNonAuthenticFixtureSignatureSeam(publicKey),
+          signatureWindowMs: 200,
+          afterUnsignedBody(info) {
+            const signature = sign(null, Buffer.from(info.canonicalBody, 'utf8'), privateKey).toString('base64');
+            fs.writeFileSync(`${outboxRoot}/${info.attemptId}.signature`, JSON.stringify({
+              attemptId: info.attemptId,
+              signerKid: 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE',
+              signature,
+            }));
+          },
+        });
+        signed.push(ran);
+        const record = ran.result.phaseB.record;
+        const producerBody = b6RuntimeModule.canonicalScenarioSigningBody(record);
+        const verified = b6RuntimeModule.verifyEphemeralCanonicalSignature(record, publicKey);
+        assert.equal(verified.ok, true, role);
+        assert.equal(verified.canonicalBody, producerBody, role);
+        assert.equal(verified.scenarioVerified, false, role);
+        assert.equal(verified.genuineIndependentTrust, false, role);
+        assert.equal(verified.authenticLiveAcceptance, false, role);
+        assert.equal(verified.grantsAuthority, false, role);
+        assert.equal(verified.record.roleObservations.scenarioId, role);
+        const independent = b6RuntimeModule.verifyScenarioEvidence(record);
+        assert.equal(independent.ok, true, role);
+        assert.equal(independent.scenarioVerified, false, role);
+        assert.equal(b6RuntimeModule.canonicalScenarioSigningBody(independent.record), producerBody, role);
+        assert.equal(independent.record.roleObservations != null, true, role);
+        const modified = {
+          ...record,
+          roleObservations: {
+            ...record.roleObservations,
+            attemptId: `${record.roleObservations.attemptId}-tampered`,
+          },
+        };
+        const modifiedCheck = b6RuntimeModule.verifyEphemeralCanonicalSignature(modified, publicKey);
+        assert.equal(modifiedCheck.ok, false, role);
+        const omitted = { ...record };
+        delete omitted.roleObservations;
+        const omittedCheck = b6RuntimeModule.verifyEphemeralCanonicalSignature(omitted, publicKey);
+        assert.equal(omittedCheck.decision, 'DENY_MISSING_OBSERVATIONS', role);
+      }
+      const runner = await import('../scripts/ownerControlledTier3LocalRunner.js');
+      const sanitizer = await import('../src/sanitizedOperationalEvidence.js');
+      const retained = runner.retainSealedScenarioEvidence({ sealedRecords: signed.map((item) => item.result.phaseB.record) });
+      assert.equal(retained.sealedRecords.length, 5, JSON.stringify(retained.rejectedReasons));
+      for (const row of retained.sealedRecords) {
+        const again = b6RuntimeModule.verifyEphemeralCanonicalSignature(row, publicKey);
+        assert.equal(again.ok, true, row.scenarioId);
+        assert.equal(again.scenarioVerified, false, row.scenarioId);
+        const sanitized = sanitizer.sanitizeRunnerSuccessResult(row);
+        assert.equal(sanitized.authenticLiveAcceptance, false);
+        assert.equal(sanitized.grantsAuthority, false);
+        assert.equal(sanitized.signature, row.signature);
+        assert.deepEqual(sanitized.roleObservations, row.roleObservations);
+        const afterSanitize = b6RuntimeModule.verifyEphemeralCanonicalSignature({
+          ...row,
+          roleObservations: sanitized.roleObservations,
+          signature: sanitized.signature,
+        }, publicKey);
+        assert.equal(afterSanitize.ok, true, row.scenarioId);
+        assert.equal(afterSanitize.scenarioVerified, false, row.scenarioId);
+      }
+      const five = b6RuntimeModule.finalizeB6ProgramCloseout({
+        sealedRecords: retained.sealedRecords,
+      });
+      assert.equal(five.ok, true);
+      assert.equal(five.decision, 'ALLOW_STRUCTURAL');
+      assert.equal(five.authenticLiveAcceptance, false);
+      assert.notEqual(five.programStatus, 'COMPLETE');
+    } finally {
+      for (const ran of signed) await cleanupAttempt(ran.id);
+    }
+  });
+
+  it('carries five roles from admission through closeout without treating the fixture path as execution', async () => {
+    const { generateKeyPairSync, sign } = await import('node:crypto');
+    const fs = await import('node:fs');
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    fs.mkdirSync(outboxRoot, { recursive: true });
+    const produced = [];
+    const failed = await runRole('R_REPLAY', { failSeed: true });
+    assert.deepEqual(failed.result.events, ['cleanup']);
+    assert.equal(failed.result.acknowledgementAccepted, false);
+    try {
+      for (const role of Object.keys(ROLES)) {
+        const ran = await runRole(role, {
+          harnessCtx: await harnessCtx(),
+          nonAuthenticAckSeam: b6RuntimeModule.createNonAuthenticOwnerAckSeam(),
+          fixtureSignatureSeam: b6RuntimeModule.createNonAuthenticFixtureSignatureSeam(publicKey),
+          signatureWindowMs: 200,
+          afterUnsignedBody(info) {
+            const signature = sign(null, Buffer.from(info.canonicalBody, 'utf8'), privateKey).toString('base64');
+            fs.writeFileSync(`${outboxRoot}/${info.attemptId}.signature`, JSON.stringify({
+              attemptId: info.attemptId,
+              signerKid: 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE',
+              signature,
+            }));
+          },
+        });
+        produced.push(ran);
+        assert.deepEqual(ran.result.events, ['stage', 'ack', 'cleanup'], role);
+        assert.equal(ran.result.phaseB.reason, 'NON_AUTHENTIC_SIGNATURE_VERIFIED', role);
+        assert.equal(ran.result.phaseB.liveExecuted, false, role);
+        assert.equal(ran.result.phaseB.sqlProven, false, role);
+        assert.equal(ran.result.phaseB.authenticLiveAcceptance, false, role);
+        assert.equal(ran.result.phaseB.record.attemptId, ran.result.prepared.attemptId, role);
+        assert.equal(ran.result.phaseB.record.sessionRefCommitment, ran.result.prepared.sessionRefCommitment, role);
+        assert.equal(ran.result.phaseB.record.operationPlanSha256, ran.result.prepared.operationPlanSha256, role);
+        const slot = b6RuntimeModule.readConnectedRoleExecutionCustody(ran.result.phaseB.record);
+        assert.equal(slot.attemptId, ran.result.prepared.attemptId, role);
+        assert.equal(slot.sessionRefCommitment, ran.result.prepared.sessionRefCommitment, role);
+        assert.equal(slot.operationPlanSha256, ran.result.prepared.operationPlanSha256, role);
+        assert.equal(slot.scenarioId, role);
+        assert.equal(slot.authoritativePhaseA, false, role);
+        assert.equal(slot.bindingsVerified, true, role);
+        assert.equal(slot.lifecycleVerified, true, role);
+        assert.equal(slot.fixture, true, role);
+      }
+      const replay = produced.find((item) => item.result.phaseB.record.scenarioId === 'R_REPLAY').result.phaseB.record;
+      const stop = produced.find((item) => item.result.phaseB.record.scenarioId === 'S_STOP').result.phaseB.record;
+      assert.equal(replay.roleObservations.replayDeniedAttributable, true);
+      assert.equal(stop.roleObservations.emergencyStopTriggered, true);
+      assert.equal(stop.roleObservations.denialReason, 'EMERGENCY_STOP');
+      const runner = await import('../scripts/ownerControlledTier3LocalRunner.js');
+      const sanitizer = await import('../src/sanitizedOperationalEvidence.js');
+      const retained = runner.retainSealedScenarioEvidence({
+        sealedRecords: produced.map((item) => item.result.phaseB.record),
+        provenance: { authenticConsumedB6Grant: true },
+        authoritativePhaseA: true,
+        bindingsVerified: true,
+      });
+      assert.equal(retained.sealedRecords.length, 5, JSON.stringify(retained.rejectedReasons));
+      assert.equal(retained.authenticLiveAcceptance, false);
+      assert.equal(retained.grantsAuthority, false);
+      assert.notEqual(retained.programStatus, 'COMPLETE');
+      const projected = b6RuntimeModule.projectRoleScenarioExecution(retained, {
+        provenance: { authenticConsumedB6Grant: true },
+        provenanceGenuine: true,
+        authoritativePhaseA: true,
+        bindingsVerified: true,
+        lifecycleVerified: true,
+      });
+      assert.equal(projected.liveExecuted, false);
+      assert.equal(projected.sqlProven, false);
+      assert.equal(projected.authenticLiveAcceptance, false);
+      assert.equal(projected.grantsAuthority, false);
+      for (const row of retained.sealedRecords) {
+        const sanitized = sanitizer.sanitizeRunnerSuccessResult(row);
+        assert.equal(sanitized.authenticLiveAcceptance, false);
+        assert.equal(sanitized.grantsAuthority, false);
+        assert.equal(sanitized.roleObservations.scenarioId, row.scenarioId);
+        const swapped = { ...row, attemptId: `${row.attemptId}-other` };
+        assert.equal(b6RuntimeModule.readConnectedRoleExecutionCustody(swapped), null);
+      }
+      const five = b6RuntimeModule.finalizeB6ProgramCloseout({ sealedRecords: retained.sealedRecords });
+      assert.equal(five.ok, true);
+      assert.equal(five.decision, 'ALLOW_STRUCTURAL');
+      assert.notEqual(five.programStatus, 'COMPLETE');
+      assert.equal(five.authenticLiveAcceptance, false);
+      const incomplete = b6RuntimeModule.finalizeB6ProgramCloseout({
+        sealedRecords: retained.sealedRecords.slice(0, 4),
+      });
+      assert.equal(incomplete.programStatus, 'INCOMPLETE');
+      assert.equal(JSON.stringify(incomplete.reasons).includes('MISSING_'), true);
+    } finally {
+      for (const ran of produced) await cleanupAttempt(ran.id);
+      await cleanupAttempt(failed.id);
+    }
+  });
+
+  it('rejects cryptographic verification that finishes after the private deadline', async () => {
+    const { mock } = await import('node:test');
+    const fs = await import('node:fs');
+    const { generateKeyPairSync, sign, createHash } = await import('node:crypto');
+    mock.timers.enable({ apis: ['Date'] });
+    let ran = null;
+    try {
+      const expMs = Date.now() + 600000;
+      const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+      ran = await runRole('S_REVOKE', {
+        expMs,
+        nonAuthenticAckSeam: b6RuntimeModule.createNonAuthenticOwnerAckSeam(),
+      });
+      assert.equal(ran.result.acknowledgementAccepted, true);
+      const ctx = await harnessCtx();
+      mock.timers.setTime(expMs - 20000);
+      const late = await b6RuntimeModule.completeConnectedPhaseB({
+        observationToken: ran.result.prepared.token,
+        lifecycleReceipt: b6RuntimeModule.issueOwnedLifecycleReceipt({
+          source: 'LIFECYCLE_OWNER',
+          clientEndValidated: true,
+          stopValidated: true,
+          cleanupValidated: true,
+          attemptId: ran.result.prepared.attemptId,
+          sessionRef: ran.result.prepared.sessionRefCommitment,
+          operationPlanSha256: ran.result.prepared.operationPlanSha256,
+        }, ctx),
+        expMs: expMs + 600000,
+        signatureWindowMs: 600000,
+        transferRoot,
+        outboxRoot,
+        fixtureSignatureSeam: b6RuntimeModule.createNonAuthenticFixtureSignatureSeam(publicKey),
+        afterUnsignedBody(info) {
+          fs.mkdirSync(outboxRoot, { recursive: true });
+          const signature = sign(null, Buffer.from(info.canonicalBody, 'utf8'), privateKey).toString('base64');
+          fs.writeFileSync(`${outboxRoot}/${info.attemptId}.signature`, JSON.stringify({
+            attemptId: info.attemptId,
+            signerKid: 'S2_B6_FIXTURE_CRYPTO_NOT_GENUINE',
+            signature,
+          }));
+        },
+        async afterCryptographicVerification() {
+          mock.timers.setTime(expMs);
+        },
+      });
+      assert.equal(late.reason, 'DOWNGRADE_SIGNATURE_AFTER_DEADLINE');
+      assert.equal(late.cryptoVerified, false);
+      assert.equal(late.liveExecuted, false);
+      assert.equal(late.sqlProven, false);
+      assert.equal(late.record, null);
+      const body = fs.readFileSync(`${transferRoot}/${ran.id}/signing-body.json`);
+      const contentSha256 = createHash('sha256').update(body).digest('hex');
+      assert.equal(b6RuntimeModule.readConnectedRoleExecutionCustody({
+        contentSha256,
+        attemptId: ran.result.prepared.attemptId,
+        sessionRefCommitment: ran.result.prepared.sessionRefCommitment,
+        operationPlanSha256: ran.result.prepared.operationPlanSha256,
+        scenarioId: 'S_REVOKE',
+      }), null);
+    } finally {
+      mock.timers.reset();
+      if (ran) await cleanupAttempt(ran.id);
+    }
   });
 });
