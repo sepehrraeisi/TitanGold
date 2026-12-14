@@ -4,6 +4,9 @@
  */
 
 import { describe, it } from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 import { OPS_PILOT_B6_LIVE_ELIGIBILITY } from '../src/disposableOpsPilotDbHarness.js';
 import * as b6RuntimeModule from '../src/b6OwnerAuthorizedDisposableMutationRuntime.js';
@@ -1203,9 +1206,9 @@ describe('S01_PRIVATE_PRODUCER_DISCRIMINATORS_A_L', () => {
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'b'.repeat(64),
       canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-      rule02Blob: '61a915909bfff9de0fc70c876fa8499186f9bca6',
-      rule02Digest: '7f4870dc4d75dfb1ea65f68b466810b749ae32e3deacd92d55b8ed44397086ed',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_OPERATIONAL_INTERFACE_CORRECTION_GOVERNANCE_20261214',
+      rule02Blob: 'f1b160fe8e0c3d332ac02506710024536ea90b82',
+      rule02Digest: '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: 'c'.repeat(64),
@@ -1293,9 +1296,9 @@ describe('PR361_FINAL_F01_F05_MANDATORY', () => {
         sessionRefCommitment: sessionRef,
         operationPlanSha256: planSha,
         canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-        rule02Blob: '61a915909bfff9de0fc70c876fa8499186f9bca6',
-        rule02Digest: '7f4870dc4d75dfb1ea65f68b466810b749ae32e3deacd92d55b8ed44397086ed',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_OPERATIONAL_INTERFACE_CORRECTION_GOVERNANCE_20261214',
+        rule02Blob: 'f1b160fe8e0c3d332ac02506710024536ea90b82',
+        rule02Digest: '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
         authenticLiveAcceptance: false,
         grantsAuthority: false,
         authorityConsumptionCommitment: 'd'.repeat(64),
@@ -1353,9 +1356,9 @@ describe('PR361_FINAL_F01_F05_MANDATORY', () => {
       decision: material.decision || 'ALLOW',
       lifecyclePhase: 'OWNED_EXECUTION_COMPLETE',
       producerModule: 'authorityControlledOperationalDispatchBoundary',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_OPERATIONAL_INTERFACE_CORRECTION_GOVERNANCE_20261214',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
       canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-      rule02Blob: '61a915909bfff9de0fc70c876fa8499186f9bca6',
+      rule02Blob: 'f1b160fe8e0c3d332ac02506710024536ea90b82',
     };
     const receipt1 = runtime.issueOwnedAuthorityConsumptionReceipt(fields, token);
     assert.ok(receipt1);
@@ -1396,9 +1399,9 @@ describe('PR361_FINAL_F01_F05_MANDATORY', () => {
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'b'.repeat(64),
       canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-      rule02Blob: '61a915909bfff9de0fc70c876fa8499186f9bca6',
-      rule02Digest: '7f4870dc4d75dfb1ea65f68b466810b749ae32e3deacd92d55b8ed44397086ed',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_OPERATIONAL_INTERFACE_CORRECTION_GOVERNANCE_20261214',
+      rule02Blob: 'f1b160fe8e0c3d332ac02506710024536ea90b82',
+      rule02Digest: '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: 'c'.repeat(64),
@@ -1512,9 +1515,9 @@ describe('execution graph pin sync and connected roles', () => {
     assert.equal(gov.effectiveLiveEligibility, true);
     assert.equal(gov.constantOpen, true);
     assert.equal(gov.fileYes, true);
-    assert.equal(gov.digest, '7f4870dc4d75dfb1ea65f68b466810b749ae32e3deacd92d55b8ed44397086ed');
-    assert.equal(gov.blob, '61a915909bfff9de0fc70c876fa8499186f9bca6');
-    assert.equal(gov.governanceRevision, 'OPS_PILOT_001_S2_B6_OPERATIONAL_INTERFACE_CORRECTION_GOVERNANCE_20261214');
+    assert.equal(gov.digest, '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f');
+    assert.equal(gov.blob, 'f1b160fe8e0c3d332ac02506710024536ea90b82');
+    assert.equal(gov.governanceRevision, 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214');
     assert.notEqual(verifier.B6_CANONICAL_MAIN_SHA, verifier.B6_HISTORICAL_ACTIVATION_MAIN_SHA);
     assert.equal(verifier.B6_CANONICAL_MAIN_SHA, '86c6803e991080f89a019ad1d4ba39e032eb325b');
   });
@@ -1600,9 +1603,9 @@ describe('connected orchestration on the non-authentic seam', { concurrency: 1 }
       schemaVersion: 'B6_OPERATION_PLAN_V1',
       repositoryId: 'sepehrraeisi/TitanGold',
       canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_OPERATIONAL_INTERFACE_CORRECTION_GOVERNANCE_20261214',
-      rule02Blob: '61a915909bfff9de0fc70c876fa8499186f9bca6',
-      rule02Digest: '7f4870dc4d75dfb1ea65f68b466810b749ae32e3deacd92d55b8ed44397086ed',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
+      rule02Blob: 'f1b160fe8e0c3d332ac02506710024536ea90b82',
+      rule02Digest: '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f',
       suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
       venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
       attemptId,
@@ -1637,7 +1640,9 @@ describe('connected orchestration on the non-authentic seam', { concurrency: 1 }
 
   const request = { principalId: 'p1', taskId: 't1', resourceId: 'r1' };
   const transferRoot = '/home/titanlab/.tecp-ops-pilot/s2-b6-observation-transfer';
-  const outboxRoot = '/home/titanlab/.tecp-ops-pilot/s2-b6-attestation-outbox';
+  const PRODUCTION_ATTESTATION_OUTBOX_ROOT = '/etc/titangold/s2-b6/attestation-outbox';
+  assert.equal(b6RuntimeModule.ATTESTATION_OUTBOX_ROOT, PRODUCTION_ATTESTATION_OUTBOX_ROOT);
+  const outboxRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-s2-b6-outbox-'));
 
   async function cleanupAttempt(attemptId) {
     const fs = await import('node:fs');
