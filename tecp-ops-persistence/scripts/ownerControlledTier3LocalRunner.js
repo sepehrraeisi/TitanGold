@@ -92,9 +92,9 @@ import {
 
 export const OPS_PILOT_B6_RUNNER_PR368_PIN_SYNC = Object.freeze({
   canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-  rule02Blob: '490444967afad82a3ee4a77e90022a23f8087140',
-  rule02Digest: '32a8924b9ca8326608a62d71fcbdbf3084f65b7b3f7efda393eb62f80fefbf31',
-  governanceRevision: 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212',
+  rule02Blob: '61a915909bfff9de0fc70c876fa8499186f9bca6',
+  rule02Digest: '7f4870dc4d75dfb1ea65f68b466810b749ae32e3deacd92d55b8ed44397086ed',
+  governanceRevision: 'OPS_PILOT_001_S2_B6_OPERATIONAL_INTERFACE_CORRECTION_GOVERNANCE_20261214',
 });
 export const OWNER_RUNNER_MODE = 'OWNER_CONTROLLED_TIER3_LOCAL_RUNNER_DEFAULT_DENY';
 export const OWNER_RUNNER_RELATIVE_PATH = OPS_PILOT_OWNER_RUNNER_RELATIVE_PATH;
@@ -883,6 +883,61 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
     const capabilityToken = typeof request.ownerCapabilityArtifact === 'string'
       ? request.ownerCapabilityArtifact
       : '';
+    if (deps.trustedVerifierDeps != null || deps.verifierDeps != null) {
+      return {
+        ok: false,
+        allowed: false,
+        decision: OWNER_RUNNER_DECISIONS.DENY_VERIFIER_TRUST_MISSING,
+        reasons: Object.freeze([
+          'B6_ROUTE_REJECTS_CALLER_INJECTED_VERIFIER_DEPS',
+          'OWNER_INSTALLED_FIXED_TRUST_REQUIRED',
+        ]),
+        evidence: evidenceEnvelope({
+          failure: { decision: 'DENY_CALLER_INJECTED_VERIFIER_DEPS' },
+          suite: {
+            suitePath: suiteCheck.suitePath,
+            purpose: 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1',
+          },
+        }),
+        postgresActions: 0,
+        dbActions: 0,
+        prepareInvocationCount: 0,
+        startInvocationCount: 0,
+        clientInvocationCount: 0,
+        liveEligibility: false,
+      };
+    }
+    const installedB6Trust = createOwnerInstalledFixedTrustVerifierDeps({});
+    if (installedB6Trust && installedB6Trust.ok === false) {
+      return {
+        ok: false,
+        allowed: false,
+        decision: OWNER_RUNNER_DECISIONS.DENY_VERIFIER_TRUST_MISSING,
+        reasons: installedB6Trust.reasons || Object.freeze(['OWNER_TRUST_REGISTRY_MISSING']),
+        evidence: evidenceEnvelope({ failure: installedB6Trust }),
+        postgresActions: 0,
+        dbActions: 0,
+        prepareInvocationCount: 0,
+        startInvocationCount: 0,
+        clientInvocationCount: 0,
+        liveEligibility: false,
+      };
+    }
+    if (!isOwnerInstalledFixedTrustVerifierDeps(installedB6Trust)) {
+      return {
+        ok: false,
+        allowed: false,
+        decision: OWNER_RUNNER_DECISIONS.DENY_VERIFIER_TRUST_MISSING,
+        reasons: Object.freeze(['B6_ROUTE_REQUIRES_OWNER_INSTALLED_TRUST_REGISTRY']),
+        evidence: evidenceEnvelope({ failure: { decision: OWNER_RUNNER_DECISIONS.DENY_VERIFIER_TRUST_MISSING } }),
+        postgresActions: 0,
+        dbActions: 0,
+        prepareInvocationCount: 0,
+        startInvocationCount: 0,
+        clientInvocationCount: 0,
+        liveEligibility: false,
+      };
+    }
     const preStartAuth = verifyLiveOwnerCapabilityForRunner(
       capabilityToken,
       {
@@ -890,7 +945,7 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
         suitePath: suiteCheck.suitePath,
         b6OperationPlan: request.b6OperationPlan || request.plan || null,
       },
-      deps.trustedVerifierDeps || deps.verifierDeps || null,
+      installedB6Trust,
     );
     if (!preStartAuth.ok || preStartAuth.dbControllerStartPermitted !== true) {
       return {
@@ -967,7 +1022,7 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
     const scenarioExecution = projectRoleScenarioExecution(scenarioRetained, {
       provenance: b6Route.provenance,
     });
-    return {
+    const propagated = {
       ok: b6Route.ok === true,
       allowed: b6Route.ok === true,
       decision: b6Route.decision,
@@ -1004,6 +1059,14 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
       clientInvocationCount: b6Route.clientInvocationCount || 0,
       liveEligibility: b6Route.liveEligible === true,
     };
+    // Propagate harness cleanup evidence when present. Do not synthesize.
+    if (Object.prototype.hasOwnProperty.call(b6Route, 'cleanupReceipt') && b6Route.cleanupReceipt != null) {
+      propagated.cleanupReceipt = b6Route.cleanupReceipt;
+    }
+    if (Object.prototype.hasOwnProperty.call(b6Route, 'lifecycleObservation') && b6Route.lifecycleObservation != null) {
+      propagated.lifecycleObservation = b6Route.lifecycleObservation;
+    }
+    return propagated;
   }
 
   // Do not inherit ambient node --test argv. Callers must supply explicit argv when
