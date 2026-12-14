@@ -5,7 +5,7 @@
  */
 
 import { createHash, createPublicKey, generateKeyPairSync, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
-import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, writeFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { resolve as pathResolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { OPS_PILOT_B6_LIVE_ELIGIBILITY, isB6HarnessInvocationContext } from './disposableOpsPilotDbHarness.js';
@@ -1461,6 +1461,64 @@ export function readProtectedOwnerAcknowledgement(attemptId, dossierSha256) {
   });
 }
 
+const consumedFixtureAcks = new Set();
+
+export function readFixtureOwnerAcknowledgement(fixtureAckRoot, attemptId, dossierSha256) {
+  if (typeof fixtureAckRoot !== 'string' || fixtureAckRoot.length === 0) {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'FIXTURE_ACK_ROOT_REQUIRED' });
+  }
+  const root = pathResolve(fixtureAckRoot);
+  if (root !== fixtureAckRoot && pathResolve(root) !== pathResolve(fixtureAckRoot)) {
+    // still allow if resolve-equivalent
+  }
+  if (root === PROTECTED_ACK_ROOT || root.startsWith('/etc/titangold/')) {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'FIXTURE_ACK_PRODUCTION_ROOT_FORBIDDEN' });
+  }
+  if (!isSha256Hex(dossierSha256) || !safeAttemptDir(attemptId)) {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'ACK_BINDING_REQUIRED' });
+  }
+  const ackPath = protectedPath(root, attemptId, 'acknowledgement.json');
+  if (!ackPath) {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'ACK_BINDING_REQUIRED' });
+  }
+  const reuseKey = `fixture:${root}:${attemptId}:${dossierSha256}`;
+  if (consumedFixtureAcks.has(reuseKey)) {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'STALE_ACK_REUSE' });
+  }
+  let st;
+  try { st = lstatSync(ackPath); } catch {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'ACK_ABSENT' });
+  }
+  if (st.isSymbolicLink() || !st.isFile() || (st.mode & 0o022) !== 0) {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'ACK_ORIGIN_REJECTED' });
+  }
+  const read = readBoundedNoFollow(ackPath, 4096);
+  if (read.ok !== true) {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: read.reason || 'ACK_UNREADABLE' });
+  }
+  let parsed;
+  try { parsed = JSON.parse(read.text); } catch {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'ACK_MALFORMED' });
+  }
+  if (!parsed || parsed.origin !== PROTECTED_ACK_ORIGIN || parsed.authoritative !== true) {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'ACK_ORIGIN_REJECTED' });
+  }
+  if (parsed.attemptId !== attemptId || parsed.dossierSha256 !== dossierSha256) {
+    return Object.freeze({ ok: false, verifiedPhaseA: false, authoritative: false, reason: 'ACK_BINDING_MISMATCH' });
+  }
+  consumedFixtureAcks.add(reuseKey);
+  return Object.freeze({
+    ok: true,
+    verifiedPhaseA: false,
+    authoritative: false,
+    attemptId,
+    dossierSha256,
+    reason: 'FIXTURE_OWNER_ACK',
+    authenticLiveAcceptance: false,
+    grantsAuthority: false,
+  });
+}
+
 export function readOwnerObservationAcknowledgement(attemptId, dossierSha256, transferRoot = OBSERVATION_TRANSFER_ROOT) {
   const worker = protectedPath(transferRoot, attemptId, 'acknowledgement.json');
   if (!worker || !existsSync(worker)) {
@@ -1533,6 +1591,21 @@ export async function awaitConnectedPhaseA(input = {}) {
     const protectedAck = readProtectedOwnerAcknowledgement(staged.attemptId, staged.dossierSha256);
     if (protectedAck.ok === true && protectedAck.verifiedPhaseA === true) {
       return { accepted: true, verified: true, reason: 'PROTECTED_OWNER_ACK', terminal: true };
+    }
+    if (typeof input.fixtureAckRoot === 'string' && input.fixtureAckRoot.length > 0) {
+      const fixtureAck = readFixtureOwnerAcknowledgement(
+        input.fixtureAckRoot,
+        staged.attemptId,
+        staged.dossierSha256,
+      );
+      if (fixtureAck.ok === true && fixtureAck.reason === 'FIXTURE_OWNER_ACK') {
+        return { accepted: true, verified: false, reason: 'FIXTURE_OWNER_ACK', terminal: true };
+      }
+      if (fixtureAck.reason === 'STALE_ACK_REUSE') {
+        return { accepted: false, verified: false, reason: 'STALE_ACK_REUSE', terminal: true };
+      }
+      // Practical separate-process rehearsal: do not fall through to in-process auto-seam.
+      return { accepted: false, verified: false, reason: fixtureAck.reason || 'ACK_ABSENT', terminal: false };
     }
     if (nonAuthenticAckSeams.has(input.nonAuthenticAckSeam)) {
       const seam = nonAuthenticAckSeams.get(input.nonAuthenticAckSeam);
@@ -1666,6 +1739,11 @@ export async function completeConnectedPhaseB(input = {}) {
   if (!Number.isSafeInteger(phaseBDeadline) || !(Date.now() < phaseBDeadline)) {
     return downgradePhaseB('PHASE_B_DEADLINE_EXPIRED');
   }
+  const observedLifecycle = held.roleObservations
+    && typeof held.roleObservations.lifecycleTerminalReason === 'string'
+    && held.roleObservations.lifecycleTerminalReason.length > 0
+    ? held.roleObservations.lifecycleTerminalReason
+    : 'CONNECTED_LIFECYCLE_OBSERVED';
   const attested = produceOwnedDomainScenarioAttestation({
     scenarioId: held.scenarioId,
     ownedPrivateObservationToken: input.observationToken,
@@ -1673,7 +1751,7 @@ export async function completeConnectedPhaseB(input = {}) {
     rule02Blob: B6_APPROVED_RULE02_BLOB,
     rule02Digest: B6_APPROVED_RULE02_SHA256,
     governanceRevision: B6_APPROVED_GOVERNANCE_REVISION,
-    lifecycleTerminalReason: 'CONNECTED_LIFECYCLE_OBSERVED',
+    lifecycleTerminalReason: observedLifecycle,
   });
   if (!attested || attested.ok !== true || !attested.record) {
     return Object.freeze({
@@ -1688,12 +1766,14 @@ export async function completeConnectedPhaseB(input = {}) {
   if (!signingPath) return downgradePhaseB('SIGNING_BODY_PATH_REJECTED');
   if (!(Date.now() < phaseBDeadline)) return downgradePhaseB('PHASE_B_DEADLINE_EXPIRED');
   writeFileSync(signingPath, canonical, { mode: 0o640 });
+  const signatureOpenAt = Math.trunc(statSync(signingPath).mtimeMs);
   if (typeof input.afterUnsignedBody === 'function' && nonAuthenticFixtureKeys.has(input.fixtureSignatureSeam)) {
     input.afterUnsignedBody({
       canonicalBody: canonical,
       contentSha256: attested.record.contentSha256,
       attemptId: attested.record.attemptId,
       signingPath,
+      signatureOpenAt,
     });
   }
   const outbox = typeof input.outboxRoot === 'string' ? input.outboxRoot : ATTESTATION_OUTBOX_ROOT;
@@ -1704,7 +1784,7 @@ export async function completeConnectedPhaseB(input = {}) {
   }
   const signatureWindowMs = Number.isSafeInteger(input.signatureWindowMs) && input.signatureWindowMs >= 0
     ? input.signatureWindowMs : PHASE_B_RESERVE_MS;
-  const signatureDeadline = Math.min(phaseBDeadline, Date.now() + signatureWindowMs);
+  const signatureDeadline = Math.min(phaseBDeadline, signatureOpenAt + signatureWindowMs);
   let parsed = null;
   let signatureFailure = 'DOWNGRADE_MISSING_SIGNATURE';
   const signatureStillOpen = () => Date.now() < signatureDeadline && Date.now() < phaseBDeadline;
@@ -1868,7 +1948,9 @@ async function executeConnectedRoleOnSeam(input) {
   const request = input.request && typeof input.request === 'object' ? input.request : {};
   const sessionMod = await import('./b6AuthorizedLabSession.js');
   const boundary = await import('./authorityControlledOperationalDispatchBoundary.js');
-  const seam = sessionMod.createNonAuthenticB6SessionSeam(plan, { seamKey: String(input.seamKey || plan.attemptId) });
+  const seamOpts = { seamKey: String(input.seamKey || plan.attemptId) };
+  if (input.fixtureIdentity) seamOpts.fixtureIdentity = input.fixtureIdentity;
+  const seam = sessionMod.createNonAuthenticB6SessionSeam(plan, seamOpts);
   const dbl = boundary.createTestOnlyB6DispatchDouble({ sharedOfflineMechanics: true });
   let raw;
   if (role === 'P_BIND_RELEASE') {
@@ -1922,9 +2004,19 @@ export async function orchestrateConnectedRoleHandoff(input = {}) {
     timeoutMs: input.timeoutMs,
     transferRoot: input.transferRoot,
     nonAuthenticAckSeam: input.nonAuthenticAckSeam,
+    fixtureAckRoot: input.fixtureAckRoot,
   });
   if (prepared.staged === true) events.push('stage');
   if (prepared.acknowledgementAccepted === true) events.push('ack');
+  if (prepared.acknowledgementAccepted === true && typeof input.afterPhaseA === 'function') {
+    await input.afterPhaseA({
+      prepared,
+      attemptId: prepared.attemptId,
+      dossierSha256: prepared.dossierSha256,
+      transferRoot: input.transferRoot,
+    });
+    events.push('owner');
+  }
   events.push('cleanup');
   if (typeof input.cleanup === 'function') await input.cleanup();
   let phaseB = downgradePhaseB(prepared.reason || 'PHASE_A_ACK_REQUIRED');
@@ -2902,9 +2994,9 @@ export const B6_HISTORICAL_ACTIVATION_RULE02_BLOB = '2901264c960427fe059024e515b
 export const B6_HISTORICAL_ACTIVATION_RULE02_SHA256 = 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c';
 export const B6_HISTORICAL_ACTIVATION_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212';
 export const B6_APPROVED_CANONICAL_MAIN_SHA = '86c6803e991080f89a019ad1d4ba39e032eb325b';
-export const B6_APPROVED_RULE02_BLOB = '490444967afad82a3ee4a77e90022a23f8087140';
-export const B6_APPROVED_RULE02_SHA256 = '32a8924b9ca8326608a62d71fcbdbf3084f65b7b3f7efda393eb62f80fefbf31';
-export const B6_APPROVED_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212';
+export const B6_APPROVED_RULE02_BLOB = '61a915909bfff9de0fc70c876fa8499186f9bca6';
+export const B6_APPROVED_RULE02_SHA256 = '7f4870dc4d75dfb1ea65f68b466810b749ae32e3deacd92d55b8ed44397086ed';
+export const B6_APPROVED_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_OPERATIONAL_INTERFACE_CORRECTION_GOVERNANCE_20261214';
 export const B6_CONNECTED_ROLE_EXECUTORS = Object.freeze({
   P_BIND_RELEASE: 'POSITIVE_BIND_RELEASE',
   R_REPLAY: 'COMMITTED_OPERATIONAL_REPLAY',

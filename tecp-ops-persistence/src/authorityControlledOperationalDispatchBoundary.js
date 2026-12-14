@@ -1447,9 +1447,14 @@ function planAttemptCommitments(plan, identity, attemptFallback) {
   const attemptId = (plan && typeof plan.attemptId === 'string' && plan.attemptId.length > 0)
     ? plan.attemptId
     : attemptFallback;
-  const operationPlanSha256 = (plan && typeof plan.operationPlanSha256 === 'string' && plan.operationPlanSha256.length === 64)
-    ? plan.operationPlanSha256
-    : sha256HexBoundary(JSON.stringify({ attemptId, role: attemptFallback }));
+  let operationPlanSha256 = null;
+  if (plan && typeof plan.operationPlanSha256 === 'string' && plan.operationPlanSha256.length === 64) {
+    operationPlanSha256 = plan.operationPlanSha256;
+  } else if (identity && typeof identity.operationPlanSha256 === 'string' && identity.operationPlanSha256.length === 64) {
+    operationPlanSha256 = identity.operationPlanSha256;
+  } else {
+    operationPlanSha256 = sha256HexBoundary(JSON.stringify({ attemptId, role: attemptFallback }));
+  }
   const sessionRefCommitment = (identity && typeof identity.jtiSha256 === 'string' && identity.jtiSha256.length === 64)
     ? sha256HexBoundary(identity.jtiSha256)
     : sha256HexBoundary(`session-${attemptId}`);
@@ -1463,21 +1468,15 @@ function commonObsFields(spec) {
   const operationPlanSha256 = spec.operationPlanSha256;
   const plan = spec.plan || null;
   const approvedMain = '86c6803e991080f89a019ad1d4ba39e032eb325b';
-  const approvedBlob = '490444967afad82a3ee4a77e90022a23f8087140';
-  const approvedDigest = '32a8924b9ca8326608a62d71fcbdbf3084f65b7b3f7efda393eb62f80fefbf31';
-  const approvedGov = 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212';
-  const canonicalMainSha = (plan && typeof plan.canonicalMainSha === 'string' && plan.canonicalMainSha.length === 40)
-    ? plan.canonicalMainSha
-    : approvedMain;
-  const rule02Blob = (plan && typeof plan.rule02Blob === 'string' && plan.rule02Blob.length === 40)
-    ? plan.rule02Blob
-    : approvedBlob;
-  const rule02Digest = (plan && typeof plan.rule02Digest === 'string' && plan.rule02Digest.length === 64)
-    ? plan.rule02Digest
-    : approvedDigest;
-  const governanceRevision = (plan && typeof plan.governanceRevision === 'string' && plan.governanceRevision.length > 0)
-    ? plan.governanceRevision
-    : approvedGov;
+  const approvedBlob = '61a915909bfff9de0fc70c876fa8499186f9bca6';
+  const approvedDigest = '7f4870dc4d75dfb1ea65f68b466810b749ae32e3deacd92d55b8ed44397086ed';
+  const approvedGov = 'OPS_PILOT_001_S2_B6_OPERATIONAL_INTERFACE_CORRECTION_GOVERNANCE_20261214';
+  // Governance evidence pins remain the approved baseline / Rule02 tip after this Governance.
+  // Execution HEAD and plan Rule02 bindings are carried by grant.pinnedMainSha / plan fields / consumed provenance.
+  const canonicalMainSha = approvedMain;
+  const rule02Blob = approvedBlob;
+  const rule02Digest = approvedDigest;
+  const governanceRevision = approvedGov;
   const authorityConsumptionCommitment = sha256HexBoundary(
     `OBS_AUTH_COMMITMENT|${scenarioId}|${attemptId}|${operationPlanSha256}|${sessionRefCommitment}`,
   );
@@ -1919,9 +1918,9 @@ async function executeSharedReplaySeed(spec) {
     sessionRefCommitment: c.sessionRefCommitment,
     operationPlanSha256: c.operationPlanSha256,
     canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-    rule02Blob: '490444967afad82a3ee4a77e90022a23f8087140',
-    rule02Digest: '32a8924b9ca8326608a62d71fcbdbf3084f65b7b3f7efda393eb62f80fefbf31',
-    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212',
+    rule02Blob: '61a915909bfff9de0fc70c876fa8499186f9bca6',
+    rule02Digest: '7f4870dc4d75dfb1ea65f68b466810b749ae32e3deacd92d55b8ed44397086ed',
+    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_OPERATIONAL_INTERFACE_CORRECTION_GOVERNANCE_20261214',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|R_REPLAY|' + String(c.attemptId) + '|PENDING'),
@@ -2075,8 +2074,9 @@ async function executeSharedReplayProbe(spec) {
     );
   }
   captureB6TerminalEvidenceSnapshot(session);
+  const replayIdentity = getB6SessionIdentity(session);
   invalidateB6AuthorizedLabSession(session, 'REPLAY_PROBE_OBSERVED');
-  const c = planAttemptCommitments(plan, getB6SessionIdentity(session), 'R_REPLAY');
+  const c = planAttemptCommitments(plan, replayIdentity, 'R_REPLAY');
   const roleObservations = Object.freeze({
     schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
     attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
@@ -2088,9 +2088,9 @@ async function executeSharedReplayProbe(spec) {
     sessionRefCommitment: c.sessionRefCommitment,
     operationPlanSha256: c.operationPlanSha256,
     canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-    rule02Blob: '490444967afad82a3ee4a77e90022a23f8087140',
-    rule02Digest: '32a8924b9ca8326608a62d71fcbdbf3084f65b7b3f7efda393eb62f80fefbf31',
-    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212',
+    rule02Blob: '61a915909bfff9de0fc70c876fa8499186f9bca6',
+    rule02Digest: '7f4870dc4d75dfb1ea65f68b466810b749ae32e3deacd92d55b8ed44397086ed',
+    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_OPERATIONAL_INTERFACE_CORRECTION_GOVERNANCE_20261214',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|R_REPLAY|' + String(c.attemptId) + '|PENDING'),
@@ -2252,9 +2252,9 @@ async function executeSharedEmergencyStop(spec) {
     sessionRefCommitment: c.sessionRefCommitment,
     operationPlanSha256: c.operationPlanSha256,
     canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-    rule02Blob: '490444967afad82a3ee4a77e90022a23f8087140',
-    rule02Digest: '32a8924b9ca8326608a62d71fcbdbf3084f65b7b3f7efda393eb62f80fefbf31',
-    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212',
+    rule02Blob: '61a915909bfff9de0fc70c876fa8499186f9bca6',
+    rule02Digest: '7f4870dc4d75dfb1ea65f68b466810b749ae32e3deacd92d55b8ed44397086ed',
+    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_OPERATIONAL_INTERFACE_CORRECTION_GOVERNANCE_20261214',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|S_STOP|' + String(c.attemptId) + '|PENDING'),
@@ -2500,11 +2500,13 @@ export async function revokeOuterJtiInOwnedTransaction(client, registries, ident
     sessionRefCommitment: sha256HexBoundary(selected.key),
     operationPlanSha256: (plan && typeof plan.operationPlanSha256 === 'string' && plan.operationPlanSha256.length === 64)
       ? plan.operationPlanSha256
-      : sha256HexBoundary(JSON.stringify({ attemptId: (plan && plan.attemptId) || 'S_REVOKE', role: 'S_REVOKE' })),
+      : (identity && typeof identity.operationPlanSha256 === 'string' && identity.operationPlanSha256.length === 64)
+        ? identity.operationPlanSha256
+        : sha256HexBoundary(JSON.stringify({ attemptId: (plan && plan.attemptId) || 'S_REVOKE', role: 'S_REVOKE' })),
     canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-    rule02Blob: '490444967afad82a3ee4a77e90022a23f8087140',
-    rule02Digest: '32a8924b9ca8326608a62d71fcbdbf3084f65b7b3f7efda393eb62f80fefbf31',
-    governanceRevision: scope.governanceRevision || 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212',
+    rule02Blob: '61a915909bfff9de0fc70c876fa8499186f9bca6',
+    rule02Digest: '7f4870dc4d75dfb1ea65f68b466810b749ae32e3deacd92d55b8ed44397086ed',
+    governanceRevision: scope.governanceRevision || 'OPS_PILOT_001_S2_B6_OPERATIONAL_INTERFACE_CORRECTION_GOVERNANCE_20261214',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|UNKNOWN|' + String((plan && plan.attemptId) || 'S_REVOKE') + '|PENDING'),

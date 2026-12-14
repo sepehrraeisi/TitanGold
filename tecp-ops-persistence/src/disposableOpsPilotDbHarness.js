@@ -3889,9 +3889,9 @@ function harnessOwnedStructuralPlanPins() {
   // contiguous caller-SHA fallback literal checked by disposableOpsPilotDbHarness.test.js.
   return Object.freeze({
     canonicalMainSha: ['86c6803e9910', '80f89a019ad1d4ba', '39e032eb325b'].join(''),
-    governanceRevision: 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212',
-    rule02Blob: ['490444967afa', 'd82a3ee4a77e9002', '2a23f8087140'].join(''),
-    rule02Digest: ['32a8924b9ca8326608a62d71', 'fcbdbf3084f65b7b3f7efda3', '93eb62f80fefbf31'].join(''),
+    governanceRevision: 'OPS_PILOT_001_S2_B6_OPERATIONAL_INTERFACE_CORRECTION_GOVERNANCE_20261214',
+    rule02Blob: ['61a915909bff', 'f9de0fc70c876fa8', '499186f9bca6'].join(''),
+    rule02Digest: ['7f4870dc4d75dfb1ea65f68b', '466810b749ae32e3deacd92d', '55b8ed44397086ed'].join(''),
   });
 }
 
@@ -4365,9 +4365,9 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
         authenticLiveAcceptance: false,
         grantsAuthority: false,
         canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-        rule02Blob: '490444967afad82a3ee4a77e90022a23f8087140',
-        rule02Digest: '32a8924b9ca8326608a62d71fcbdbf3084f65b7b3f7efda393eb62f80fefbf31',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212',
+        rule02Blob: '61a915909bfff9de0fc70c876fa8499186f9bca6',
+        rule02Digest: '7f4870dc4d75dfb1ea65f68b466810b749ae32e3deacd92d55b8ed44397086ed',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_OPERATIONAL_INTERFACE_CORRECTION_GOVERNANCE_20261214',
       });
       if (sealed && sealed.ok === true && sealed.record) {
         authorityConsumptionSha256 = sealed.record.authorityConsumptionSha256;
@@ -4402,9 +4402,9 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
         grantsAuthority: false,
         producerProvenanceClass,
         canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-        rule02Blob: '490444967afad82a3ee4a77e90022a23f8087140',
-        rule02Digest: '32a8924b9ca8326608a62d71fcbdbf3084f65b7b3f7efda393eb62f80fefbf31',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_GENUINE_EXECUTION_GRAPH_COMPLETION_GOVERNANCE_20261212',
+        rule02Blob: '61a915909bfff9de0fc70c876fa8499186f9bca6',
+        rule02Digest: '7f4870dc4d75dfb1ea65f68b466810b749ae32e3deacd92d55b8ed44397086ed',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_OPERATIONAL_INTERFACE_CORRECTION_GOVERNANCE_20261214',
       });
     }
     if (sealed && sealed.ok === true && sealed.authenticLiveAcceptance === false && sealed.grantsAuthority === false) {
@@ -4600,6 +4600,7 @@ async function executeB6OwnedLifecycle(input, mode) {
   let clientEndValidated = false;
   let stopValidated = false;
   let cleanupValidated = false;
+  let cleanedReceipt = null;
   try {
     b6HarnessLifecycleCounters.prepare += 1;
     stages.push('PREPARE');
@@ -4672,9 +4673,10 @@ async function executeB6OwnedLifecycle(input, mode) {
       stopValidated = false;
     }
     try {
-      const cleaned = await controller.cleanup();
-      cleanupValidated = cleaned?.ok === true;
+      cleanedReceipt = await controller.cleanup();
+      cleanupValidated = cleanedReceipt?.ok === true;
     } catch {
+      cleanedReceipt = null;
       cleanupValidated = false;
     }
   }
@@ -4821,6 +4823,7 @@ async function executeB6OwnedLifecycle(input, mode) {
       stopValidated,
       cleanupValidated,
     }),
+    ...(cleanedReceipt != null ? { cleanupReceipt: cleanedReceipt } : {}),
     B6_REAL_SUITE_EXECUTED: outcome.liveExecuted === true
       && outcome.verifiedPhaseA === true
       && outcome.bindingsVerified === true
