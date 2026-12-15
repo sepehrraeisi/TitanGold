@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { describe, it } from 'node:test';
+import { describe, it, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join, resolve, sep } from 'node:path';
 
@@ -68,6 +68,7 @@ import { OPS_PILOT_B6_LIVE_ELIGIBILITY,
   listRegisteredOwnedClients,
   getOwnedClientAccounting,
   OPS_PILOT_LIVE_CUSTODY_CLASS_FUNCTIONAL_LAB,
+  OPS_PILOT_B6_CAPABILITY_PURPOSE,
   OPS_PILOT_LIVE_VENUE,
   createLiveCapabilityGatedOneShotTicket,
   createTestOnlyGitHeadObservationFixture,
@@ -99,14 +100,20 @@ import {
 import '../scripts/s2Tier3OwnerCapabilityVerifier.js';
 import {
   S2_OWNER_CAPABILITY_ISSUER_SIMIN,
+  S2_OWNER_CAPABILITY_ISSUER_B6,
   S2_OWNER_CAPABILITY_PURPOSE_SIMIN,
+  S2_OWNER_CAPABILITY_PURPOSE_B6,
   S2_OWNER_CAPABILITY_VENUE_SIMIN,
+  admitB6NonConsumingCapability,
   __testOnlyCreateS2Tier3OwnerCapabilityVerifierDeps,
   __testOnlyRegisterOwnerPublicKeyForVerification,
   __testOnlyResetS2Tier3OwnerCapabilityRegistries,
+  __testOnlyMintB6VerifierIssuedCapability,
   isVerifierIssuedCapabilityProvenance,
+  getVerifierIssuedCapabilityTrustClass,
   verifyS2Tier3OwnerCapabilityArtifact,
 } from '../scripts/s2Tier3OwnerCapabilityVerifier.js';
+import { B6_SUITE_PATH } from '../src/b6OwnerAuthorizedDisposableMutationRuntime.js';
 import { generateKeyPairSync, sign } from 'node:crypto';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -3529,9 +3536,9 @@ describe('T-F01-B runner retention and T-F02 active governance', () => {
     const { execFileSync } = await import('node:child_process');
     const { existsSync } = await import('node:fs');
     const canonical = resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync);
-    const activeLine = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214**';
-    const EXPECTED_CANONICAL_RULE02_RAW_SHA256 = '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f';
-    const EXPECTED_CANONICAL_RULE02_GIT_BLOB = 'f1b160fe8e0c3d332ac02506710024536ea90b82';
+    const activeLine = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215**';
+    const EXPECTED_CANONICAL_RULE02_RAW_SHA256 = 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d';
+    const EXPECTED_CANONICAL_RULE02_GIT_BLOB = '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3';
     const canonRaw = createHash('sha256').update(canonical, 'utf8').digest('hex');
     const canonBlob = gitBlobSha40FromText(canonical);
     assert.equal(canonRaw, EXPECTED_CANONICAL_RULE02_RAW_SHA256);
@@ -3542,7 +3549,7 @@ describe('T-F01-B runner retention and T-F02 active governance', () => {
     const helper = verifier.evaluateB6ActiveGovernanceText(canonical);
     assert.equal(helper.authoritative, false);
     assert.equal(helper.ok, true);
-    assert.equal(helper.governanceRevision, 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214');
+    assert.equal(helper.governanceRevision, 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215');
     // Invoke reader only AFTER independent expectation is established.
     const governance = verifier.readActualB6Rule02Governance();
     assertReaderMatchesIndependentExpectation(governance, localExpectation);
@@ -3719,17 +3726,17 @@ function classifyLocalRule02Context(localText) {
       digest,
       blob,
       expectedOk: false,
-      expectedRevision: 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
+      expectedRevision: 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
       mandatoryReasons: Object.freeze(['STALE_ACTIVE_GOVERNANCE_REVISION']),
     });
   }
-  if (digest === '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f' && blob === 'f1b160fe8e0c3d332ac02506710024536ea90b82') {
+  if (digest === 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d' && blob === '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3') {
     return Object.freeze({
       context: 'EXPECTED_OK',
       digest,
       blob,
       expectedOk: true,
-      expectedRevision: 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
+      expectedRevision: 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
       mandatoryReasons: Object.freeze([]),
     });
   }
@@ -3773,7 +3780,7 @@ function assertReaderMatchesIndependentExpectation(governance, expectation) {
 function assertCanonicalRule02FixtureBytes(text) {
   const raw = createHash('sha256').update(String(text), 'utf8').digest('hex');
   const blob = gitBlobSha40FromText(text);
-  if (raw !== '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f' || blob !== 'f1b160fe8e0c3d332ac02506710024536ea90b82') {
+  if (raw !== 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d' || blob !== '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3') {
     throw new Error(`CANONICAL_RULE02_FIXTURE_MISMATCH raw=${raw} blob=${blob}`);
   }
   return String(text);
@@ -3837,8 +3844,8 @@ function resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync)
 
 
 describe('PR355 minimum two-path proof-correction discriminators', () => {
-  const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214**';
-  const REVISION = 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214';
+  const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215**';
+  const REVISION = 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215';
   const REM_LINE = '**TECP_OPS_PILOT_001_S2_B6_R9_REMEDIATION_SUB_SLICE_ID = TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY**';
   const REM_VALUE = 'TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY';
 
@@ -3871,7 +3878,7 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
     const allow = verifier.evaluateB6ActiveGovernanceText(canonical);
     assert.equal(allow.ok, true);
     assert.equal(allow.authoritative, false);
-    assert.equal(allow.governanceRevision, REVISION); // F-synced OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214
+    assert.equal(allow.governanceRevision, REVISION); // F-synced OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215
 
     const forms = [
       ['plain', `GOVERNANCE_REVISION = ${REVISION}`],
@@ -4133,8 +4140,8 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
 
     // Finding E fixture rejection discriminators
     const canonical = resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync);
-    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f');
-    assert.equal(gitBlobSha40FromText(canonical), 'f1b160fe8e0c3d332ac02506710024536ea90b82');
+    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d');
+    assert.equal(gitBlobSha40FromText(canonical), '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3');
     const oneByte = `${canonical}x`;
     let rejected = false;
     try {
@@ -4143,7 +4150,7 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
       rejected = true;
     }
     assert.equal(rejected, true);
-    const revisionMarker = 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214';
+    const revisionMarker = 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215';
     assert.equal(canonical.includes(revisionMarker), true);
     // Keep revision substring; alter one leading byte so digest/blob diverge.
     const altered = `X${canonical.slice(1)}`;
@@ -4158,15 +4165,15 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
     // Old governance bytes must not pass as canonical positive fixture.
     let rejectedOld = false;
     try {
-      assertCanonicalRule02FixtureBytes(canonical.replace('OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214', 'OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202'));
+      assertCanonicalRule02FixtureBytes(canonical.replace('OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215', 'OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202'));
     } catch {
       rejectedOld = true;
     }
     assert.equal(rejectedOld, true);
 
     // Finding A: Snapshot CLOSEOUT/SUPERSEDED qualifiers must not escape cardinality checks
-    const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214**';
-    const REVISION = 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214';
+    const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215**';
+    const REVISION = 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215';
     function withSnapshotTitle(src, title) {
       return src.replace(/^## Canonical Project Progress Snapshot.*$/m, `## ${title}`);
     }
@@ -4279,10 +4286,10 @@ describe('PR355 final evidence-contract independent proof negatives', () => {
     const { execFileSync } = await import('node:child_process');
     const { existsSync } = await import('node:fs');
     const canonical = resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync);
-    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f');
-    assert.equal(gitBlobSha40FromText(canonical), 'f1b160fe8e0c3d332ac02506710024536ea90b82');
+    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d');
+    assert.equal(gitBlobSha40FromText(canonical), '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3');
     assert.throws(() => assertCanonicalRule02FixtureBytes(`${canonical}x`));
-    assert.equal(verifier.B6_CANONICAL_GOVERNANCE_REVISION, 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214');
+    assert.equal(verifier.B6_CANONICAL_GOVERNANCE_REVISION, 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215');
     assert.equal(governance.effectiveLiveEligibility, OPS_PILOT_B6_LIVE_ELIGIBILITY === true);
   });
 });
@@ -4407,9 +4414,9 @@ describe('Integrator F02 observation contract counterexamples', () => {
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'b'.repeat(64),
       canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-      rule02Blob: 'f1b160fe8e0c3d332ac02506710024536ea90b82',
-      rule02Digest: '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
+      rule02Blob: '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3',
+      rule02Digest: 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: 'c'.repeat(64),
@@ -4476,3 +4483,268 @@ describe('Integrator F02 observation contract counterexamples', () => {
     assert.ok(c5.reasons.includes('OUTER_JTI_SELECTED_TYPE'));
   });
 });
+
+
+test('B6 live ticket call site requires custodyClass venue repositoryHeadSha (non-authentic)', () => {
+  // Legacy-suite non-regression: three inputs still gate the ticket factory under TEST_ONLY.
+  // Controlled non-authentic authority; no live grant/JTI/registry consumption.
+  const headSha = 'a'.repeat(40);
+  const suitePath = OPS_PILOT_APPROVED_TEST_ACTIONS[0];
+  __testOnlyResetS2Tier3OwnerCapabilityRegistries();
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const publicPem = publicKey.export({ type: 'spki', format: 'pem' });
+  const kid = 's2-b6-ticket-corr-kid';
+  __testOnlyRegisterOwnerPublicKeyForVerification(kid, publicPem);
+  const deps = __testOnlyCreateS2Tier3OwnerCapabilityVerifierDeps({ nowMs: 1_700_000_000_500 });
+  const claims = {
+    alg: 'Ed25519',
+    capabilityId: 'cap-b6-ticket-corr-1',
+    exp: 1_700_000_000_500 + 60_000,
+    iss: S2_OWNER_CAPABILITY_ISSUER_SIMIN,
+    jti: 'jti-b6-ticket-corr-1',
+    kid,
+    kind: 'TECP_OPS_S2_TIER3_OWNER_CAPABILITY_V1',
+    nbf: 1_700_000_000_000,
+    pinnedMainSha: headSha,
+    purpose: S2_OWNER_CAPABILITY_PURPOSE_SIMIN,
+    repositoryId: 'sepehrraeisi/TitanGold',
+    suitePath,
+    venue: S2_OWNER_CAPABILITY_VENUE_SIMIN,
+  };
+  const keyOrder = ['alg','capabilityId','exp','iss','jti','kid','kind','nbf','pinnedMainSha','purpose','repositoryId','suitePath','venue'];
+  const parts = [];
+  for (const key of keyOrder) {
+    const val = claims[key];
+    parts.push(typeof val === 'string' ? `"${key}":"${val}"` : `"${key}":${val}`);
+  }
+  const canonical = `{${parts.join(',')}}`;
+  const token = `${Buffer.from(canonical, 'utf8').toString('base64url')}.${sign(null, Buffer.from(canonical, 'utf8'), privateKey).toString('base64url')}`;
+  const verified = verifyS2Tier3OwnerCapabilityArtifact(token, {
+    purpose: S2_OWNER_CAPABILITY_PURPOSE_SIMIN,
+    venue: S2_OWNER_CAPABILITY_VENUE_SIMIN,
+    suitePath,
+    pinnedMainSha: headSha,
+    forbidOfflinePinAsLiveSha: true,
+  }, deps);
+  assert.equal(verified.ok, true);
+  assert.equal(isVerifierIssuedCapabilityProvenance(verified), true);
+
+  const okTicket = createLiveCapabilityGatedOneShotTicket({
+    proofClass: 'LIVE_CAPABILITY_GATED_ONESHOT_TICKET',
+    verifiedCapability: verified,
+    custodyClass: OPS_PILOT_LIVE_CUSTODY_CLASS_FUNCTIONAL_LAB,
+    venue: OPS_PILOT_LIVE_VENUE,
+    repositoryHeadSha: headSha,
+    suitePath,
+    ttlMs: 60_000,
+  }, { clock: { now: () => 1 } });
+  assert.equal(okTicket.ok, true);
+  assert.equal(okTicket.liveSubprocessAuthorized, false);
+  assert.equal(okTicket.trustClass, 'TEST_ONLY');
+
+  const missingCustody = createLiveCapabilityGatedOneShotTicket({
+    proofClass: 'LIVE_CAPABILITY_GATED_ONESHOT_TICKET',
+    verifiedCapability: verified,
+    venue: OPS_PILOT_LIVE_VENUE,
+    repositoryHeadSha: headSha,
+    suitePath,
+    ttlMs: 60_000,
+  }, { clock: { now: () => 2 } });
+  assert.equal(missingCustody.ok, false);
+  assert.equal(missingCustody.decision, OPS_PILOT_HARNESS_DECISIONS.DENY_OWNER_CUSTODY_NOT_PROVEN);
+  assert.ok((missingCustody.reasons || []).includes('FUNCTIONAL_LAB_CUSTODY_CLASS_REQUIRED'));
+
+  const missingHead = createLiveCapabilityGatedOneShotTicket({
+    proofClass: 'LIVE_CAPABILITY_GATED_ONESHOT_TICKET',
+    verifiedCapability: verified,
+    custodyClass: OPS_PILOT_LIVE_CUSTODY_CLASS_FUNCTIONAL_LAB,
+    venue: OPS_PILOT_LIVE_VENUE,
+    suitePath,
+    ttlMs: 60_000,
+  }, { clock: { now: () => 3 } });
+  assert.equal(missingHead.ok, false);
+
+  const badCustody = createLiveCapabilityGatedOneShotTicket({
+    proofClass: 'LIVE_CAPABILITY_GATED_ONESHOT_TICKET',
+    verifiedCapability: verified,
+    custodyClass: 'OHSA_FABRICATED',
+    venue: OPS_PILOT_LIVE_VENUE,
+    repositoryHeadSha: headSha,
+    suitePath,
+    ttlMs: 60_000,
+  }, { clock: { now: () => 4 } });
+  assert.equal(badCustody.ok, false);
+  assert.equal(badCustody.decision, OPS_PILOT_HARNESS_DECISIONS.DENY_OWNER_CUSTODY_NOT_PROVEN);
+
+  const badVenue = createLiveCapabilityGatedOneShotTicket({
+    proofClass: 'LIVE_CAPABILITY_GATED_ONESHOT_TICKET',
+    verifiedCapability: verified,
+    custodyClass: OPS_PILOT_LIVE_CUSTODY_CLASS_FUNCTIONAL_LAB,
+    venue: 'WRONG_VENUE',
+    repositoryHeadSha: headSha,
+    suitePath,
+    ttlMs: 60_000,
+  }, { clock: { now: () => 5 } });
+  assert.equal(badVenue.ok, false);
+  assert.equal(badVenue.decision, OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_VENUE_BINDING);
+
+  const badHead = createLiveCapabilityGatedOneShotTicket({
+    proofClass: 'LIVE_CAPABILITY_GATED_ONESHOT_TICKET',
+    verifiedCapability: verified,
+    custodyClass: OPS_PILOT_LIVE_CUSTODY_CLASS_FUNCTIONAL_LAB,
+    venue: OPS_PILOT_LIVE_VENUE,
+    repositoryHeadSha: 'b'.repeat(40),
+    suitePath,
+    ttlMs: 60_000,
+  }, { clock: { now: () => 6 } });
+  assert.equal(badHead.ok, false);
+
+  const denyInstalled = createLiveCapabilityGatedOneShotTicket({
+    proofClass: 'LIVE_CAPABILITY_GATED_ONESHOT_TICKET',
+    verifiedCapability: verified,
+    custodyClass: OPS_PILOT_LIVE_CUSTODY_CLASS_FUNCTIONAL_LAB,
+    venue: OPS_PILOT_LIVE_VENUE,
+    repositoryHeadSha: headSha,
+    suitePath,
+    ttlMs: 60_000,
+    requireOwnerInstalledTrust: true,
+  }, { clock: { now: () => 7 } });
+  assert.equal(denyInstalled.ok, false);
+  assert.equal(denyInstalled.decision, OPS_PILOT_HARNESS_DECISIONS.DENY_TEST_ONLY_TRUST_FOR_LIVE_SUBPROCESS);
+
+  const harnessSrc = readFileSync(new URL('../src/disposableOpsPilotDbHarness.js', import.meta.url), 'utf8');
+  const idx = harnessSrc.indexOf('async function executeB6OwnedLifecycle');
+  const slice = harnessSrc.slice(idx, idx + 12000);
+  const ticketIdx = slice.indexOf('createLiveCapabilityGatedOneShotTicket({');
+  const ticketSlice = slice.slice(ticketIdx, ticketIdx + 900);
+  assert.ok(ticketSlice.includes('custodyClass: OPS_PILOT_LIVE_CUSTODY_CLASS_FUNCTIONAL_LAB'));
+  assert.ok(ticketSlice.includes('venue: OPS_PILOT_LIVE_VENUE'));
+  assert.ok(ticketSlice.includes('repositoryHeadSha: headSha'));
+});
+
+test('B6 ticket route: B6-suite three-input ticket call reached under controlled non-authentic authority', () => {
+  // Actual B6 ticket route (not legacy-only, not UNKNOWN_FIELD alone, not source-text alone):
+  // admitB6 non-consuming + B6-suite/purpose ticket factory with the same three inputs
+  // executeB6OwnedLifecycle passes, under TEST_ONLY provenance. No live grant/JTI.
+  const headSha = 'a'.repeat(40);
+  const suitePath = B6_SUITE_PATH;
+  const plan = {
+    suitePath,
+    repositoryId: 'sepehrraeisi/TitanGold',
+    canonicalMainSha: headSha,
+    venue: S2_OWNER_CAPABILITY_VENUE_SIMIN,
+    exp: 1_700_000_000_500 + 60_000,
+    governanceRevision: 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
+    rule02Blob: '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3',
+    rule02Digest: 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d',
+    attemptId: 'b6-ticket-route-probe',
+    operationPlanSha256: 'cd'.repeat(32),
+  };
+  const b6Claims = {
+    purpose: S2_OWNER_CAPABILITY_PURPOSE_B6,
+    iss: S2_OWNER_CAPABILITY_ISSUER_B6,
+    suitePath,
+    repositoryId: plan.repositoryId,
+    pinnedMainSha: plan.canonicalMainSha,
+    venue: plan.venue,
+    capabilityId: 'cap-b6-ticket-route-1',
+    jti: 'jti-b6-ticket-route-nonconsume-1',
+    exp: plan.exp,
+    operationPlanSha256: plan.operationPlanSha256,
+  };
+  const admission = admitB6NonConsumingCapability({ claims: b6Claims, plan });
+  assert.equal(admission.ok, true);
+  assert.equal(admission.consumed, false);
+  assert.equal(admission.authorizesLifecycle, false);
+  assert.equal(admission.authorizesSql, false);
+
+  __testOnlyResetS2Tier3OwnerCapabilityRegistries();
+  const verified = __testOnlyMintB6VerifierIssuedCapability({
+    purpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,
+    suitePath,
+    pinnedMainSha: headSha,
+    venue: OPS_PILOT_LIVE_VENUE,
+    repositoryId: 'sepehrraeisi/TitanGold',
+    capabilityId: 'cap-b6-ticket-route-mint-1',
+    jti: 'jti-b6-ticket-route-mint-1',
+    exp: 1_700_000_000_500 + 60_000,
+    operationPlanSha256: plan.operationPlanSha256,
+  });
+  assert.equal(verified.ok, true);
+  assert.equal(isVerifierIssuedCapabilityProvenance(verified), true);
+  assert.equal(getVerifierIssuedCapabilityTrustClass(verified), 'TEST_ONLY');
+
+  const lifecycleShapedTicket = createLiveCapabilityGatedOneShotTicket({
+    proofClass: 'LIVE_CAPABILITY_GATED_ONESHOT_TICKET',
+    verifiedCapability: verified,
+    custodyClass: OPS_PILOT_LIVE_CUSTODY_CLASS_FUNCTIONAL_LAB,
+    venue: OPS_PILOT_LIVE_VENUE,
+    repositoryHeadSha: headSha,
+    suitePath,
+    purpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,
+    capabilityPurpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,
+    ttlMs: 60000,
+  }, { clock: { now: () => 11 } });
+  assert.equal(lifecycleShapedTicket.ok, true, lifecycleShapedTicket);
+  assert.equal(lifecycleShapedTicket.decision, OPS_PILOT_HARNESS_DECISIONS.ALLOW_LIVE_ONESHOT_FROM_VERIFIED_CAPABILITY);
+  assert.equal(lifecycleShapedTicket.trustClass, 'TEST_ONLY');
+  assert.equal(lifecycleShapedTicket.liveSubprocessAuthorized, false);
+  assert.ok(lifecycleShapedTicket.ticket, 'B6 ticket object minted — corrected call reached');
+  assert.deepEqual(lifecycleShapedTicket.ticket.approvedActions, Object.freeze([suitePath]));
+  assert.equal(lifecycleShapedTicket.ticket.custodyClass, OPS_PILOT_LIVE_CUSTODY_CLASS_FUNCTIONAL_LAB);
+  assert.equal(lifecycleShapedTicket.ticket.venue, OPS_PILOT_LIVE_VENUE);
+  assert.ok((lifecycleShapedTicket.reasons || []).includes('OFFLINE_AUTH_TICKET_TEST_ONLY_TRUST') ||
+    (lifecycleShapedTicket.reasons || []).some((r) => String(r).includes('TEST_ONLY')));
+
+  const liveExecuteDeny = createLiveCapabilityGatedOneShotTicket({
+    proofClass: 'LIVE_CAPABILITY_GATED_ONESHOT_TICKET',
+    verifiedCapability: verified,
+    custodyClass: OPS_PILOT_LIVE_CUSTODY_CLASS_FUNCTIONAL_LAB,
+    venue: OPS_PILOT_LIVE_VENUE,
+    repositoryHeadSha: headSha,
+    suitePath,
+    purpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,
+    capabilityPurpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,
+    requireOwnerInstalledTrust: true,
+    ttlMs: 60000,
+  }, { clock: { now: () => 12 } });
+  assert.equal(liveExecuteDeny.ok, false);
+  assert.equal(liveExecuteDeny.decision, OPS_PILOT_HARNESS_DECISIONS.DENY_TEST_ONLY_TRUST_FOR_LIVE_SUBPROCESS);
+
+  const missingCustody = createLiveCapabilityGatedOneShotTicket({
+    proofClass: 'LIVE_CAPABILITY_GATED_ONESHOT_TICKET',
+    verifiedCapability: verified,
+    venue: OPS_PILOT_LIVE_VENUE,
+    repositoryHeadSha: headSha,
+    suitePath,
+    purpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,
+    capabilityPurpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,
+    ttlMs: 60000,
+  }, { clock: { now: () => 13 } });
+  assert.equal(missingCustody.ok, false);
+  assert.ok((missingCustody.reasons || []).includes('FUNCTIONAL_LAB_CUSTODY_CLASS_REQUIRED'));
+
+  const missingHead = createLiveCapabilityGatedOneShotTicket({
+    proofClass: 'LIVE_CAPABILITY_GATED_ONESHOT_TICKET',
+    verifiedCapability: verified,
+    custodyClass: OPS_PILOT_LIVE_CUSTODY_CLASS_FUNCTIONAL_LAB,
+    venue: OPS_PILOT_LIVE_VENUE,
+    suitePath,
+    purpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,
+    capabilityPurpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,
+    ttlMs: 60000,
+  }, { clock: { now: () => 14 } });
+  assert.equal(missingHead.ok, false);
+
+  const harnessSrc = readFileSync(new URL('../src/disposableOpsPilotDbHarness.js', import.meta.url), 'utf8');
+  const idx = harnessSrc.indexOf('async function executeB6OwnedLifecycle');
+  const slice = harnessSrc.slice(idx, idx + 12000);
+  const ticketIdx = slice.indexOf('createLiveCapabilityGatedOneShotTicket({');
+  const ticketSlice = slice.slice(ticketIdx, ticketIdx + 900);
+  assert.ok(ticketSlice.includes('custodyClass: OPS_PILOT_LIVE_CUSTODY_CLASS_FUNCTIONAL_LAB'));
+  assert.ok(ticketSlice.includes('venue: OPS_PILOT_LIVE_VENUE'));
+  assert.ok(ticketSlice.includes('repositoryHeadSha: headSha'));
+  assert.ok(ticketSlice.includes('purpose: OPS_PILOT_B6_CAPABILITY_PURPOSE'));
+  assert.ok(ticketSlice.includes('requireOwnerInstalledTrust: true'));
+});
+

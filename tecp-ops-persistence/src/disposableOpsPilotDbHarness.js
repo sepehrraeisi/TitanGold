@@ -3889,9 +3889,9 @@ function harnessOwnedStructuralPlanPins() {
   // contiguous caller-SHA fallback literal checked by disposableOpsPilotDbHarness.test.js.
   return Object.freeze({
     canonicalMainSha: ['86c6803e9910', '80f89a019ad1d4ba', '39e032eb325b'].join(''),
-    governanceRevision: 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
-    rule02Blob: ['f1b160fe8e0c', '3d332ac025067100', '24536ea90b82'].join(''),
-    rule02Digest: ['63c80934b5e1512005731423', 'c743434fb86fbdd522ae9bba', 'a85290774651da1f'].join(''),
+    governanceRevision: 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
+    rule02Blob: ['33c8400e2dba', 'ac1e66ca4030f039', 'ffb1ae9ff5e3'].join(''),
+    rule02Digest: ['a2a3b160bc9bc1c8c826fc36', '60edf779b4af15be9683d31e', '20958fb0d1ef340d'].join(''),
   });
 }
 
@@ -4365,9 +4365,9 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
         authenticLiveAcceptance: false,
         grantsAuthority: false,
         canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-        rule02Blob: 'f1b160fe8e0c3d332ac02506710024536ea90b82',
-        rule02Digest: '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
+        rule02Blob: '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3',
+        rule02Digest: 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
       });
       if (sealed && sealed.ok === true && sealed.record) {
         authorityConsumptionSha256 = sealed.record.authorityConsumptionSha256;
@@ -4402,9 +4402,9 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
         grantsAuthority: false,
         producerProvenanceClass,
         canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-        rule02Blob: 'f1b160fe8e0c3d332ac02506710024536ea90b82',
-        rule02Digest: '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
+        rule02Blob: '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3',
+        rule02Digest: 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
       });
     }
     if (sealed && sealed.ok === true && sealed.authenticLiveAcceptance === false && sealed.grantsAuthority === false) {
@@ -4547,6 +4547,9 @@ async function executeB6OwnedLifecycle(input, mode) {
     const ticketResult = createLiveCapabilityGatedOneShotTicket({
       proofClass: 'LIVE_CAPABILITY_GATED_ONESHOT_TICKET',
       verifiedCapability: verified,
+      custodyClass: OPS_PILOT_LIVE_CUSTODY_CLASS_FUNCTIONAL_LAB,
+      venue: OPS_PILOT_LIVE_VENUE,
+      repositoryHeadSha: headSha,
       suitePath: admitted.suitePath,
       purpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,
       capabilityPurpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,

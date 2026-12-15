@@ -1468,9 +1468,9 @@ function commonObsFields(spec) {
   const operationPlanSha256 = spec.operationPlanSha256;
   const plan = spec.plan || null;
   const approvedMain = '86c6803e991080f89a019ad1d4ba39e032eb325b';
-  const approvedBlob = 'f1b160fe8e0c3d332ac02506710024536ea90b82';
-  const approvedDigest = '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f';
-  const approvedGov = 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214';
+  const approvedBlob = '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3';
+  const approvedDigest = 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d';
+  const approvedGov = 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215';
   // Governance evidence pins remain the approved baseline / Rule02 tip after this Governance.
   // Execution HEAD and plan Rule02 bindings are carried by grant.pinnedMainSha / plan fields / consumed provenance.
   const canonicalMainSha = approvedMain;
@@ -1918,9 +1918,9 @@ async function executeSharedReplaySeed(spec) {
     sessionRefCommitment: c.sessionRefCommitment,
     operationPlanSha256: c.operationPlanSha256,
     canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-    rule02Blob: 'f1b160fe8e0c3d332ac02506710024536ea90b82',
-    rule02Digest: '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f',
-    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
+    rule02Blob: '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3',
+    rule02Digest: 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d',
+    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|R_REPLAY|' + String(c.attemptId) + '|PENDING'),
@@ -2088,9 +2088,9 @@ async function executeSharedReplayProbe(spec) {
     sessionRefCommitment: c.sessionRefCommitment,
     operationPlanSha256: c.operationPlanSha256,
     canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-    rule02Blob: 'f1b160fe8e0c3d332ac02506710024536ea90b82',
-    rule02Digest: '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f',
-    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
+    rule02Blob: '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3',
+    rule02Digest: 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d',
+    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|R_REPLAY|' + String(c.attemptId) + '|PENDING'),
@@ -2252,9 +2252,9 @@ async function executeSharedEmergencyStop(spec) {
     sessionRefCommitment: c.sessionRefCommitment,
     operationPlanSha256: c.operationPlanSha256,
     canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-    rule02Blob: 'f1b160fe8e0c3d332ac02506710024536ea90b82',
-    rule02Digest: '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f',
-    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
+    rule02Blob: '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3',
+    rule02Digest: 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d',
+    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|S_STOP|' + String(c.attemptId) + '|PENDING'),
@@ -2504,9 +2504,9 @@ export async function revokeOuterJtiInOwnedTransaction(client, registries, ident
         ? identity.operationPlanSha256
         : sha256HexBoundary(JSON.stringify({ attemptId: (plan && plan.attemptId) || 'S_REVOKE', role: 'S_REVOKE' })),
     canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-    rule02Blob: 'f1b160fe8e0c3d332ac02506710024536ea90b82',
-    rule02Digest: '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f',
-    governanceRevision: scope.governanceRevision || 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
+    rule02Blob: '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3',
+    rule02Digest: 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d',
+    governanceRevision: scope.governanceRevision || 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|UNKNOWN|' + String((plan && plan.attemptId) || 'S_REVOKE') + '|PENDING'),

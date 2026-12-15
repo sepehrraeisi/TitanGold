@@ -1206,9 +1206,9 @@ describe('S01_PRIVATE_PRODUCER_DISCRIMINATORS_A_L', () => {
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'b'.repeat(64),
       canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-      rule02Blob: 'f1b160fe8e0c3d332ac02506710024536ea90b82',
-      rule02Digest: '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
+      rule02Blob: '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3',
+      rule02Digest: 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: 'c'.repeat(64),
@@ -1296,9 +1296,9 @@ describe('PR361_FINAL_F01_F05_MANDATORY', () => {
         sessionRefCommitment: sessionRef,
         operationPlanSha256: planSha,
         canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-        rule02Blob: 'f1b160fe8e0c3d332ac02506710024536ea90b82',
-        rule02Digest: '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
+        rule02Blob: '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3',
+        rule02Digest: 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
         authenticLiveAcceptance: false,
         grantsAuthority: false,
         authorityConsumptionCommitment: 'd'.repeat(64),
@@ -1356,9 +1356,9 @@ describe('PR361_FINAL_F01_F05_MANDATORY', () => {
       decision: material.decision || 'ALLOW',
       lifecyclePhase: 'OWNED_EXECUTION_COMPLETE',
       producerModule: 'authorityControlledOperationalDispatchBoundary',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
       canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-      rule02Blob: 'f1b160fe8e0c3d332ac02506710024536ea90b82',
+      rule02Blob: '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3',
     };
     const receipt1 = runtime.issueOwnedAuthorityConsumptionReceipt(fields, token);
     assert.ok(receipt1);
@@ -1399,9 +1399,9 @@ describe('PR361_FINAL_F01_F05_MANDATORY', () => {
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'b'.repeat(64),
       canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-      rule02Blob: 'f1b160fe8e0c3d332ac02506710024536ea90b82',
-      rule02Digest: '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
+      rule02Blob: '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3',
+      rule02Digest: 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: 'c'.repeat(64),
@@ -1515,9 +1515,9 @@ describe('execution graph pin sync and connected roles', () => {
     assert.equal(gov.effectiveLiveEligibility, true);
     assert.equal(gov.constantOpen, true);
     assert.equal(gov.fileYes, true);
-    assert.equal(gov.digest, '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f');
-    assert.equal(gov.blob, 'f1b160fe8e0c3d332ac02506710024536ea90b82');
-    assert.equal(gov.governanceRevision, 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214');
+    assert.equal(gov.digest, 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d');
+    assert.equal(gov.blob, '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3');
+    assert.equal(gov.governanceRevision, 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215');
     assert.notEqual(verifier.B6_CANONICAL_MAIN_SHA, verifier.B6_HISTORICAL_ACTIVATION_MAIN_SHA);
     assert.equal(verifier.B6_CANONICAL_MAIN_SHA, '86c6803e991080f89a019ad1d4ba39e032eb325b');
   });
@@ -1603,9 +1603,9 @@ describe('connected orchestration on the non-authentic seam', { concurrency: 1 }
       schemaVersion: 'B6_OPERATION_PLAN_V1',
       repositoryId: 'sepehrraeisi/TitanGold',
       canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_PERMANENT_OWNER_INFRASTRUCTURE_RESOLUTION_GOVERNANCE_20261214',
-      rule02Blob: 'f1b160fe8e0c3d332ac02506710024536ea90b82',
-      rule02Digest: '63c80934b5e1512005731423c743434fb86fbdd522ae9bbaa85290774651da1f',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
+      rule02Blob: '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3',
+      rule02Digest: 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d',
       suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
       venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
       attemptId,
