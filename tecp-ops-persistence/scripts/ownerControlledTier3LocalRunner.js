@@ -981,6 +981,34 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
     const validatedPlan = admittedPlan
       ? validateB6OperationPlan(admittedPlan, { nowMs: Date.now() })
       : null;
+    // Fail closed on unvalidated plan before lifecycle entry. Pass only the
+    // WeakSet-branded validatedPlan.plan into the harness (session requires it).
+    if (!validatedPlan || validatedPlan.ok !== true || !validatedPlan.plan) {
+      return {
+        ok: false,
+        allowed: false,
+        decision: OWNER_RUNNER_DECISIONS.DENY_LIVE_DB_GATE_CLOSED,
+        reasons: Array.isArray(validatedPlan?.reasons) && validatedPlan.reasons.length > 0
+          ? validatedPlan.reasons
+          : ['B6_OPERATION_PLAN_REQUIRED'],
+        evidence: evidenceEnvelope({
+          failure: {
+            decision: OWNER_RUNNER_DECISIONS.DENY_LIVE_DB_GATE_CLOSED,
+            liveEligibility: false,
+          },
+          suite: {
+            suitePath: suiteCheck.suitePath,
+            purpose: 'S2_B6_OWNER_AUTHORIZED_DISPOSABLE_MUTATION_V1',
+          },
+        }),
+        postgresActions: 0,
+        dbActions: 0,
+        prepareInvocationCount: 0,
+        startInvocationCount: 0,
+        clientInvocationCount: 0,
+        liveEligibility: false,
+      };
+    }
     const expectedCurrentExecutionBinding = deriveB6ExecutionBindingFromConsumedProvenance(
       admittedProvenance,
       validatedPlan,
@@ -1013,7 +1041,7 @@ export async function invokeOwnerControlledTier3LocalRunner(request = {}, deps =
       suitePath: suiteCheck.suitePath,
       purpose: b6PurposeHint || S2_OWNER_CAPABILITY_PURPOSE_B6,
       provenance: admittedProvenance,
-      plan: admittedPlan,
+      plan: validatedPlan.plan,
       verifiedCapability: preStartAuth.capabilityVerified,
     });
     const retained = retainTrustedB6RouteEvidence(b6Route, expectedCurrentExecutionBinding);

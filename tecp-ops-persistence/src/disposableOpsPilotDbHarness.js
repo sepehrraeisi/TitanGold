@@ -5221,19 +5221,38 @@ async function evaluateB6ConnectedLiveGraph(spec) {
     const roleForPhase = typeof plan.scenarioRole === 'string' ? plan.scenarioRole : '';
     const handoffStillOpen = !Number.isSafeInteger(plan.exp) || Date.now() < plan.exp;
     let roleReceipt = sqlPhase && sqlPhase.privateRoleObservationReceipt;
+    let phaseAGateReason = null;
     if (roleForPhase === 'P_BIND_RELEASE' && roleReceipt) {
       const classifiedP = await suite.classifyConnectedRoleExecution('P_BIND_RELEASE', sqlPhase);
-      roleReceipt = classifiedP && classifiedP.semanticOutcomeMet === true ? classifiedP.receipt : null;
+      if (classifiedP && classifiedP.semanticOutcomeMet === true && classifiedP.receipt) {
+        roleReceipt = classifiedP.receipt;
+      } else {
+        phaseAGateReason = (classifiedP && typeof classifiedP.reason === 'string' && classifiedP.reason.length > 0)
+          ? classifiedP.reason
+          : 'POSITIVE_OBSERVATION_NOT_MET';
+        roleReceipt = null;
+      }
+    } else if (roleForPhase === 'P_BIND_RELEASE' && sqlPhase && sqlPhase.ok === true && !roleReceipt) {
+      phaseAGateReason = 'PRIVATE_RECEIPT_REQUIRED';
     }
     const semanticMet = roleForPhase === 'P_BIND_RELEASE'
       ? roleReceipt != null
       : Boolean(sqlPhase && sqlPhase.semanticOutcomeMet === true && roleReceipt);
     let phaseA = null;
-    if (handoffOpen && handoffStillOpen && semanticMet) {
-      phaseA = await suite.awaitConnectedPhaseA({
-        receipt: roleReceipt,
-        expMs: plan.exp,
-      });
+    if (semanticMet) {
+      if (!(handoffOpen && handoffStillOpen)) {
+        phaseAGateReason = 'HANDOFF_EXPIRED';
+      } else {
+        phaseA = await suite.awaitConnectedPhaseA({
+          receipt: roleReceipt,
+          expMs: plan.exp,
+        });
+        if (!phaseA || phaseA.staged !== true) {
+          phaseAGateReason = (phaseA && typeof phaseA.reason === 'string' && phaseA.reason.length > 0)
+            ? phaseA.reason
+            : 'DOSSIER_NOT_STAGED';
+        }
+      }
     }
     const phaseAStaged = !!(phaseA && phaseA.staged === true);
     const acknowledgementAccepted = !!(phaseA && phaseA.acknowledgementAccepted === true);
@@ -5283,9 +5302,17 @@ async function evaluateB6ConnectedLiveGraph(spec) {
         provenance: admitted.provenance || spec.provenance || null,
       });
     }
+    const baseReasons = Array.isArray(sqlPhase?.reasons) && sqlPhase.reasons.length > 0
+      ? [...sqlPhase.reasons]
+      : ['SQL_PHASE_PENDING_TEARDOWN'];
+    // Preserve pre-Phase-A gate failures (classify / expiry / staging) in reasons[].
+    // closedGraphResult decision remains DENY_LIVE_EXECUTION_AUTHORITY (fail-closed).
+    if (!phaseAStaged && phaseAGateReason && !baseReasons.includes(phaseAGateReason)) {
+      baseReasons.push(phaseAGateReason);
+    }
     return closedGraphResult(spec, {
       ok: false,
-      reasons: Object.freeze(sqlPhase?.reasons || ['SQL_PHASE_PENDING_TEARDOWN']),
+      reasons: Object.freeze(baseReasons),
       authenticLiveAcceptance: false,
       acceptanceClass: pendingSqlPhase ? 'SQL_PHASE_ACCEPTANCE' : 'STRUCTURAL_CONTRACT_VALIDATION',
       pendingSqlPhase,
