@@ -3889,9 +3889,9 @@ function harnessOwnedStructuralPlanPins() {
   // contiguous caller-SHA fallback literal checked by disposableOpsPilotDbHarness.test.js.
   return Object.freeze({
     canonicalMainSha: ['86c6803e9910', '80f89a019ad1d4ba', '39e032eb325b'].join(''),
-    governanceRevision: 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
-    rule02Blob: ['33c8400e2dba', 'ac1e66ca4030f039', 'ffb1ae9ff5e3'].join(''),
-    rule02Digest: ['a2a3b160bc9bc1c8c826fc36', '60edf779b4af15be9683d31e', '20958fb0d1ef340d'].join(''),
+    governanceRevision: 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216',
+    rule02Blob: ['94656e07ce93', '11bf8fbfc7141c30', '816e2d9c74a0'].join(''),
+    rule02Digest: ['d2f2a7a015dda029e6ee0383', '115c1d2f4ae3c2fbce6b1d52', 'adb67b454abce6b5'].join(''),
   });
 }
 
@@ -4365,9 +4365,9 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
         authenticLiveAcceptance: false,
         grantsAuthority: false,
         canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-        rule02Blob: '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3',
-        rule02Digest: 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
+        rule02Blob: '94656e07ce9311bf8fbfc7141c30816e2d9c74a0',
+        rule02Digest: 'd2f2a7a015dda029e6ee0383115c1d2f4ae3c2fbce6b1d52adb67b454abce6b5',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216',
       });
       if (sealed && sealed.ok === true && sealed.record) {
         authorityConsumptionSha256 = sealed.record.authorityConsumptionSha256;
@@ -4402,9 +4402,9 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
         grantsAuthority: false,
         producerProvenanceClass,
         canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-        rule02Blob: '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3',
-        rule02Digest: 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
+        rule02Blob: '94656e07ce9311bf8fbfc7141c30816e2d9c74a0',
+        rule02Digest: 'd2f2a7a015dda029e6ee0383115c1d2f4ae3c2fbce6b1d52adb67b454abce6b5',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216',
       });
     }
     if (sealed && sealed.ok === true && sealed.authenticLiveAcceptance === false && sealed.grantsAuthority === false) {

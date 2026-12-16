@@ -40,6 +40,7 @@ import {
 } from './disposableOpsPilotDbHarness.js';
 import {
   APPROVED_GOVERNANCE_REVISION as WRITE_LEASE_GOVERNANCE_REVISION,
+  WRITE_LEASE_DECISIONS,
   assertOwnedWriteLeaseTransaction,
   validateWriteLease,
   withOwnedWriteLeaseTransaction,
@@ -239,6 +240,22 @@ function codedFailure(code, reasons) {
   error.publicCode = code;
   if (Array.isArray(reasons)) error.publicReasons = reasons;
   return error;
+}
+
+const WRITE_LEASE_BOUNDARY_DENIAL_CODES = Object.freeze([
+  WRITE_LEASE_DECISIONS.DENY_CLIENT_NOT_IDLE,
+  WRITE_LEASE_DECISIONS.DENY_TRANSACTION_STATUS_UNVERIFIABLE,
+  WRITE_LEASE_DECISIONS.DENY_NO_TRANSACTION_OWNERSHIP,
+]);
+
+function compositionSoftDenialReasons(result, fallback) {
+  if (result && typeof result.decision === 'string' && result.decision.length > 0) {
+    return [result.decision];
+  }
+  if (result && Array.isArray(result.reasons) && result.reasons.length > 0) {
+    return result.reasons.filter((r) => typeof r === 'string' && r.length > 0);
+  }
+  return [fallback];
 }
 
 function recordPersisted(session, ids, meta) {
@@ -898,13 +915,10 @@ async function executeCanonicalMutationSequence(spec) {
         throw codedFailure('DENY_STOP_OR_REVOCATION');
       }
       await assertCanonicalMutationOuterJtiAdmission(registries, identity, plan);
-      const presented = await awaitRegistry(registries.consumeJti(jti, presentationBinding));
-      if (!presented.ok) {
-        const replay = presented.decision === 'DENY_REPLAY'
-          || (Array.isArray(presented.reasons) && presented.reasons.includes('JTI_REPLAY'));
-        throw codedFailure(replay ? 'DENY_REPLAY' : 'DENY_PRESENTATION');
-      }
-      mutationPhase = 'MUTATION';
+      // Baseline must be observed BEFORE consumeJti. consumeJti inserts the
+      // presentation row; prestateAllowsBind requires presentation ABSENT.
+      // Tip order (consume then observe) forces RECONCILIATION_UNRESOLVED on
+      // otherwise-successful BIND commits (live b6p1g3 positive-recovery DENY).
       const bindInput = internalBindInput(plan, request, identity, admission.attemptNumber);
       const auditInput = internalAuditInput(plan, request, action, admission.attemptNumber);
       const evidenceInput = internalEvidenceInput(plan, request, action, admission.attemptNumber);
@@ -924,14 +938,26 @@ async function executeCanonicalMutationSequence(spec) {
       const baseline = await observeB6CommitIdentities(client, capturedIdentity);
       baselineObservation = baseline;
       baselineAllAbsent = Object.values(baseline).every((row) => identityState(row) === 'ABSENT');
+      const presented = await awaitRegistry(registries.consumeJti(jti, presentationBinding));
+      if (!presented.ok) {
+        const replay = presented.decision === 'DENY_REPLAY'
+          || (Array.isArray(presented.reasons) && presented.reasons.includes('JTI_REPLAY'));
+        throw codedFailure(replay ? 'DENY_REPLAY' : 'DENY_PRESENTATION');
+      }
+      mutationPhase = 'MUTATION';
       if (action === 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT') {
         const bind = await bindTaskClaimLeaseInTransaction(
           client,
           bindInput,
         );
-        if (!bind || bind.ok !== true) throw codedFailure('DENY_ROLLBACK');
+        if (!bind || bind.ok !== true) {
+          throw codedFailure(
+            'DENY_ROLLBACK',
+            compositionSoftDenialReasons(bind, 'DENY_ROLLBACK'),
+          );
+        }
         const ids = idsFromBindResult(bind, request);
-        if (!ids) throw codedFailure('DENY_VALIDATION');
+        if (!ids) throw codedFailure('DENY_VALIDATION', ['IDS_FROM_BIND_RESULT']);
         returnedIds = ids;
       } else {
         const validated = await validateWriteLease(client, {
@@ -971,12 +997,27 @@ async function executeCanonicalMutationSequence(spec) {
           fencingEpoch: prior.fencingEpoch,
           expectedVersion: originalBindExpectedVersion,
         });
-        if (!released || released.ok !== true) throw codedFailure('DENY_ROLLBACK');
+        if (!released || released.ok !== true) {
+          throw codedFailure(
+            'DENY_ROLLBACK',
+            compositionSoftDenialReasons(released, 'DENY_ROLLBACK'),
+          );
+        }
       }
       const audit = await appendAuditEventInTransaction(client, auditInput);
-      if (!audit || audit.ok !== true) throw codedFailure('DENY_ROLLBACK');
+      if (!audit || audit.ok !== true) {
+        throw codedFailure(
+          'DENY_ROLLBACK',
+          compositionSoftDenialReasons(audit, 'DENY_ROLLBACK'),
+        );
+      }
       const evidence = await appendEvidenceInTransaction(client, evidenceInput);
-      if (!evidence || evidence.ok !== true) throw codedFailure('DENY_ROLLBACK');
+      if (!evidence || evidence.ok !== true) {
+        throw codedFailure(
+          'DENY_ROLLBACK',
+          compositionSoftDenialReasons(evidence, 'DENY_ROLLBACK'),
+        );
+      }
       mutationPhase = 'FINAL_GATE';
       const finalGate = await enforceFinalPreCommitCheckpoint(session, registries, jti, plan);
       if (!finalGate.ok) throw codedFailure(finalGate.code || 'DENY_STOP_OR_REVOCATION');
@@ -1113,6 +1154,24 @@ async function executeCanonicalMutationSequence(spec) {
     activeOwnedClients.delete(client);
 
     const code = error && typeof error.publicCode === 'string' ? error.publicCode : null;
+    const leaseCode = error && typeof error.code === 'string' && WRITE_LEASE_BOUNDARY_DENIAL_CODES.includes(error.code)
+      ? error.code
+      : null;
+    // Attribution leaf reasons (idle / soft composition deny). Must NOT short-circuit
+    // observe → classifyB6IdentityReconciliation → mandatory session invalidation.
+    const attributedLeaves = [];
+    if (leaseCode) attributedLeaves.push(leaseCode);
+    if (
+      code === 'DENY_ROLLBACK'
+      && Array.isArray(error.publicReasons)
+      && error.publicReasons.length > 0
+    ) {
+      for (const reason of error.publicReasons) {
+        if (typeof reason === 'string' && reason.length > 0 && !attributedLeaves.includes(reason)) {
+          attributedLeaves.push(reason);
+        }
+      }
+    }
     if (
       mutationPhase === 'PRE'
       && (code === 'DENY_REPLAY' || code === 'DENY_PRESENTATION' || code === 'DENY_STOP_OR_REVOCATION' || code === 'DENY_REVOKED')
@@ -1156,10 +1215,13 @@ async function executeCanonicalMutationSequence(spec) {
       invalidateB6AuthorizedLabSession(session, outcome);
     }
     const decision = outcomeDecision(outcome);
+    const reasons = attributedLeaves.length > 0
+      ? Object.freeze([...attributedLeaves, outcome, 'NO_BLIND_RETRY'])
+      : Object.freeze([outcome, 'NO_BLIND_RETRY']);
     return Object.freeze({
       ok: false,
       decision,
-      reasons: Object.freeze([outcome, 'NO_BLIND_RETRY']),
+      reasons,
       acceptanceClass: B6_ACCEPTANCE_STRUCTURAL,
       authenticLiveAcceptance: false,
       authenticMutationAuthority: false,
@@ -1468,9 +1530,9 @@ function commonObsFields(spec) {
   const operationPlanSha256 = spec.operationPlanSha256;
   const plan = spec.plan || null;
   const approvedMain = '86c6803e991080f89a019ad1d4ba39e032eb325b';
-  const approvedBlob = '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3';
-  const approvedDigest = 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d';
-  const approvedGov = 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215';
+  const approvedBlob = '94656e07ce9311bf8fbfc7141c30816e2d9c74a0';
+  const approvedDigest = 'd2f2a7a015dda029e6ee0383115c1d2f4ae3c2fbce6b1d52adb67b454abce6b5';
+  const approvedGov = 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216';
   // Governance evidence pins remain the approved baseline / Rule02 tip after this Governance.
   // Execution HEAD and plan Rule02 bindings are carried by grant.pinnedMainSha / plan fields / consumed provenance.
   const canonicalMainSha = approvedMain;
@@ -1918,9 +1980,9 @@ async function executeSharedReplaySeed(spec) {
     sessionRefCommitment: c.sessionRefCommitment,
     operationPlanSha256: c.operationPlanSha256,
     canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-    rule02Blob: '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3',
-    rule02Digest: 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d',
-    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
+    rule02Blob: '94656e07ce9311bf8fbfc7141c30816e2d9c74a0',
+    rule02Digest: 'd2f2a7a015dda029e6ee0383115c1d2f4ae3c2fbce6b1d52adb67b454abce6b5',
+    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|R_REPLAY|' + String(c.attemptId) + '|PENDING'),
@@ -2088,9 +2150,9 @@ async function executeSharedReplayProbe(spec) {
     sessionRefCommitment: c.sessionRefCommitment,
     operationPlanSha256: c.operationPlanSha256,
     canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-    rule02Blob: '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3',
-    rule02Digest: 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d',
-    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
+    rule02Blob: '94656e07ce9311bf8fbfc7141c30816e2d9c74a0',
+    rule02Digest: 'd2f2a7a015dda029e6ee0383115c1d2f4ae3c2fbce6b1d52adb67b454abce6b5',
+    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|R_REPLAY|' + String(c.attemptId) + '|PENDING'),
@@ -2252,9 +2314,9 @@ async function executeSharedEmergencyStop(spec) {
     sessionRefCommitment: c.sessionRefCommitment,
     operationPlanSha256: c.operationPlanSha256,
     canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-    rule02Blob: '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3',
-    rule02Digest: 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d',
-    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
+    rule02Blob: '94656e07ce9311bf8fbfc7141c30816e2d9c74a0',
+    rule02Digest: 'd2f2a7a015dda029e6ee0383115c1d2f4ae3c2fbce6b1d52adb67b454abce6b5',
+    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|S_STOP|' + String(c.attemptId) + '|PENDING'),
@@ -2504,9 +2566,9 @@ export async function revokeOuterJtiInOwnedTransaction(client, registries, ident
         ? identity.operationPlanSha256
         : sha256HexBoundary(JSON.stringify({ attemptId: (plan && plan.attemptId) || 'S_REVOKE', role: 'S_REVOKE' })),
     canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-    rule02Blob: '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3',
-    rule02Digest: 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d',
-    governanceRevision: scope.governanceRevision || 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215',
+    rule02Blob: '94656e07ce9311bf8fbfc7141c30816e2d9c74a0',
+    rule02Digest: 'd2f2a7a015dda029e6ee0383115c1d2f4ae3c2fbce6b1d52adb67b454abce6b5',
+    governanceRevision: scope.governanceRevision || 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|UNKNOWN|' + String((plan && plan.attemptId) || 'S_REVOKE') + '|PENDING'),
@@ -2994,10 +3056,71 @@ function createInertNonAuthenticClient(profile = 'ALL_ABSENT', seed = null) {
   const evidenceByIdem = new Map();
   const auditByEvent = new Map();
   const evidenceById = new Map();
+  // Tracks durable consumeJti INSERT so observeB6CommitIdentities can see PRESENT
+  // presentation after consume (reproduces tip prestate-order leaf under inert SQL).
+  const presentedJtis = new Set();
+  let inertInTxn = false;
+  let ownedMarker = null;
   const client = {
     async query(sql, params) {
       const text = String(sql || '');
       calls.push(text.split('\n', 1)[0].slice(0, 80));
+      if (text === 'BEGIN') {
+        inertInTxn = true;
+        return { rowCount: 0, rows: [] };
+      }
+      if (text === 'COMMIT') {
+        inertInTxn = false;
+        ownedMarker = null;
+        return { rowCount: 0, rows: [] };
+      }
+      if (text === 'ROLLBACK') {
+        rememberedClaim = null;
+        seededLeaseKey = null;
+        leaseReleased = false;
+        seededFencingEpoch = 1;
+        presentedJtis.clear();
+        inertInTxn = false;
+        ownedMarker = null;
+        return { rowCount: 0, rows: [] };
+      }
+      if (text.startsWith('SELECT set_config') || text.includes('set_config(')) {
+        // markOwnedTransaction / GUC ownership marker
+        if (Array.isArray(params) && params.length >= 2) ownedMarker = params[1];
+        else ownedMarker = 'TECP_DLP_WRITE_LEASE_TXN_OWNER_V1';
+        return { rowCount: 1, rows: [{}] };
+      }
+      if (text.includes('pg_current_xact_id_if_assigned') || text.includes('transaction_read_only')) {
+        return {
+          rowCount: 1,
+          rows: [{ txn_ro: 'off', in_txn: inertInTxn === true }],
+        };
+      }
+      if (
+        (profile === 'SEED_COMMIT' || profile === 'SHARED_OFFLINE_BIND_RELEASE')
+        && text.includes('INSERT INTO tecp_ops_authority_jti_presentation')
+      ) {
+        const jti = Array.isArray(params) ? params[0] : null;
+        if (typeof jti === 'string' && jti.length > 0) presentedJtis.add(jti);
+        return { rowCount: 1, rows: [{ jti }] };
+      }
+      if (
+        (profile === 'SEED_COMMIT' || profile === 'SHARED_OFFLINE_BIND_RELEASE')
+        && text.includes('FROM tecp_ops_authority_revocation')
+      ) {
+        return { rowCount: 0, rows: [] };
+      }
+      if (
+        (profile === 'SEED_COMMIT' || profile === 'SHARED_OFFLINE_BIND_RELEASE')
+        && text.includes('FROM tecp_ops_authority_jti_presentation')
+        && !text.includes('INSERT INTO')
+      ) {
+        const jti = Array.isArray(params) ? params[0] : null;
+        if (typeof jti === 'string' && presentedJtis.has(jti)) {
+          return { rowCount: 1, rows: [{ jti, present: 1 }] };
+        }
+        // Fall through to shared observation block for ABSENT baseline.
+      }
       if ((profile === 'SEED_COMMIT' || profile === 'SHARED_OFFLINE_BIND_RELEASE') && text !== 'BEGIN' && text !== 'COMMIT' && text !== 'ROLLBACK') {
         if (text.includes('pg_advisory_xact_lock')) return { rowCount: 1, rows: [{}] };
         if (text.includes('dlp_task_claim_composition_idempotency') || text.includes('dlp_write_acquire_idempotency')) {
@@ -3101,7 +3224,6 @@ function createInertNonAuthenticClient(profile = 'ALL_ABSENT', seed = null) {
           };
         }
       }
-      if (text === 'ROLLBACK') { rememberedClaim = null; seededLeaseKey = null; leaseReleased = false; seededFencingEpoch = 1; }
       if ((profile === 'SEED_COMMIT' || profile === 'SHARED_OFFLINE_BIND_RELEASE')
         && text.includes('INSERT INTO dlp_audit_event')) {
         const p = Array.isArray(params) ? params : [];
@@ -3181,7 +3303,8 @@ function createInertNonAuthenticClient(profile = 'ALL_ABSENT', seed = null) {
       }
       if (text.startsWith('SELECT set_config')) return { rowCount: 1, rows: [{}] };
       if (text.includes('current_setting')) {
-        return { rowCount: 1, rows: [{ owner: 'TECP_DLP_WRITE_LEASE_TXN_OWNER_V1' }] };
+        const token = ownedMarker || 'TECP_DLP_WRITE_LEASE_TXN_OWNER_V1';
+        return { rowCount: 1, rows: [{ owner: token, owned: token }] };
       }
       if (profile === 'UNAVAILABLE' && text.startsWith('SELECT ')) {
         const error = new Error('INERT_OBSERVATION_UNAVAILABLE');
@@ -3356,6 +3479,27 @@ export function createTestOnlyB6DispatchDouble(options = {}) {
       }, async (admission) => {
         state.commitAttempts += 1;
         if (options.stopActive === true) triggerB6SessionEmergencyStop(session);
+        // Non-authorizing facility: durable registry SQL on inert client so
+        // consumeJti INSERT is visible to observeB6CommitIdentities (presentation).
+        if (options.durableOwnedRegistries === true) {
+          const plan = getB6SessionPlan(session);
+          const inert = createInertNonAuthenticClient('SHARED_OFFLINE_BIND_RELEASE');
+          const durableRegistries = createDurableAuthorityRegistries(inert.client, {
+            issuerId: 'TEST_ONLY',
+            audience: plan && plan.venue ? plan.venue : 'TEST_ONLY',
+            requireOwnedTxn: true,
+          });
+          const sequence = await executeCanonicalMutationSequence({
+            session,
+            request,
+            admission,
+            action: 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT',
+            authentic: false,
+            client: inert.client,
+            registries: durableRegistries,
+          });
+          return Object.freeze({ ...sequence, commitAttempts: state.commitAttempts, testOnly: true });
+        }
         if (options.sharedOfflineMechanics === true) {
           return executeSharedBind({
             session,
