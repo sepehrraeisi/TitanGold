@@ -4237,6 +4237,65 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
 
 });
 
+  it('Phase B sessionRef must not be replaced by sessionRefCommitment after Phase A', () => {
+    const producer = readFileSync(new URL('../src/disposableOpsPilotDbHarness.js', import.meta.url), 'utf8');
+    // Defect class: follow-up sessionRef overwritten with phaseA.sessionRefCommitment breaks samePrivateBinding.
+    assert.equal(producer.includes('sessionRef: phaseAStaged && phaseA.sessionRefCommitment'), false);
+    assert.equal(producer.includes('sessionRef: phaseAStaged && phaseA.sessionRefCommitment ? phaseA.sessionRefCommitment'), false);
+    // Commitment retained on its own field; private sessionRef prefers pendingSqlPhase.sessionRef.
+    assert.equal(producer.includes('sessionRefCommitment: phaseAStaged && typeof phaseA.sessionRefCommitment'), true);
+    assert.equal(producer.includes('pendingSqlPhase.sessionRef'), true);
+  });
+
+  it('Phase B signing-body open exports cleanup-receipt and lifecycle-observation witnesses', () => {
+    const runtime = readFileSync(new URL('../src/b6OwnerAuthorizedDisposableMutationRuntime.js', import.meta.url), 'utf8');
+    assert.equal(runtime.includes("protectedPath(transferRoot, attested.record.attemptId, 'cleanup-receipt.json')"), true);
+    assert.equal(runtime.includes("protectedPath(transferRoot, attested.record.attemptId, 'lifecycle-observation.json')"), true);
+    assert.equal(runtime.includes("source: 'LIFECYCLE_OWNER'"), true);
+    // Must not invent private sessionRef into the Owner-readable observation witness.
+    const witnessSlice = runtime.slice(
+      runtime.indexOf("protectedPath(transferRoot, attested.record.attemptId, 'lifecycle-observation.json')"),
+      runtime.indexOf('const signatureOpenAt = Math.trunc(statSync(signingPath).mtimeMs)'),
+    );
+    assert.equal(witnessSlice.includes('sessionRef:'), false);
+    assert.equal(witnessSlice.includes('sessionRefCommitment: state.sessionRefCommitment'), true);
+  });
+
+  it('finalize rejects commitment-as-sessionRef against sqlPhase jtiSha256 sessionRef', async () => {
+    const suite = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
+    const { createHash } = await import('node:crypto');
+    const jtiSha = 'ab'.repeat(32);
+    const commitment = createHash('sha256').update(jtiSha, 'utf8').digest('hex');
+    const sqlPhase = {
+      ok: true,
+      acceptanceClass: 'SQL_PHASE_ACCEPTANCE',
+      attemptId: 'b6p1g4-fixture',
+      sessionRef: jtiSha,
+      operationPlanSha256: 'cd'.repeat(32),
+      cases: [],
+    };
+    const lifecycleCommitment = {
+      ok: true,
+      acceptanceKind: suite.B6_LIFECYCLE_ACCEPTANCE,
+      source: 'LIFECYCLE_OWNER',
+      producer: 'BOUNDARY_OR_LIFECYCLE',
+      clientEndValidated: true,
+      stopValidated: true,
+      cleanupValidated: true,
+      attemptId: 'b6p1g4-fixture',
+      sessionRef: commitment,
+      operationPlanSha256: 'cd'.repeat(32),
+    };
+    const mismatch = suite.finalizeB6AuthenticAggregate(sqlPhase, lifecycleCommitment);
+    assert.equal(mismatch.ok, false);
+    assert.ok(mismatch.reasons.includes('ATTEMPT_SESSION_PLAN_MISMATCH'));
+    const lifecycleMatched = { ...lifecycleCommitment, sessionRef: jtiSha };
+    const matched = suite.finalizeB6AuthenticAggregate(sqlPhase, lifecycleMatched);
+    // Still non-authentic without producer latches / cases — but must NOT be ATTEMPT_SESSION_PLAN_MISMATCH.
+    assert.equal(matched.ok, false);
+    assert.equal(matched.reasons.includes('ATTEMPT_SESSION_PLAN_MISMATCH'), false);
+  });
+
 describe('PR355 final evidence-contract independent proof negatives', () => {
   it('fails closed on incorrect context classification identity revision and outcome', async () => {
     const { readFileSync } = await import('node:fs');

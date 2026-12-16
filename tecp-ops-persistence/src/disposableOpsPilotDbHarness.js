@@ -4693,7 +4693,10 @@ async function executeB6OwnedLifecycle(input, mode) {
     const suite = await import('./b6OwnerAuthorizedDisposableMutationRuntime.js');
     const producerBinding = {
       attemptId: typeof followUp.attemptId === 'string' ? followUp.attemptId : '',
-      sessionRef: typeof followUp.sessionRef === 'string' ? followUp.sessionRef : '',
+      // Prefer SQL-phase private sessionRef so finalize samePrivateBinding cannot drift to commitment.
+      sessionRef: (pendingSqlPhase && typeof pendingSqlPhase.sessionRef === 'string' && pendingSqlPhase.sessionRef.length > 0)
+        ? pendingSqlPhase.sessionRef
+        : (typeof followUp.sessionRef === 'string' ? followUp.sessionRef : ''),
       operationPlanSha256: typeof followUp.operationPlanSha256 === 'string' ? followUp.operationPlanSha256 : '',
     };
     const lifecycleReceipt = suite.issueOwnedLifecycleReceipt({
@@ -5285,7 +5288,13 @@ async function evaluateB6ConnectedLiveGraph(spec) {
         ...admitted,
         pendingSqlPhase,
         attemptId: phaseAStaged && phaseA.attemptId ? phaseA.attemptId : (typeof admitted.attemptId === 'string' ? admitted.attemptId : attemptId),
-        sessionRef: phaseAStaged && phaseA.sessionRefCommitment ? phaseA.sessionRefCommitment : (typeof admitted.sessionRef === 'string' ? admitted.sessionRef : sessionRef),
+        // Keep private sessionRef (= sqlPhase / jtiSha256). Never overwrite with sessionRefCommitment.
+        sessionRef: (pendingSqlPhase && typeof pendingSqlPhase.sessionRef === 'string' && pendingSqlPhase.sessionRef.length > 0)
+          ? pendingSqlPhase.sessionRef
+          : (typeof admitted.sessionRef === 'string' && admitted.sessionRef.length > 0 ? admitted.sessionRef : sessionRef),
+        sessionRefCommitment: phaseAStaged && typeof phaseA.sessionRefCommitment === 'string' && phaseA.sessionRefCommitment.length > 0
+          ? phaseA.sessionRefCommitment
+          : (typeof admitted.sessionRefCommitment === 'string' ? admitted.sessionRefCommitment : null),
         operationPlanSha256: phaseAStaged && phaseA.operationPlanSha256
           ? phaseA.operationPlanSha256
           : (typeof admitted.operationPlanSha256 === 'string' ? admitted.operationPlanSha256 : operationPlanSha256),

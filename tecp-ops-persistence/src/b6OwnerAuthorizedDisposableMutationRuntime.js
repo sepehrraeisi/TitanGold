@@ -1789,6 +1789,37 @@ export async function completeConnectedPhaseB(input = {}) {
   if (!signingPath) return downgradePhaseB('SIGNING_BODY_PATH_REJECTED');
   if (!(Date.now() < phaseBDeadline)) return downgradePhaseB('PHASE_B_DEADLINE_EXPIRED');
   writeFileSync(signingPath, canonical, { mode: 0o640 });
+  // Owner-retainable Phase B witnesses (same transfer attempt dir as signing-body).
+  // Derived only from already-accepted lifecycle + ack-bound dossierSha256; not an authority expansion.
+  const cleanupReceiptPath = protectedPath(transferRoot, attested.record.attemptId, 'cleanup-receipt.json');
+  const lifecycleObservationPath = protectedPath(transferRoot, attested.record.attemptId, 'lifecycle-observation.json');
+  if (cleanupReceiptPath && lifecycleObservationPath) {
+    const cleanupReceiptBody = JSON.stringify({
+      ok: true,
+      decision: 'ALLOW',
+      reasons: ['LIFECYCLE_ACCEPTANCE'],
+      cleanupEvidence: {
+        clientEndValidated: lifecycle.clientEndValidated === true,
+        stopValidated: lifecycle.stopValidated === true,
+        cleanupValidated: lifecycle.cleanupValidated === true,
+      },
+      dossierSha256: state.dossierSha256,
+      attemptId: attested.record.attemptId,
+    });
+    const lifecycleObservationBody = JSON.stringify({
+      source: 'LIFECYCLE_OWNER',
+      producer: 'BOUNDARY_OR_LIFECYCLE',
+      clientEndValidated: lifecycle.clientEndValidated === true,
+      stopValidated: lifecycle.stopValidated === true,
+      cleanupValidated: lifecycle.cleanupValidated === true,
+      dossierSha256: state.dossierSha256,
+      attemptId: attested.record.attemptId,
+      operationPlanSha256: lifecycle.operationPlanSha256,
+      sessionRefCommitment: state.sessionRefCommitment,
+    });
+    writeFileSync(cleanupReceiptPath, `${cleanupReceiptBody}\n`, { mode: 0o640 });
+    writeFileSync(lifecycleObservationPath, `${lifecycleObservationBody}\n`, { mode: 0o640 });
+  }
   const signatureOpenAt = Math.trunc(statSync(signingPath).mtimeMs);
   if (typeof input.afterUnsignedBody === 'function' && nonAuthenticFixtureKeys.has(input.fixtureSignatureSeam)) {
     input.afterUnsignedBody({
