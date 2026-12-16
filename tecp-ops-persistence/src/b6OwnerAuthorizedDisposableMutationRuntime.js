@@ -434,16 +434,39 @@ function boundaryEvidenceCounts(result) {
   return { sqlAttempted, sqlObservedSuccess };
 }
 
+function selectBindApiDenialReason(bound) {
+  // Preserve fail-closed denial. Do not invent success. Prefer the boundary's
+  // specific reason so AUTHORIZED_BIND_COMMITTED is not mistaken for a commit.
+  if (!bound || typeof bound !== 'object') return 'BIND';
+  if (Array.isArray(bound.reasons)) {
+    for (const reason of bound.reasons) {
+      if (typeof reason === 'string' && reason.length > 0 && reason !== 'NO_BLIND_RETRY') {
+        return reason;
+      }
+    }
+  }
+  if (typeof bound.decision === 'string' && bound.decision.length > 0 && bound.decision !== 'ALLOW') {
+    return bound.decision;
+  }
+  return 'BIND';
+}
+
 async function caseBind(ctx) {
   const rejected = rejectCallerShapedCase(ctx);
   if (rejected) return { ok: false, reason: rejected };
+  // Distinguish missing session evidence from bind-API denial before mutation.
+  // Retained live reasons [AUTHORIZED_BIND_COMMITTED, BIND] previously conflated both.
+  const evidenceBefore = sessionEvidence(ctx);
+  if (!evidenceBefore) return { ok: false, reason: 'BIND_SESSION_EVIDENCE' };
   captureB6TerminalEvidenceSnapshot(ctx.session);
   const bound = await bindTaskClaimLeaseWithLifecycleTicket(ctx.session, ctx.bindRequest, ctx.lifecycleTicket);
   if (!bound || bound.ok !== true || bound.testOnly === true || bound.authenticLiveAcceptance !== true) {
-    return { ok: false, reason: bound && bound.testOnly === true ? 'TEST_ONLY_NOT_AUTHENTIC' : 'BIND' };
+    if (bound && bound.testOnly === true) return { ok: false, reason: 'TEST_ONLY_NOT_AUTHENTIC' };
+    return { ok: false, reason: selectBindApiDenialReason(bound) };
   }
+  // Post-bind session evidence is mandatory. Pre-bind evidence must not substitute.
   const evidence = sessionEvidence(ctx);
-  if (!evidence) return { ok: false, reason: 'BIND' };
+  if (!evidence) return { ok: false, reason: 'BIND_SESSION_EVIDENCE' };
   const observed = bound.identityObservation;
   const counts = boundaryEvidenceCounts(bound);
   const fencingEpochPresent = dbIntegerPresent(observed?.lease?.fencingEpoch);
@@ -2994,9 +3017,9 @@ export const B6_HISTORICAL_ACTIVATION_RULE02_BLOB = '2901264c960427fe059024e515b
 export const B6_HISTORICAL_ACTIVATION_RULE02_SHA256 = 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c';
 export const B6_HISTORICAL_ACTIVATION_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212';
 export const B6_APPROVED_CANONICAL_MAIN_SHA = '86c6803e991080f89a019ad1d4ba39e032eb325b';
-export const B6_APPROVED_RULE02_BLOB = '33c8400e2dbaac1e66ca4030f039ffb1ae9ff5e3';
-export const B6_APPROVED_RULE02_SHA256 = 'a2a3b160bc9bc1c8c826fc3660edf779b4af15be9683d31e20958fb0d1ef340d';
-export const B6_APPROVED_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_LIVE_TICKET_INPUT_CORRECTION_GOVERNANCE_20261215';
+export const B6_APPROVED_RULE02_BLOB = '94656e07ce9311bf8fbfc7141c30816e2d9c74a0';
+export const B6_APPROVED_RULE02_SHA256 = 'd2f2a7a015dda029e6ee0383115c1d2f4ae3c2fbce6b1d52adb67b454abce6b5';
+export const B6_APPROVED_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216';
 export const B6_CONNECTED_ROLE_EXECUTORS = Object.freeze({
   P_BIND_RELEASE: 'POSITIVE_BIND_RELEASE',
   R_REPLAY: 'COMMITTED_OPERATIONAL_REPLAY',
