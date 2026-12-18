@@ -3889,7 +3889,7 @@ function harnessOwnedStructuralPlanPins() {
   // contiguous caller-SHA fallback literal checked by disposableOpsPilotDbHarness.test.js.
   return Object.freeze({
     canonicalMainSha: ['86c6803e9910', '80f89a019ad1d4ba', '39e032eb325b'].join(''),
-    governanceRevision: 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216',
+    governanceRevision: 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218',
     rule02Blob: ['94656e07ce93', '11bf8fbfc7141c30', '816e2d9c74a0'].join(''),
     rule02Digest: ['d2f2a7a015dda029e6ee0383', '115c1d2f4ae3c2fbce6b1d52', 'adb67b454abce6b5'].join(''),
   });
@@ -4365,9 +4365,9 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
         authenticLiveAcceptance: false,
         grantsAuthority: false,
         canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-        rule02Blob: '94656e07ce9311bf8fbfc7141c30816e2d9c74a0',
-        rule02Digest: 'd2f2a7a015dda029e6ee0383115c1d2f4ae3c2fbce6b1d52adb67b454abce6b5',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216',
+        rule02Blob: 'b18bc7050a45b014d884d8aa6a4363f5b986b09e',
+        rule02Digest: '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218',
       });
       if (sealed && sealed.ok === true && sealed.record) {
         authorityConsumptionSha256 = sealed.record.authorityConsumptionSha256;
@@ -4402,9 +4402,9 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
         grantsAuthority: false,
         producerProvenanceClass,
         canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-        rule02Blob: '94656e07ce9311bf8fbfc7141c30816e2d9c74a0',
-        rule02Digest: 'd2f2a7a015dda029e6ee0383115c1d2f4ae3c2fbce6b1d52adb67b454abce6b5',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216',
+        rule02Blob: 'b18bc7050a45b014d884d8aa6a4363f5b986b09e',
+        rule02Digest: '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218',
       });
     }
     if (sealed && sealed.ok === true && sealed.authenticLiveAcceptance === false && sealed.grantsAuthority === false) {

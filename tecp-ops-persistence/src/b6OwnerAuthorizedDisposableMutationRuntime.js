@@ -5,7 +5,7 @@
  */
 
 import { createHash, createPublicKey, generateKeyPairSync, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
-import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { resolve as pathResolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { OPS_PILOT_B6_LIVE_ELIGIBILITY, isB6HarnessInvocationContext } from './disposableOpsPilotDbHarness.js';
@@ -1175,6 +1175,197 @@ const PROTECTED_ACK_ORIGIN = 'S2_B6_PROTECTED_OWNER_ACK_V1';
 const TEST_ACK_ORIGIN = 'TEST_ONLY_NON_AUTHORITATIVE';
 const CLEANUP_RESERVE_MS = 20000;
 const PHASE_B_RESERVE_MS = 30000;
+
+const PROTECTED_SIGNATURE_ACTIVATION_ROOT = '/etc/titangold/s2-b6/signature-activation';
+export const PROTECTED_OWNER_SIGNATURE_ACTIVATION_ORIGIN = 'S2_B6_PROTECTED_OWNER_SIGNATURE_ACTIVATION_V1';
+const consumedProtectedActivations = new Set();
+const consumedFixtureActivations = new Set();
+
+export function assertSharedSignatureActivationFormula(record, options = {}) {
+  if (!record || typeof record !== 'object') {
+    return { ok: false, decision: 'DENY_ACTIVATION_PAYLOAD', reasons: ['PAYLOAD_MISSING'] };
+  }
+  const reasons = [];
+  if (record.schemaVersion !== PROTECTED_OWNER_SIGNATURE_ACTIVATION_ORIGIN) reasons.push('SCHEMA_VERSION');
+  if (record.origin !== PROTECTED_OWNER_SIGNATURE_ACTIVATION_ORIGIN) reasons.push('ORIGIN');
+  if (record.authoritative !== true) reasons.push('AUTHORITATIVE');
+  if (typeof record.attemptId !== 'string' || !safeAttemptDir(record.attemptId)) reasons.push('ATTEMPT_ID');
+  if (typeof record.contentSha256 !== 'string' || !isSha256Hex(record.contentSha256)) reasons.push('CONTENT_SHA256');
+  if (options.fixtureFlexibleWindow === true) {
+    if (!Number.isSafeInteger(record.signatureWindowMs) || record.signatureWindowMs < 0) reasons.push('SIGNATURE_WINDOW');
+  } else if (record.signatureWindowMs !== PHASE_B_RESERVE_MS) {
+    reasons.push('SIGNATURE_WINDOW');
+  }
+  for (const k of ['signatureOpenAtMs', 'phaseBDeadlineMs', 'signatureDeadlineMs', 'activatedAtMs']) {
+    if (!Number.isSafeInteger(record[k]) || record[k] < 0) reasons.push(k);
+  }
+  if (record.activatedAtMs !== record.signatureOpenAtMs) reasons.push('ACTIVATED_AT_OPEN_MISMATCH');
+  if (reasons.length) return { ok: false, decision: 'DENY_ACTIVATION_PAYLOAD', reasons };
+  const expected = Math.min(record.phaseBDeadlineMs, record.signatureOpenAtMs + record.signatureWindowMs);
+  if (record.signatureDeadlineMs !== expected) {
+    return { ok: false, decision: 'DENY_ACTIVATION_FORMULA', reasons: ['SIGNATURE_DEADLINE_FORMULA'] };
+  }
+  return { ok: true, decision: 'ALLOW_ACTIVATION_FORMULA', reasons: [] };
+}
+
+function verifyActivationOriginStat(st) {
+  return st && !st.isSymbolicLink() && st.isFile() && st.uid === 0 && (st.mode & 0o022) === 0;
+}
+
+export function readProtectedOwnerSignatureActivation(attemptId, contentSha256, phaseBDeadlineMs) {
+  const actPath = protectedPath(PROTECTED_SIGNATURE_ACTIVATION_ROOT, attemptId, 'activation.json');
+  if (!actPath || !isSha256Hex(contentSha256) || !Number.isSafeInteger(phaseBDeadlineMs)) {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'ACTIVATION_BINDING_REQUIRED' });
+  }
+  const reuseKey = `${attemptId}:${contentSha256}`;
+  if (consumedProtectedActivations.has(reuseKey)) {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'STALE_ACTIVATION_REUSE' });
+  }
+  let st;
+  try { st = lstatSync(actPath); } catch {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'ACTIVATION_ABSENT' });
+  }
+  if (!verifyActivationOriginStat(st)) {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'ACTIVATION_ORIGIN_REJECTED' });
+  }
+  const parent = actPath.slice(0, actPath.lastIndexOf('/'));
+  let parentSt;
+  try { parentSt = lstatSync(parent); } catch {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'ACTIVATION_ORIGIN_REJECTED' });
+  }
+  if (parentSt.isSymbolicLink() || !parentSt.isDirectory() || parentSt.uid !== 0 || (parentSt.mode & 0o022) !== 0) {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'ACTIVATION_ORIGIN_REJECTED' });
+  }
+  const read = readBoundedNoFollow(actPath, 4096);
+  if (read.ok !== true) {
+    return Object.freeze({ ok: false, authoritative: false, reason: read.reason || 'ACTIVATION_UNREADABLE' });
+  }
+  if (!read.opened || read.opened.isFile !== true || read.opened.uid !== 0
+    || (read.opened.mode & 0o022) !== 0 || read.opened.dev !== st.dev || read.opened.ino !== st.ino) {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'ACTIVATION_ORIGIN_REJECTED' });
+  }
+  let parsed;
+  try { parsed = JSON.parse(read.text); } catch {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'ACTIVATION_MALFORMED' });
+  }
+  const formula = assertSharedSignatureActivationFormula(parsed);
+  if (formula.ok !== true) {
+    return Object.freeze({ ok: false, authoritative: false, reason: formula.decision, reasons: formula.reasons });
+  }
+  if (parsed.attemptId !== attemptId || parsed.contentSha256 !== contentSha256) {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'ACTIVATION_BINDING_MISMATCH' });
+  }
+  if (parsed.phaseBDeadlineMs > phaseBDeadlineMs) {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'ACTIVATION_PHASE_B_CAP_EXCEEDED' });
+  }
+  consumedProtectedActivations.add(reuseKey);
+  return Object.freeze({
+    ok: true,
+    authoritative: true,
+    reason: 'PROTECTED_OWNER_SIGNATURE_ACTIVATION',
+    record: Object.freeze({ ...parsed }),
+    sharedSignatureDeadlineMs: parsed.signatureDeadlineMs,
+    signatureOpenAtMs: parsed.signatureOpenAtMs,
+    signatureWindowMs: parsed.signatureWindowMs,
+    phaseBDeadlineMs: parsed.phaseBDeadlineMs,
+  });
+}
+
+export function readFixtureOwnerSignatureActivation(fixtureRoot, attemptId, contentSha256, phaseBDeadlineMs) {
+  if (typeof fixtureRoot !== 'string' || fixtureRoot.length === 0) {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'FIXTURE_ACTIVATION_ROOT_REQUIRED' });
+  }
+  const root = pathResolve(fixtureRoot);
+  if (root === PROTECTED_SIGNATURE_ACTIVATION_ROOT || root.startsWith('/etc/titangold/')) {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'FIXTURE_ACTIVATION_PRODUCTION_ROOT_FORBIDDEN' });
+  }
+  if (!isSha256Hex(contentSha256) || !safeAttemptDir(attemptId) || !Number.isSafeInteger(phaseBDeadlineMs)) {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'ACTIVATION_BINDING_REQUIRED' });
+  }
+  const reuseKey = `fixture:${root}:${attemptId}:${contentSha256}`;
+  if (consumedFixtureActivations.has(reuseKey)) {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'STALE_ACTIVATION_REUSE' });
+  }
+  const actPath = protectedPath(root, attemptId, 'activation.json');
+  if (!actPath) {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'ACTIVATION_BINDING_REQUIRED' });
+  }
+  let st;
+  try { st = lstatSync(actPath); } catch {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'ACTIVATION_ABSENT' });
+  }
+  if (st.isSymbolicLink() || !st.isFile() || (st.mode & 0o022) !== 0) {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'ACTIVATION_ORIGIN_REJECTED' });
+  }
+  const read = readBoundedNoFollow(actPath, 4096);
+  if (read.ok !== true) {
+    return Object.freeze({ ok: false, authoritative: false, reason: read.reason || 'ACTIVATION_UNREADABLE' });
+  }
+  let parsed;
+  try { parsed = JSON.parse(read.text); } catch {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'ACTIVATION_MALFORMED' });
+  }
+  const formula = assertSharedSignatureActivationFormula(parsed, { fixtureFlexibleWindow: true });
+  if (formula.ok !== true) {
+    return Object.freeze({ ok: false, authoritative: false, reason: formula.decision, reasons: formula.reasons });
+  }
+  if (parsed.attemptId !== attemptId || parsed.contentSha256 !== contentSha256) {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'ACTIVATION_BINDING_MISMATCH' });
+  }
+  if (parsed.phaseBDeadlineMs > phaseBDeadlineMs) {
+    return Object.freeze({ ok: false, authoritative: false, reason: 'ACTIVATION_PHASE_B_CAP_EXCEEDED' });
+  }
+  consumedFixtureActivations.add(reuseKey);
+  return Object.freeze({
+    ok: true,
+    authoritative: false,
+    reason: 'FIXTURE_OWNER_SIGNATURE_ACTIVATION',
+    record: Object.freeze({ ...parsed }),
+    sharedSignatureDeadlineMs: parsed.signatureDeadlineMs,
+    signatureOpenAtMs: parsed.signatureOpenAtMs,
+    signatureWindowMs: parsed.signatureWindowMs,
+    phaseBDeadlineMs: parsed.phaseBDeadlineMs,
+    grantsAuthority: false,
+  });
+}
+
+export function writeFixtureOwnerSignatureActivation(fixtureRoot, record) {
+  if (typeof fixtureRoot !== 'string' || fixtureRoot.length === 0) {
+    throw new Error('FIXTURE_ACTIVATION_ROOT_REQUIRED');
+  }
+  const root = pathResolve(fixtureRoot);
+  if (root === PROTECTED_SIGNATURE_ACTIVATION_ROOT || root.startsWith('/etc/titangold/')) {
+    throw new Error('FIXTURE_ACTIVATION_PRODUCTION_ROOT_FORBIDDEN');
+  }
+  const formula = assertSharedSignatureActivationFormula(record, { fixtureFlexibleWindow: true });
+  if (formula.ok !== true) throw new Error(formula.decision);
+  const dir = `${root}/${record.attemptId}`;
+  mkdirSync(dir, { recursive: true, mode: 0o755 });
+  const dest = `${dir}/activation.json`;
+  writeFileSync(dest, `${JSON.stringify(record)}\n`, { flag: 'wx', mode: 0o644 });
+  return dest;
+}
+
+function buildFixtureActivationRecord(attemptId, contentSha256, phaseBDeadlineMs, signatureWindowMs) {
+  const signatureOpenAtMs = Date.now();
+  const windowMs = Number.isSafeInteger(signatureWindowMs) && signatureWindowMs >= 0
+    ? signatureWindowMs : PHASE_B_RESERVE_MS;
+  const signatureDeadlineMs = Math.min(phaseBDeadlineMs, signatureOpenAtMs + windowMs);
+  return {
+    schemaVersion: PROTECTED_OWNER_SIGNATURE_ACTIVATION_ORIGIN,
+    origin: PROTECTED_OWNER_SIGNATURE_ACTIVATION_ORIGIN,
+    authoritative: true,
+    attemptId,
+    contentSha256,
+    phaseBDeadlineMs,
+    signatureOpenAtMs,
+    signatureWindowMs: windowMs,
+    signatureDeadlineMs,
+    activatedAtMs: signatureOpenAtMs,
+  };
+}
+
+
 const MIN_OBSERVATION_MS = 20000;
 const HANDOFF_RESERVE_MS = CLEANUP_RESERVE_MS + PHASE_B_RESERVE_MS;
 
@@ -1820,25 +2011,82 @@ export async function completeConnectedPhaseB(input = {}) {
     writeFileSync(cleanupReceiptPath, `${cleanupReceiptBody}\n`, { mode: 0o640 });
     writeFileSync(lifecycleObservationPath, `${lifecycleObservationBody}\n`, { mode: 0o640 });
   }
-  const signatureOpenAt = Math.trunc(statSync(signingPath).mtimeMs);
-  if (typeof input.afterUnsignedBody === 'function' && nonAuthenticFixtureKeys.has(input.fixtureSignatureSeam)) {
+  // B1 shared activation: signing clock opens only via protected Owner activation record.
+  // mtime is never authoritative; Runtime must not mint a substitute openAt on the authentic path.
+  const fixtureActivationRequested = typeof input.fixtureSignatureActivationRoot === 'string'
+    && input.fixtureSignatureActivationRoot.length > 0;
+  const nonAuthenticFixtureSeam = nonAuthenticFixtureKeys.has(input.fixtureSignatureSeam);
+  const harnessInvocation = isB6HarnessInvocationContext(input.harnessCtx);
+  if (typeof input.afterUnsignedBody === 'function' && nonAuthenticFixtureSeam) {
     input.afterUnsignedBody({
       canonicalBody: canonical,
       contentSha256: attested.record.contentSha256,
       attemptId: attested.record.attemptId,
       signingPath,
-      signatureOpenAt,
+      phaseBDeadlineMs: phaseBDeadline,
     });
   }
+  let activation = null;
+  if (fixtureActivationRequested) {
+    while (Date.now() < phaseBDeadline) {
+      activation = readFixtureOwnerSignatureActivation(
+        input.fixtureSignatureActivationRoot,
+        attested.record.attemptId,
+        attested.record.contentSha256,
+        phaseBDeadline,
+      );
+      if (activation.ok === true) break;
+      if (activation.reason !== 'ACTIVATION_ABSENT') break;
+      await new Promise((resolve) => { setTimeout(resolve, 10); });
+    }
+  } else if (nonAuthenticFixtureSeam || harnessInvocation) {
+    // Non-authoritative harness/fixture seam only — never a production openAt substitute.
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const root = mkdtempSync(`${tmpdir()}/b6-fixture-sig-act-`);
+    const record = buildFixtureActivationRecord(
+      attested.record.attemptId,
+      attested.record.contentSha256,
+      phaseBDeadline,
+      input.signatureWindowMs,
+    );
+    writeFixtureOwnerSignatureActivation(root, record);
+    activation = readFixtureOwnerSignatureActivation(
+      root,
+      attested.record.attemptId,
+      attested.record.contentSha256,
+      phaseBDeadline,
+    );
+  } else {
+    while (Date.now() < phaseBDeadline) {
+      activation = readProtectedOwnerSignatureActivation(
+        attested.record.attemptId,
+        attested.record.contentSha256,
+        phaseBDeadline,
+      );
+      if (activation.ok === true) break;
+      if (activation.reason !== 'ACTIVATION_ABSENT') break;
+      await new Promise((resolve) => { setTimeout(resolve, 10); });
+    }
+  }
+  if (!activation || activation.ok !== true) {
+    return Object.freeze({
+      ...downgradePhaseB('PROTECTED_OWNER_SIGNATURE_ACTIVATION_REQUIRED'),
+      reasons: Object.freeze([activation && activation.reason ? activation.reason : 'ACTIVATION_ABSENT']),
+      contentSha256: attested.record.contentSha256,
+    });
+  }
+  const signatureOpenAtMs = activation.signatureOpenAtMs;
+  const signatureWindowMs = activation.signatureWindowMs;
+  const signatureDeadlineMs = activation.sharedSignatureDeadlineMs;
+  const signatureOpenAt = signatureOpenAtMs;
   const outbox = typeof input.outboxRoot === 'string' ? input.outboxRoot : ATTESTATION_OUTBOX_ROOT;
   const sigPath = `${outbox}/${attested.record.attemptId}.signature`;
   const expectedSig = pathResolve(sigPath);
   if (expectedSig !== sigPath || !safeAttemptDir(attested.record.attemptId)) {
     return downgradePhaseB('SIGNATURE_PATH_REJECTED');
   }
-  const signatureWindowMs = Number.isSafeInteger(input.signatureWindowMs) && input.signatureWindowMs >= 0
-    ? input.signatureWindowMs : PHASE_B_RESERVE_MS;
-  const signatureDeadline = Math.min(phaseBDeadline, signatureOpenAt + signatureWindowMs);
+  const signatureDeadline = signatureDeadlineMs;
   let parsed = null;
   let signatureFailure = 'DOWNGRADE_MISSING_SIGNATURE';
   const signatureStillOpen = () => Date.now() < signatureDeadline && Date.now() < phaseBDeadline;
@@ -2088,12 +2336,14 @@ export async function orchestrateConnectedRoleHandoff(input = {}) {
       observationToken: prepared.token,
       lifecycleReceipt,
       fixtureSignatureSeam: input.fixtureSignatureSeam,
+      fixtureSignatureActivationRoot: input.fixtureSignatureActivationRoot,
       outboxRoot: input.outboxRoot,
       transferRoot: input.transferRoot,
       afterUnsignedBody: input.afterUnsignedBody,
       expMs: input.expMs,
       signatureWindowMs: input.signatureWindowMs,
       provenance: input.provenance,
+      harnessCtx: input.harnessCtx,
     });
   }
   return Object.freeze({
@@ -3048,9 +3298,9 @@ export const B6_HISTORICAL_ACTIVATION_RULE02_BLOB = '2901264c960427fe059024e515b
 export const B6_HISTORICAL_ACTIVATION_RULE02_SHA256 = 'c24bc234a880c1dd4ce0b3bd2ec1e8eb59f119269768ba7f316646e99267b21c';
 export const B6_HISTORICAL_ACTIVATION_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_FINAL_LIVE_ACTIVATION_GOVERNANCE_20261212';
 export const B6_APPROVED_CANONICAL_MAIN_SHA = '86c6803e991080f89a019ad1d4ba39e032eb325b';
-export const B6_APPROVED_RULE02_BLOB = '94656e07ce9311bf8fbfc7141c30816e2d9c74a0';
-export const B6_APPROVED_RULE02_SHA256 = 'd2f2a7a015dda029e6ee0383115c1d2f4ae3c2fbce6b1d52adb67b454abce6b5';
-export const B6_APPROVED_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216';
+export const B6_APPROVED_RULE02_BLOB = 'b18bc7050a45b014d884d8aa6a4363f5b986b09e';
+export const B6_APPROVED_RULE02_SHA256 = '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5';
+export const B6_APPROVED_GOVERNANCE_REVISION = 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218';
 export const B6_CONNECTED_ROLE_EXECUTORS = Object.freeze({
   P_BIND_RELEASE: 'POSITIVE_BIND_RELEASE',
   R_REPLAY: 'COMMITTED_OPERATIONAL_REPLAY',
