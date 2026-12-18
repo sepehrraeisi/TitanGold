@@ -3536,9 +3536,9 @@ describe('T-F01-B runner retention and T-F02 active governance', () => {
     const { execFileSync } = await import('node:child_process');
     const { existsSync } = await import('node:fs');
     const canonical = resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync);
-    const activeLine = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216**';
-    const EXPECTED_CANONICAL_RULE02_RAW_SHA256 = 'd2f2a7a015dda029e6ee0383115c1d2f4ae3c2fbce6b1d52adb67b454abce6b5';
-    const EXPECTED_CANONICAL_RULE02_GIT_BLOB = '94656e07ce9311bf8fbfc7141c30816e2d9c74a0';
+    const activeLine = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218**';
+    const EXPECTED_CANONICAL_RULE02_RAW_SHA256 = '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5';
+    const EXPECTED_CANONICAL_RULE02_GIT_BLOB = 'b18bc7050a45b014d884d8aa6a4363f5b986b09e';
     const canonRaw = createHash('sha256').update(canonical, 'utf8').digest('hex');
     const canonBlob = gitBlobSha40FromText(canonical);
     assert.equal(canonRaw, EXPECTED_CANONICAL_RULE02_RAW_SHA256);
@@ -3549,7 +3549,7 @@ describe('T-F01-B runner retention and T-F02 active governance', () => {
     const helper = verifier.evaluateB6ActiveGovernanceText(canonical);
     assert.equal(helper.authoritative, false);
     assert.equal(helper.ok, true);
-    assert.equal(helper.governanceRevision, 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216');
+    assert.equal(helper.governanceRevision, 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218');
     // Invoke reader only AFTER independent expectation is established.
     const governance = verifier.readActualB6Rule02Governance();
     assertReaderMatchesIndependentExpectation(governance, localExpectation);
@@ -3726,17 +3726,17 @@ function classifyLocalRule02Context(localText) {
       digest,
       blob,
       expectedOk: false,
-      expectedRevision: 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216',
+      expectedRevision: 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218',
       mandatoryReasons: Object.freeze(['STALE_ACTIVE_GOVERNANCE_REVISION']),
     });
   }
-  if (digest === 'd2f2a7a015dda029e6ee0383115c1d2f4ae3c2fbce6b1d52adb67b454abce6b5' && blob === '94656e07ce9311bf8fbfc7141c30816e2d9c74a0') {
+  if (digest === '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5' && blob === 'b18bc7050a45b014d884d8aa6a4363f5b986b09e') {
     return Object.freeze({
       context: 'EXPECTED_OK',
       digest,
       blob,
       expectedOk: true,
-      expectedRevision: 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216',
+      expectedRevision: 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218',
       mandatoryReasons: Object.freeze([]),
     });
   }
@@ -3780,7 +3780,7 @@ function assertReaderMatchesIndependentExpectation(governance, expectation) {
 function assertCanonicalRule02FixtureBytes(text) {
   const raw = createHash('sha256').update(String(text), 'utf8').digest('hex');
   const blob = gitBlobSha40FromText(text);
-  if (raw !== 'd2f2a7a015dda029e6ee0383115c1d2f4ae3c2fbce6b1d52adb67b454abce6b5' || blob !== '94656e07ce9311bf8fbfc7141c30816e2d9c74a0') {
+  if (raw !== '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5' || blob !== 'b18bc7050a45b014d884d8aa6a4363f5b986b09e') {
     throw new Error(`CANONICAL_RULE02_FIXTURE_MISMATCH raw=${raw} blob=${blob}`);
   }
   return String(text);
@@ -3844,8 +3844,8 @@ function resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync)
 
 
 describe('PR355 minimum two-path proof-correction discriminators', () => {
-  const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216**';
-  const REVISION = 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216';
+  const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218**';
+  const REVISION = 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218';
   const REM_LINE = '**TECP_OPS_PILOT_001_S2_B6_R9_REMEDIATION_SUB_SLICE_ID = TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY**';
   const REM_VALUE = 'TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY';
 
@@ -3878,7 +3878,7 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
     const allow = verifier.evaluateB6ActiveGovernanceText(canonical);
     assert.equal(allow.ok, true);
     assert.equal(allow.authoritative, false);
-    assert.equal(allow.governanceRevision, REVISION); // F-synced OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216
+    assert.equal(allow.governanceRevision, REVISION); // F-synced OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218
 
     const forms = [
       ['plain', `GOVERNANCE_REVISION = ${REVISION}`],
@@ -4140,8 +4140,8 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
 
     // Finding E fixture rejection discriminators
     const canonical = resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync);
-    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), 'd2f2a7a015dda029e6ee0383115c1d2f4ae3c2fbce6b1d52adb67b454abce6b5');
-    assert.equal(gitBlobSha40FromText(canonical), '94656e07ce9311bf8fbfc7141c30816e2d9c74a0');
+    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5');
+    assert.equal(gitBlobSha40FromText(canonical), 'b18bc7050a45b014d884d8aa6a4363f5b986b09e');
     const oneByte = `${canonical}x`;
     let rejected = false;
     try {
@@ -4150,7 +4150,7 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
       rejected = true;
     }
     assert.equal(rejected, true);
-    const revisionMarker = 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216';
+    const revisionMarker = 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218';
     assert.equal(canonical.includes(revisionMarker), true);
     // Keep revision substring; alter one leading byte so digest/blob diverge.
     const altered = `X${canonical.slice(1)}`;
@@ -4165,15 +4165,15 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
     // Old governance bytes must not pass as canonical positive fixture.
     let rejectedOld = false;
     try {
-      assertCanonicalRule02FixtureBytes(canonical.replace('OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216', 'OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202'));
+      assertCanonicalRule02FixtureBytes(canonical.replace('OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218', 'OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202'));
     } catch {
       rejectedOld = true;
     }
     assert.equal(rejectedOld, true);
 
     // Finding A: Snapshot CLOSEOUT/SUPERSEDED qualifiers must not escape cardinality checks
-    const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216**';
-    const REVISION = 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216';
+    const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218**';
+    const REVISION = 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218';
     function withSnapshotTitle(src, title) {
       return src.replace(/^## Canonical Project Progress Snapshot.*$/m, `## ${title}`);
     }
@@ -4255,10 +4255,13 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
     // Must not invent private sessionRef into the Owner-readable observation witness.
     const witnessSlice = runtime.slice(
       runtime.indexOf("protectedPath(transferRoot, attested.record.attemptId, 'lifecycle-observation.json')"),
-      runtime.indexOf('const signatureOpenAt = Math.trunc(statSync(signingPath).mtimeMs)'),
+      runtime.indexOf('PROTECTED_OWNER_SIGNATURE_ACTIVATION_REQUIRED'),
     );
     assert.equal(witnessSlice.includes('sessionRef:'), false);
     assert.equal(witnessSlice.includes('sessionRefCommitment: state.sessionRefCommitment'), true);
+    assert.equal(runtime.includes('const signatureOpenAt = Math.trunc(statSync(signingPath).mtimeMs)'), false);
+    assert.equal(runtime.includes('PROTECTED_OWNER_SIGNATURE_ACTIVATION_ORIGIN'), true);
+    assert.equal(runtime.includes('S2_B6_PROTECTED_OWNER_SIGNATURE_ACTIVATION_V1'), true);
   });
 
   it('finalize rejects commitment-as-sessionRef against sqlPhase jtiSha256 sessionRef', async () => {
@@ -4345,10 +4348,10 @@ describe('PR355 final evidence-contract independent proof negatives', () => {
     const { execFileSync } = await import('node:child_process');
     const { existsSync } = await import('node:fs');
     const canonical = resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync);
-    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), 'd2f2a7a015dda029e6ee0383115c1d2f4ae3c2fbce6b1d52adb67b454abce6b5');
-    assert.equal(gitBlobSha40FromText(canonical), '94656e07ce9311bf8fbfc7141c30816e2d9c74a0');
+    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5');
+    assert.equal(gitBlobSha40FromText(canonical), 'b18bc7050a45b014d884d8aa6a4363f5b986b09e');
     assert.throws(() => assertCanonicalRule02FixtureBytes(`${canonical}x`));
-    assert.equal(verifier.B6_CANONICAL_GOVERNANCE_REVISION, 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216');
+    assert.equal(verifier.B6_CANONICAL_GOVERNANCE_REVISION, 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218');
     assert.equal(governance.effectiveLiveEligibility, OPS_PILOT_B6_LIVE_ELIGIBILITY === true);
   });
 });
@@ -4473,9 +4476,9 @@ describe('Integrator F02 observation contract counterexamples', () => {
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'b'.repeat(64),
       canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-      rule02Blob: '94656e07ce9311bf8fbfc7141c30816e2d9c74a0',
-      rule02Digest: 'd2f2a7a015dda029e6ee0383115c1d2f4ae3c2fbce6b1d52adb67b454abce6b5',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216',
+      rule02Blob: 'b18bc7050a45b014d884d8aa6a4363f5b986b09e',
+      rule02Digest: '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: 'c'.repeat(64),
@@ -4693,9 +4696,9 @@ test('B6 ticket route: B6-suite three-input ticket call reached under controlled
     canonicalMainSha: headSha,
     venue: S2_OWNER_CAPABILITY_VENUE_SIMIN,
     exp: 1_700_000_000_500 + 60_000,
-    governanceRevision: 'OPS_PILOT_001_S2_B6_BIND_FUNCTIONAL_CORRECTION_GOVERNANCE_20261216',
-    rule02Blob: '94656e07ce9311bf8fbfc7141c30816e2d9c74a0',
-    rule02Digest: 'd2f2a7a015dda029e6ee0383115c1d2f4ae3c2fbce6b1d52adb67b454abce6b5',
+    governanceRevision: 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218',
+    rule02Blob: 'b18bc7050a45b014d884d8aa6a4363f5b986b09e',
+    rule02Digest: '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5',
     attemptId: 'b6-ticket-route-probe',
     operationPlanSha256: 'cd'.repeat(32),
   };
@@ -4807,3 +4810,54 @@ test('B6 ticket route: B6-suite three-input ticket call reached under controlled
   assert.ok(ticketSlice.includes('requireOwnerInstalledTrust: true'));
 });
 
+
+
+test('B1 shared Owner signature activation rejects missing/forged activation and enforces shared deadline', async () => {
+  const suite = await import('../src/b6OwnerAuthorizedDisposableMutationRuntime.js');
+  const { mkdtempSync, writeFileSync, mkdirSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const root = mkdtempSync(join(tmpdir(), 'b1-shared-act-'));
+  const attemptId = 'sharedact01attempt';
+  const contentSha256 = 'ab'.repeat(32);
+  const phaseBDeadlineMs = Date.now() + 120000;
+  const openAt = Date.now();
+  const windowMs = 30000;
+  const deadline = Math.min(phaseBDeadlineMs, openAt + windowMs);
+  const good = {
+    schemaVersion: suite.PROTECTED_OWNER_SIGNATURE_ACTIVATION_ORIGIN,
+    origin: suite.PROTECTED_OWNER_SIGNATURE_ACTIVATION_ORIGIN,
+    authoritative: true,
+    attemptId,
+    contentSha256,
+    phaseBDeadlineMs,
+    signatureOpenAtMs: openAt,
+    signatureWindowMs: windowMs,
+    signatureDeadlineMs: deadline,
+    activatedAtMs: openAt,
+  };
+  const missing = suite.readFixtureOwnerSignatureActivation(root, attemptId, contentSha256, phaseBDeadlineMs);
+  assert.equal(missing.ok, false);
+  assert.equal(missing.reason, 'ACTIVATION_ABSENT');
+  mkdirSync(join(root, attemptId), { recursive: true });
+  writeFileSync(join(root, attemptId, 'activation.json'), `${JSON.stringify({ ...good, signatureDeadlineMs: deadline + 1 })}\n`);
+  const forged = suite.readFixtureOwnerSignatureActivation(root, attemptId, contentSha256, phaseBDeadlineMs);
+  assert.equal(forged.ok, false);
+  const root2 = mkdtempSync(join(tmpdir(), 'b1-shared-act-ok-'));
+  suite.writeFixtureOwnerSignatureActivation(root2, good);
+  const ok = suite.readFixtureOwnerSignatureActivation(root2, attemptId, contentSha256, phaseBDeadlineMs);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.sharedSignatureDeadlineMs, deadline);
+  assert.equal(ok.signatureOpenAtMs, openAt);
+  const badBody = suite.readFixtureOwnerSignatureActivation(root2, attemptId, 'cd'.repeat(32), phaseBDeadlineMs);
+  assert.equal(badBody.ok, false);
+  const formula = suite.assertSharedSignatureActivationFormula(good);
+  assert.equal(formula.ok, true);
+  assert.equal(suite.assertSharedSignatureActivationFormula({ ...good, signatureWindowMs: 40 }).ok, false);
+  const flex = {
+    ...good,
+    signatureWindowMs: 40,
+    signatureDeadlineMs: Math.min(phaseBDeadlineMs, openAt + 40),
+  };
+  assert.equal(suite.assertSharedSignatureActivationFormula(flex, { fixtureFlexibleWindow: true }).ok, true);
+});
