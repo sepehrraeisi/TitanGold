@@ -533,9 +533,9 @@ describe('S2 B6 public seal schema and redaction', () => {
         sessionRefCommitment: SHA,
         operationPlanSha256: SHA,
         canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-        rule02Blob: 'da7820aa38d1f5d0c686f1891cbb71b47bcba81c',
-        rule02Digest: '118222175a259702aae4d026dcc8cce3d4e0e8924c63454aab04cdb86fd818db',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221',
+        rule02Blob: 'c09d8377515c402625f8cd58491a385f5b5efb2c',
+        rule02Digest: '8d99d6ab21ee0e24f5929473d8257776bfd3c730cd4c14b213f062a7adfb4649',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_CANONICAL_RETENTION_RECOVERY_GOVERNANCE_20261221',
         authenticLiveAcceptance: false,
         grantsAuthority: false,
         authorityConsumptionCommitment: SHA_B,
@@ -649,9 +649,9 @@ describe('R07_signature_retention_and_downgrade', () => {
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'f'.repeat(64),
       canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-      rule02Blob: 'da7820aa38d1f5d0c686f1891cbb71b47bcba81c',
-      rule02Digest: '118222175a259702aae4d026dcc8cce3d4e0e8924c63454aab04cdb86fd818db',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221',
+      rule02Blob: 'c09d8377515c402625f8cd58491a385f5b5efb2c',
+      rule02Digest: '8d99d6ab21ee0e24f5929473d8257776bfd3c730cd4c14b213f062a7adfb4649',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_CANONICAL_RETENTION_RECOVERY_GOVERNANCE_20261221',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: '1'.repeat(64),
@@ -737,9 +737,9 @@ describe('PR361_REPL_T04_ROLE_OBSERVATIONS_MANDATORY', () => {
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'f'.repeat(64),
       canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-      rule02Blob: 'da7820aa38d1f5d0c686f1891cbb71b47bcba81c',
-      rule02Digest: '118222175a259702aae4d026dcc8cce3d4e0e8924c63454aab04cdb86fd818db',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221',
+      rule02Blob: 'c09d8377515c402625f8cd58491a385f5b5efb2c',
+      rule02Digest: '8d99d6ab21ee0e24f5929473d8257776bfd3c730cd4c14b213f062a7adfb4649',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_CANONICAL_RETENTION_RECOVERY_GOVERNANCE_20261221',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: '1'.repeat(64),
@@ -806,9 +806,9 @@ describe('complete signed role record transport', () => {
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'f'.repeat(64),
       canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-      rule02Blob: 'da7820aa38d1f5d0c686f1891cbb71b47bcba81c',
-      rule02Digest: '118222175a259702aae4d026dcc8cce3d4e0e8924c63454aab04cdb86fd818db',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221',
+      rule02Blob: 'c09d8377515c402625f8cd58491a385f5b5efb2c',
+      rule02Digest: '8d99d6ab21ee0e24f5929473d8257776bfd3c730cd4c14b213f062a7adfb4649',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_CANONICAL_RETENTION_RECOVERY_GOVERNANCE_20261221',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: '1'.repeat(64),
@@ -882,5 +882,122 @@ describe('complete signed role record transport', () => {
     assert.equal(altered.authenticLiveAcceptance, false);
     assert.notEqual(altered.programStatus, 'COMPLETE');
     assert.equal(altered.scenarioVerified, false);
+  });
+});
+
+
+describe('TECP owned V1 canonical retention regression (fixture only)', () => {
+  // Synthetic commitments, not the failed live record. Object insertion order
+  // is the producer's SEAL_BODY_KEYS order, with roleObservations appended.
+  const body = {
+    "acceptanceClass": "STRUCTURAL_CONTRACT_VALIDATION",
+    "attestationRole": "S2_B6_SCENARIO_EVIDENCE_ATTESTATION",
+    "attemptId": "fixture-p-001",
+    "authenticLiveAcceptance": false,
+    "authorityConsumptionSha256": "a2fd36793c67ff7ac937e5ce714245856628d8adba852fe8d5fc4dbc8e7497e2",
+    "canonicalMainSha": "39b7d87ace4c81e0a1ae3018cba5e2f6a6f0ab72",
+    "closeoutSetId": "B6_OFFLINE_OWNED_DOMAIN_CLOSEOUT",
+    "fixtureClass": "OWNED_DOMAIN_ATTESTATION",
+    "governanceRevision": "OPS_PILOT_001_S2_B6_CANONICAL_RETENTION_RECOVERY_GOVERNANCE_20261221",
+    "grantsAuthority": false,
+    "lifecycleTerminalReason": "ALLOW",
+    "observationDigest": "afcb3c0a796e1bfeb6a8e26146a1b290c3bd74affe74baa19538e3e1e3a8f266",
+    "operationPlanSha256": "841de1ba4af4dd777e9f0dcf47db808aca3a552c88858ab2d8460f5fd94bc198",
+    "presentationBindingCommitment": "76a6e513f2a5f5c6ba6c999b6491adda43823408b032f03f02716db0a22160f8",
+    "presentationIdCommitment": "00848ff7cf3500b64ae94cc3b65b94e1a4fe27365777311c9c468c5f8450ebdb",
+    "programId": "B6_OFFLINE_OWNED_DOMAIN_PROGRAM",
+    "programRole": "P",
+    "rule02Blob": "8e07920850fb31fd84807fc0ebde3dd27c2368c7",
+    "rule02Digest": "2f8bcfd186ae38475a71f37968e3e861133f15285a966a0877dc83fd9abe01a3",
+    "scenarioId": "P_BIND_RELEASE",
+    "schemaVersion": "B6_SCENARIO_EVIDENCE_V1",
+    "sessionRefCommitment": "028c8759dbf6506c7bd4550e2e211d7ede0d3394832ebd0aa844d5798fd76245",
+    "roleObservations": {
+      "attemptId": "fixture-p-001",
+      "attestationRole": "S2_B6_SCENARIO_EVIDENCE_ATTESTATION",
+      "authenticLiveAcceptance": false,
+      "authorityConsumptionCommitment": "de9109e8d6e372dd73e4b80ff9f308c03eeeec3612bc8bd2533ea0c8f2e7517a",
+      "bindCommitted": true,
+      "bindTxnId": "BIND_TXN_1",
+      "canonicalMainSha": "39b7d87ace4c81e0a1ae3018cba5e2f6a6f0ab72",
+      "closeoutSetId": "B6_OFFLINE_HARNESS_CLOSEOUT",
+      "fencingTokenObserved": true,
+      "freshContextRelease": true,
+      "governanceRevision": "OPS_PILOT_001_S2_B6_CANONICAL_RETENTION_RECOVERY_GOVERNANCE_20261221",
+      "grantsAuthority": false,
+      "identityExact": true,
+      "leaseVersionContinuity": true,
+      "lifecycleTerminalReason": "ALLOW",
+      "observationSchemaVersion": "S02_MATRIX_V1",
+      "observationStatus": "OBSERVED",
+      "operationOrder": "BIND_THEN_RELEASE",
+      "operationPlanSha256": "841de1ba4af4dd777e9f0dcf47db808aca3a552c88858ab2d8460f5fd94bc198",
+      "producerModule": "authorityControlledOperationalDispatchBoundary",
+      "programId": "B6_OFFLINE_HARNESS_PROGRAM",
+      "programRole": "P",
+      "releaseCommitted": true,
+      "releaseTxnId": "RELEASE_TXN_2",
+      "rule02Blob": "8e07920850fb31fd84807fc0ebde3dd27c2368c7",
+      "rule02Digest": "2f8bcfd186ae38475a71f37968e3e861133f15285a966a0877dc83fd9abe01a3",
+      "scenarioId": "P_BIND_RELEASE",
+      "schemaVersion": "B6_SCENARIO_EVIDENCE_V1",
+      "sessionRefCommitment": "028c8759dbf6506c7bd4550e2e211d7ede0d3394832ebd0aa844d5798fd76245"
+    }
+  };
+  const bytes = Buffer.from(JSON.stringify(body), 'utf8');
+  const contentSha256 = createHash('sha256').update(bytes).digest('hex');
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const wrongKey = generateKeyPairSync('ed25519').publicKey;
+  function signed() {
+    return {
+      ...structuredClone(body), contentSha256,
+      signature: cryptoSign(null, bytes, privateKey).toString('base64'),
+      signatureAlgorithm: 'ed25519',
+      signerKid: 'S2_B6_OWNER_PROVISIONED_FIXTURE',
+      signaturePresent: true, scenarioVerified: true, programStatus: 'COMPLETE',
+    };
+  }
+  it('verifies exact producer bytes', () => {
+    assert.equal(digestProjectedSealBody(signed()), contentSha256);
+    assert.equal(verifyRetainedScenarioEvidenceSignature(signed(), publicKey).ok, true);
+  });
+  it('keeps lowercase attempt and the signed body across both projections without authority', () => {
+    const first = projectSanitizedOperationalEvidence(signed());
+    const second = projectSanitizedOperationalEvidence(first);
+    for (const projected of [first, second]) {
+      assert.equal(projected.attemptId, body.attemptId);
+      assert.equal(projected.contentSha256, contentSha256);
+      assert.deepEqual(projected.roleObservations, body.roleObservations);
+      assert.equal(digestProjectedSealBody(projected), contentSha256);
+      assert.equal(verifyRetainedScenarioEvidenceSignature(projected, publicKey).ok, true);
+      assert.notEqual(projected.scenarioVerified, true);
+      assert.notEqual(projected.programStatus, 'COMPLETE');
+      assert.equal(projected.grantsAuthority, false);
+    }
+  });
+  it('refuses a different public key', () => {
+    assert.equal(verifyRetainedScenarioEvidenceSignature(signed(), wrongKey).ok, false);
+  });
+  it('refuses digest-only signature for owned V1', () => {
+    const record = signed();
+    record.signature = cryptoSign(null, Buffer.from(contentSha256), privateKey).toString('base64');
+    assert.equal(verifyRetainedScenarioEvidenceSignature(record, publicKey).ok, false);
+  });
+  for (const [label, mutate] of [
+    ['attempt', record => { record.attemptId = 'fixture-p-substituted'; }],
+    ['plan', record => { record.operationPlanSha256 = 'ff'.repeat(32); }],
+    ['fixture class', record => { record.fixtureClass = 'FIXTURE_STRUCTURAL'; }],
+    ['nested role evidence', record => { record.roleObservations.bindCommitted = false; }],
+  ]) {
+    it('refuses tampered ' + label, () => {
+      const record = signed();
+      mutate(record);
+      assert.equal(verifyRetainedScenarioEvidenceSignature(record, publicKey).ok, false);
+    });
+  }
+  it('retains attempt-token redaction and rejects invalid grammar', () => {
+    for (const attemptId of ['bad/attempt', 'private-key-canary', 'x'.repeat(97)]) {
+      assert.equal(projectSanitizedOperationalEvidence({attemptId}).attemptId, undefined);
+    }
   });
 });

@@ -157,7 +157,7 @@ const FIELD_SCHEMA = Object.freeze({
   nbf: 'int',
   exp: 'int',
   scopeCount: 'int',
-  attemptId: 'code',
+  attemptId: 'attemptToken',
   acceptanceClass: 'code',
   redactionFinding: 'code',
   postgresActions: 'int',
@@ -285,6 +285,52 @@ export const SEALED_EVIDENCE_CANONICAL_KEY_ORDER = Object.freeze([
   'acceptanceEvidenceIncomplete',
 ]);
 
+// Owned V1 attestation uses the runtime signing-body contract, not the legacy
+// public projection body (which also includes unsigned transport metadata).
+const OWNED_SCENARIO_SIGNING_KEY_ORDER = Object.freeze([
+  'acceptanceClass',
+  'attestationRole',
+  'attemptId',
+  'authenticLiveAcceptance',
+  'authorityConsumptionSha256',
+  'canonicalMainSha',
+  'closeoutSetId',
+  'fixtureClass',
+  'governanceRevision',
+  'grantsAuthority',
+  'lifecycleTerminalReason',
+  'observationDigest',
+  'operationPlanSha256',
+  'presentationBindingCommitment',
+  'presentationIdCommitment',
+  'programId',
+  'programRole',
+  'rule02Blob',
+  'rule02Digest',
+  'scenarioId',
+  'schemaVersion',
+  'sessionRefCommitment',
+]);
+
+function isOwnedScenarioSigningBody(record) {
+  return record?.schemaVersion === 'B6_SCENARIO_EVIDENCE_V1'
+    && record.fixtureClass === 'OWNED_DOMAIN_ATTESTATION';
+}
+
+function canonicalRetainedSealBody(record) {
+  const body = {};
+  const owned = isOwnedScenarioSigningBody(record);
+  const order = owned ? OWNED_SCENARIO_SIGNING_KEY_ORDER : SEALED_EVIDENCE_CANONICAL_KEY_ORDER;
+  for (const key of order) {
+    if (record[key] !== undefined) body[key] = record[key];
+  }
+  if ((owned ? record.roleObservations != null : record.roleObservations !== undefined)
+    && body.roleObservations === undefined) {
+    body.roleObservations = record.roleObservations;
+  }
+  return JSON.stringify(body);
+}
+
 const REQUIRED_SEAL_FIELDS = Object.freeze([
   'schemaVersion',
   'programId',
@@ -367,14 +413,7 @@ export function verifyRetainedScenarioEvidenceSignature(retained, publicKey) {
     });
   }
   // F04: deterministic canonical serialization preserving complete nested signed content.
-  const body = {};
-  for (const key of SEALED_EVIDENCE_CANONICAL_KEY_ORDER) {
-    if (retained[key] !== undefined) body[key] = retained[key];
-  }
-  if (retained.roleObservations !== undefined && body.roleObservations === undefined) {
-    body.roleObservations = retained.roleObservations;
-  }
-  const preimage = JSON.stringify(body);
+  const preimage = canonicalRetainedSealBody(retained);
   const digest = createHash('sha256').update(preimage, 'utf8').digest('hex');
   if (digest !== retained.contentSha256) {
     return Object.freeze({
@@ -399,7 +438,7 @@ export function verifyRetainedScenarioEvidenceSignature(retained, publicKey) {
   } catch {
     ok = false;
   }
-  if (!ok) {
+  if (!ok && !isOwnedScenarioSigningBody(retained)) {
     // Also try canonical digest utf8 (alternate production consumer binding).
     try {
       ok = cryptoVerify(null, Buffer.from(digest, 'utf8'), publicKey, signatureBytes) === true;
@@ -407,7 +446,7 @@ export function verifyRetainedScenarioEvidenceSignature(retained, publicKey) {
       ok = false;
     }
   }
-  if (!ok) {
+  if (!ok && !isOwnedScenarioSigningBody(retained)) {
     // Try signing the body-without-digest fields as the frozen contract does (JSON.stringify(body)).
     try {
       const contractBody = { ...retained };
@@ -600,18 +639,11 @@ function isSealShaped(value) {
 
 /**
  * Digest of the projected public body. Caller-supplied contentSha256 and raw
- * signature bytes are not inputs. Key order is SEALED_EVIDENCE_CANONICAL_KEY_ORDER.
+ * signature bytes are not inputs. Select the canonical contract by seal type.
  */
 export function digestProjectedSealBody(projected) {
-  const body = {};
   const source = isPlainObject(projected) ? projected : {};
-  for (const key of SEALED_EVIDENCE_CANONICAL_KEY_ORDER) {
-    if (source[key] !== undefined) body[key] = source[key];
-  }
-  if (source.roleObservations !== undefined && body.roleObservations === undefined) {
-    body.roleObservations = source.roleObservations;
-  }
-  return createHash('sha256').update(JSON.stringify(body), 'utf8').digest('hex');
+  return createHash('sha256').update(canonicalRetainedSealBody(source), 'utf8').digest('hex');
 }
 
 function absorbIncomplete(out, projected) {
@@ -745,6 +777,11 @@ function projectField(kind, value, depth) {
       return Number.isSafeInteger(value) ? value : undefined;
     case 'code':
       return asCode(value);
+    case 'attemptToken':
+      // Same bounded grammar as safeAttempt/isAttemptToken; keep redaction guards.
+      return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,96}$/.test(value)
+        && !containsReservedAuthenticToken(value.toUpperCase()) && !SECRET_WORD.test(value.toUpperCase())
+        ? value : undefined;
     case 'slug':
       return asSlug(value);
     case 'slugOrNull':
