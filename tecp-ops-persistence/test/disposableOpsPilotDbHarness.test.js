@@ -3536,9 +3536,9 @@ describe('T-F01-B runner retention and T-F02 active governance', () => {
     const { execFileSync } = await import('node:child_process');
     const { existsSync } = await import('node:fs');
     const canonical = resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync);
-    const activeLine = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221**';
-    const EXPECTED_CANONICAL_RULE02_RAW_SHA256 = '118222175a259702aae4d026dcc8cce3d4e0e8924c63454aab04cdb86fd818db';
-    const EXPECTED_CANONICAL_RULE02_GIT_BLOB = 'da7820aa38d1f5d0c686f1891cbb71b47bcba81c';
+    const activeLine = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_CANONICAL_RETENTION_RECOVERY_GOVERNANCE_20261221**';
+    const EXPECTED_CANONICAL_RULE02_RAW_SHA256 = '8d99d6ab21ee0e24f5929473d8257776bfd3c730cd4c14b213f062a7adfb4649';
+    const EXPECTED_CANONICAL_RULE02_GIT_BLOB = 'c09d8377515c402625f8cd58491a385f5b5efb2c';
     const canonRaw = createHash('sha256').update(canonical, 'utf8').digest('hex');
     const canonBlob = gitBlobSha40FromText(canonical);
     assert.equal(canonRaw, EXPECTED_CANONICAL_RULE02_RAW_SHA256);
@@ -3549,7 +3549,7 @@ describe('T-F01-B runner retention and T-F02 active governance', () => {
     const helper = verifier.evaluateB6ActiveGovernanceText(canonical);
     assert.equal(helper.authoritative, false);
     assert.equal(helper.ok, true);
-    assert.equal(helper.governanceRevision, 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221');
+    assert.equal(helper.governanceRevision, 'OPS_PILOT_001_S2_B6_CANONICAL_RETENTION_RECOVERY_GOVERNANCE_20261221');
     // Invoke reader only AFTER independent expectation is established.
     const governance = verifier.readActualB6Rule02Governance();
     assertReaderMatchesIndependentExpectation(governance, localExpectation);
@@ -3752,11 +3752,21 @@ function classifyLocalRule02Context(localText) {
   }
   if (digest === '118222175a259702aae4d026dcc8cce3d4e0e8924c63454aab04cdb86fd818db' && blob === 'da7820aa38d1f5d0c686f1891cbb71b47bcba81c') {
     return Object.freeze({
+      context: 'FAIL_CLOSED',
+      digest,
+      blob,
+      expectedOk: false,
+      expectedRevision: 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221',
+      mandatoryReasons: Object.freeze(['STALE_ACTIVE_GOVERNANCE_REVISION']),
+    });
+  }
+  if (digest === '8d99d6ab21ee0e24f5929473d8257776bfd3c730cd4c14b213f062a7adfb4649' && blob === 'c09d8377515c402625f8cd58491a385f5b5efb2c') {
+    return Object.freeze({
       context: 'EXPECTED_OK',
       digest,
       blob,
       expectedOk: true,
-      expectedRevision: 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221',
+      expectedRevision: 'OPS_PILOT_001_S2_B6_CANONICAL_RETENTION_RECOVERY_GOVERNANCE_20261221',
       mandatoryReasons: Object.freeze([]),
     });
   }
@@ -3800,7 +3810,7 @@ function assertReaderMatchesIndependentExpectation(governance, expectation) {
 function assertCanonicalRule02FixtureBytes(text) {
   const raw = createHash('sha256').update(String(text), 'utf8').digest('hex');
   const blob = gitBlobSha40FromText(text);
-  if (raw !== '118222175a259702aae4d026dcc8cce3d4e0e8924c63454aab04cdb86fd818db' || blob !== 'da7820aa38d1f5d0c686f1891cbb71b47bcba81c') {
+  if (raw !== '8d99d6ab21ee0e24f5929473d8257776bfd3c730cd4c14b213f062a7adfb4649' || blob !== 'c09d8377515c402625f8cd58491a385f5b5efb2c') {
     throw new Error(`CANONICAL_RULE02_FIXTURE_MISMATCH raw=${raw} blob=${blob}`);
   }
   return String(text);
@@ -3864,8 +3874,8 @@ function resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync)
 
 
 describe('PR355 minimum two-path proof-correction discriminators', () => {
-  const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221**';
-  const REVISION = 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221';
+  const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_CANONICAL_RETENTION_RECOVERY_GOVERNANCE_20261221**';
+  const REVISION = 'OPS_PILOT_001_S2_B6_CANONICAL_RETENTION_RECOVERY_GOVERNANCE_20261221';
   const REM_LINE = '**TECP_OPS_PILOT_001_S2_B6_R9_REMEDIATION_SUB_SLICE_ID = TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY**';
   const REM_VALUE = 'TECP-OPS-PILOT-001-S2-B6-R9-CONSOLIDATED-EIGHT-PATH-SECURITY';
 
@@ -3898,7 +3908,7 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
     const allow = verifier.evaluateB6ActiveGovernanceText(canonical);
     assert.equal(allow.ok, true);
     assert.equal(allow.authoritative, false);
-    assert.equal(allow.governanceRevision, REVISION); // F-synced OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221
+    assert.equal(allow.governanceRevision, REVISION); // F-synced OPS_PILOT_001_S2_B6_CANONICAL_RETENTION_RECOVERY_GOVERNANCE_20261221
 
     const forms = [
       ['plain', `GOVERNANCE_REVISION = ${REVISION}`],
@@ -4160,8 +4170,8 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
 
     // Finding E fixture rejection discriminators
     const canonical = resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync);
-    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), '118222175a259702aae4d026dcc8cce3d4e0e8924c63454aab04cdb86fd818db');
-    assert.equal(gitBlobSha40FromText(canonical), 'da7820aa38d1f5d0c686f1891cbb71b47bcba81c');
+    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), '8d99d6ab21ee0e24f5929473d8257776bfd3c730cd4c14b213f062a7adfb4649');
+    assert.equal(gitBlobSha40FromText(canonical), 'c09d8377515c402625f8cd58491a385f5b5efb2c');
     const oneByte = `${canonical}x`;
     let rejected = false;
     try {
@@ -4170,7 +4180,7 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
       rejected = true;
     }
     assert.equal(rejected, true);
-    const revisionMarker = 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221';
+    const revisionMarker = 'OPS_PILOT_001_S2_B6_CANONICAL_RETENTION_RECOVERY_GOVERNANCE_20261221';
     assert.equal(canonical.includes(revisionMarker), true);
     // Keep revision substring; alter one leading byte so digest/blob diverge.
     const altered = `X${canonical.slice(1)}`;
@@ -4185,15 +4195,15 @@ describe('PR355 minimum two-path proof-correction discriminators', () => {
     // Old governance bytes must not pass as canonical positive fixture.
     let rejectedOld = false;
     try {
-      assertCanonicalRule02FixtureBytes(canonical.replace('OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221', 'OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202'));
+      assertCanonicalRule02FixtureBytes(canonical.replace('OPS_PILOT_001_S2_B6_CANONICAL_RETENTION_RECOVERY_GOVERNANCE_20261221', 'OPS_PILOT_001_S2_B6_R9_PR355_EXACT_FOUR_PATH_TERMINAL_CORRECTIVE_GOVERNANCE_20261202'));
     } catch {
       rejectedOld = true;
     }
     assert.equal(rejectedOld, true);
 
     // Finding A: Snapshot CLOSEOUT/SUPERSEDED qualifiers must not escape cardinality checks
-    const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221**';
-    const REVISION = 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221';
+    const ACTIVE_LINE = '**GOVERNANCE_REVISION = OPS_PILOT_001_S2_B6_CANONICAL_RETENTION_RECOVERY_GOVERNANCE_20261221**';
+    const REVISION = 'OPS_PILOT_001_S2_B6_CANONICAL_RETENTION_RECOVERY_GOVERNANCE_20261221';
     function withSnapshotTitle(src, title) {
       return src.replace(/^## Canonical Project Progress Snapshot.*$/m, `## ${title}`);
     }
@@ -4365,10 +4375,10 @@ describe('PR355 final evidence-contract independent proof negatives', () => {
     const { execFileSync } = await import('node:child_process');
     const { existsSync } = await import('node:fs');
     const canonical = resolveTrustedRule02FixtureText(readFileSync, execFileSync, existsSync);
-    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), '118222175a259702aae4d026dcc8cce3d4e0e8924c63454aab04cdb86fd818db');
-    assert.equal(gitBlobSha40FromText(canonical), 'da7820aa38d1f5d0c686f1891cbb71b47bcba81c');
+    assert.equal(createHash('sha256').update(canonical, 'utf8').digest('hex'), '8d99d6ab21ee0e24f5929473d8257776bfd3c730cd4c14b213f062a7adfb4649');
+    assert.equal(gitBlobSha40FromText(canonical), 'c09d8377515c402625f8cd58491a385f5b5efb2c');
     assert.throws(() => assertCanonicalRule02FixtureBytes(`${canonical}x`));
-    assert.equal(verifier.B6_CANONICAL_GOVERNANCE_REVISION, 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221');
+    assert.equal(verifier.B6_CANONICAL_GOVERNANCE_REVISION, 'OPS_PILOT_001_S2_B6_CANONICAL_RETENTION_RECOVERY_GOVERNANCE_20261221');
     assert.equal(governance.effectiveLiveEligibility, expectation.context === 'EXPECTED_OK' && OPS_PILOT_B6_LIVE_ELIGIBILITY === true);
   });
 });
@@ -4493,9 +4503,9 @@ describe('Integrator F02 observation contract counterexamples', () => {
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'b'.repeat(64),
       canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-      rule02Blob: 'da7820aa38d1f5d0c686f1891cbb71b47bcba81c',
-      rule02Digest: '118222175a259702aae4d026dcc8cce3d4e0e8924c63454aab04cdb86fd818db',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221',
+      rule02Blob: 'c09d8377515c402625f8cd58491a385f5b5efb2c',
+      rule02Digest: '8d99d6ab21ee0e24f5929473d8257776bfd3c730cd4c14b213f062a7adfb4649',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_CANONICAL_RETENTION_RECOVERY_GOVERNANCE_20261221',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: 'c'.repeat(64),
@@ -4713,9 +4723,9 @@ test('B6 ticket route: B6-suite three-input ticket call reached under controlled
     canonicalMainSha: headSha,
     venue: S2_OWNER_CAPABILITY_VENUE_SIMIN,
     exp: 1_700_000_000_500 + 60_000,
-    governanceRevision: 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221',
-    rule02Blob: 'da7820aa38d1f5d0c686f1891cbb71b47bcba81c',
-    rule02Digest: '118222175a259702aae4d026dcc8cce3d4e0e8924c63454aab04cdb86fd818db',
+    governanceRevision: 'OPS_PILOT_001_S2_B6_CANONICAL_RETENTION_RECOVERY_GOVERNANCE_20261221',
+    rule02Blob: 'c09d8377515c402625f8cd58491a385f5b5efb2c',
+    rule02Digest: '8d99d6ab21ee0e24f5929473d8257776bfd3c730cd4c14b213f062a7adfb4649',
     attemptId: 'b6-ticket-route-probe',
     operationPlanSha256: 'cd'.repeat(32),
   };
