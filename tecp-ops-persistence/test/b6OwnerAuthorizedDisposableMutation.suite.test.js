@@ -1206,9 +1206,9 @@ describe('S01_PRIVATE_PRODUCER_DISCRIMINATORS_A_L', () => {
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'b'.repeat(64),
       canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-      rule02Blob: 'b18bc7050a45b014d884d8aa6a4363f5b986b09e',
-      rule02Digest: '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218',
+      rule02Blob: 'aa2730f1e5407e28de9b84cc04c41ed89c85ae77',
+      rule02Digest: 'a59673f2a5a0aaf0c51d0cdffa4d28b1d31dd23d5af7163f64ccbc5c1eb4574c',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_GOVERNANCE_20261221',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: 'c'.repeat(64),
@@ -1296,9 +1296,9 @@ describe('PR361_FINAL_F01_F05_MANDATORY', () => {
         sessionRefCommitment: sessionRef,
         operationPlanSha256: planSha,
         canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-        rule02Blob: 'b18bc7050a45b014d884d8aa6a4363f5b986b09e',
-        rule02Digest: '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218',
+        rule02Blob: 'aa2730f1e5407e28de9b84cc04c41ed89c85ae77',
+        rule02Digest: 'a59673f2a5a0aaf0c51d0cdffa4d28b1d31dd23d5af7163f64ccbc5c1eb4574c',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_GOVERNANCE_20261221',
         authenticLiveAcceptance: false,
         grantsAuthority: false,
         authorityConsumptionCommitment: 'd'.repeat(64),
@@ -1356,9 +1356,9 @@ describe('PR361_FINAL_F01_F05_MANDATORY', () => {
       decision: material.decision || 'ALLOW',
       lifecyclePhase: 'OWNED_EXECUTION_COMPLETE',
       producerModule: 'authorityControlledOperationalDispatchBoundary',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_GOVERNANCE_20261221',
       canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-      rule02Blob: 'b18bc7050a45b014d884d8aa6a4363f5b986b09e',
+      rule02Blob: 'aa2730f1e5407e28de9b84cc04c41ed89c85ae77',
     };
     const receipt1 = runtime.issueOwnedAuthorityConsumptionReceipt(fields, token);
     assert.ok(receipt1);
@@ -1399,9 +1399,9 @@ describe('PR361_FINAL_F01_F05_MANDATORY', () => {
       sessionRefCommitment: 'a'.repeat(64),
       operationPlanSha256: 'b'.repeat(64),
       canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-      rule02Blob: 'b18bc7050a45b014d884d8aa6a4363f5b986b09e',
-      rule02Digest: '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218',
+      rule02Blob: 'aa2730f1e5407e28de9b84cc04c41ed89c85ae77',
+      rule02Digest: 'a59673f2a5a0aaf0c51d0cdffa4d28b1d31dd23d5af7163f64ccbc5c1eb4574c',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_GOVERNANCE_20261221',
       authenticLiveAcceptance: false,
       grantsAuthority: false,
       authorityConsumptionCommitment: 'c'.repeat(64),
@@ -1515,9 +1515,9 @@ describe('execution graph pin sync and connected roles', () => {
     assert.equal(gov.effectiveLiveEligibility, true);
     assert.equal(gov.constantOpen, true);
     assert.equal(gov.fileYes, true);
-    assert.equal(gov.digest, '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5');
-    assert.equal(gov.blob, 'b18bc7050a45b014d884d8aa6a4363f5b986b09e');
-    assert.equal(gov.governanceRevision, 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218');
+    assert.equal(gov.digest, 'a59673f2a5a0aaf0c51d0cdffa4d28b1d31dd23d5af7163f64ccbc5c1eb4574c');
+    assert.equal(gov.blob, 'aa2730f1e5407e28de9b84cc04c41ed89c85ae77');
+    assert.equal(gov.governanceRevision, 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_GOVERNANCE_20261221');
     assert.notEqual(verifier.B6_CANONICAL_MAIN_SHA, verifier.B6_HISTORICAL_ACTIVATION_MAIN_SHA);
     assert.equal(verifier.B6_CANONICAL_MAIN_SHA, '86c6803e991080f89a019ad1d4ba39e032eb325b');
   });
@@ -1603,9 +1603,9 @@ describe('connected orchestration on the non-authentic seam', { concurrency: 1 }
       schemaVersion: 'B6_OPERATION_PLAN_V1',
       repositoryId: 'sepehrraeisi/TitanGold',
       canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-      governanceRevision: 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218',
-      rule02Blob: 'b18bc7050a45b014d884d8aa6a4363f5b986b09e',
-      rule02Digest: '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5',
+      governanceRevision: 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_GOVERNANCE_20261221',
+      rule02Blob: 'aa2730f1e5407e28de9b84cc04c41ed89c85ae77',
+      rule02Digest: 'a59673f2a5a0aaf0c51d0cdffa4d28b1d31dd23d5af7163f64ccbc5c1eb4574c',
       suitePath: 'tecp-ops-persistence/test/b6OwnerAuthorizedDisposableMutation.suite.test.js',
       venue: 'SIMIN_HYPERV_UBUNTU_VM_TITANGOLD_S2_LAB_ONLY',
       attemptId,
