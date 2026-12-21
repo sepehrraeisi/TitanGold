@@ -2882,6 +2882,24 @@ export function isTestOnlyGitHeadObservationFixture(value) {
  * Caller repoRoot/gitBin/repositoryHeadSha overrides are rejected.
  * TEST_ONLY fixture may be used only for offline authorization tests (never LIVE execute authority).
  */
+
+function canonicalGitObservationEnv() {
+  // The isolated capture HOME carries the exact fixture safe.directory.
+  // Git must see that HOME. Caller repository and binary overrides stay rejected.
+  const env = { PATH: '/usr/bin:/bin' };
+  const home = process.env.HOME;
+  if (
+    typeof home === 'string'
+    && home.startsWith('/')
+    && !home.includes('\0')
+    && !home.includes('\n')
+    && !home.includes('\r')
+  ) {
+    env.HOME = home;
+  }
+  return env;
+}
+
 export function observeCanonicalRepositoryHeadSha(options = {}) {
   if (!isPlainObject(options)) {
     return deny(OPS_PILOT_HARNESS_DECISIONS.DENY_GIT_HEAD_OBSERVATION, ['OPTIONS_OBJECT_REQUIRED']);
@@ -2929,7 +2947,7 @@ export function observeCanonicalRepositoryHeadSha(options = {}) {
       {
         encoding: 'utf8',
         timeout: 5000,
-        env: { PATH: '/usr/bin:/bin' },
+        env: canonicalGitObservationEnv(),
       },
     );
   } catch (err) {
@@ -2963,7 +2981,7 @@ export function observeCanonicalRepositoryHeadSha(options = {}) {
       {
         encoding: 'utf8',
         timeout: 5000,
-        env: { PATH: '/usr/bin:/bin' },
+        env: canonicalGitObservationEnv(),
       },
     );
     symResult = spawnSync(
@@ -2972,7 +2990,7 @@ export function observeCanonicalRepositoryHeadSha(options = {}) {
       {
         encoding: 'utf8',
         timeout: 5000,
-        env: { PATH: '/usr/bin:/bin' },
+        env: canonicalGitObservationEnv(),
       },
     );
   } catch (err) {
@@ -3700,6 +3718,141 @@ const b6HarnessLifecycleCounters = { prepare: 0, start: 0, client: 0, schema: 0,
 const b6OwnedBrand = new WeakMap();
 const b6ClientBySession = new WeakMap();
 const b6LifecycleTickets = new WeakMap();
+
+function ownerLifecycleBarrierRoot() {
+  const value = process.env.TECP_B6_OWNER_BARRIER_ROOT;
+  if (typeof value !== 'string' || !value.startsWith('/') || value.includes('..') || value.includes('\0')) return null;
+  return value;
+}
+
+function ownerObservationDeadlineMs() {
+  const deadline = Number(process.env.TECP_B6_OWNER_OBSERVATION_DEADLINE_MS);
+  if (!Number.isSafeInteger(deadline) || deadline <= Date.now()) return Date.now();
+  return deadline;
+}
+
+function ownerIdentityEnv() {
+  const attemptId = process.env.TECP_B6_OWNER_ATTEMPT;
+  const runId = process.env.TECP_B6_OWNER_RUN_ID;
+  const session = process.env.TECP_B6_OWNER_SESSION;
+  const plan = process.env.TECP_B6_OWNER_PLAN;
+  const scenario = process.env.TECP_B6_OWNER_SCENARIO;
+  if (typeof attemptId !== 'string' || !/^[A-Za-z0-9_.:-]{1,96}$/.test(attemptId)) return null;
+  if (typeof runId !== 'string' || !/^[A-Za-z0-9._-]{8,128}$/.test(runId)) return null;
+  if (typeof session !== 'string' || !/^[0-9a-f]{64}$/.test(session)) return null;
+  if (typeof plan !== 'string' || !/^[0-9a-f]{64}$/.test(plan)) return null;
+  if (typeof scenario !== 'string' || !/^[A-Z0-9_]{3,32}$/.test(scenario)) return null;
+  return { attemptId, runId, session, plan, scenario };
+}
+
+function offlineDriverFault() {
+  if (process.env.TECP_B6_OFFLINE_CAPTURE !== '1') return '';
+  return typeof process.env.TECP_B6_DRIVER_FAULT === 'string' ? process.env.TECP_B6_DRIVER_FAULT : '';
+}
+
+async function publishOwnerExecutionBinding(controller, client) {
+  const barrier = ownerLifecycleBarrierRoot();
+  const identity = ownerIdentityEnv();
+  if (!barrier || !identity || !controller || typeof controller.getPaths !== 'function' || !client || typeof client.query !== 'function') {
+    return { ok: false, reason: 'OWNER_BINDING_ENV_REQUIRED' };
+  }
+  const paths = controller.getPaths();
+  const root = paths && typeof paths.root === 'string' ? paths.root : '';
+  if (!root.startsWith('/tmp/') || root.includes('..')) return { ok: false, reason: 'CLUSTER_ROOT_MISMATCH' };
+  const fault = offlineDriverFault();
+  const runId = fault === 'SUBSTITUTED_RUN' ? 'substituted-run-id' : identity.runId;
+  await client.query('CREATE SCHEMA IF NOT EXISTS b6_owner_observation');
+  await client.query(`CREATE TABLE IF NOT EXISTS b6_owner_observation.execution_identity (
+    attempt_id text primary key,
+    session_ref_commitment text not null,
+    operation_plan_sha256 text not null,
+    run_id text not null,
+    scenario_id text not null
+  )`);
+  await client.query(
+    `INSERT INTO b6_owner_observation.execution_identity
+      (attempt_id, session_ref_commitment, operation_plan_sha256, run_id, scenario_id)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [identity.attemptId, identity.session, identity.plan, runId, identity.scenario],
+  );
+  await client.query(`CREATE TABLE IF NOT EXISTS b6_owner_observation.scenario_event (
+    attempt_id text not null,
+    scenario_id text not null,
+    event_name text not null,
+    recorded_at timestamptz not null default clock_timestamp(),
+    primary key (attempt_id, event_name)
+  )`);
+  writeFileSync(join(barrier, 'execution-binding.json'), `${JSON.stringify({
+    runId: identity.runId,
+    attemptId: identity.attemptId,
+    sessionRefCommitment: identity.session,
+    operationPlanSha256: identity.plan,
+    scenarioId: identity.scenario,
+    capturePid: process.pid,
+    harnessRoot: root,
+  })}\n`, { mode: 0o640 });
+  if (fault === 'ABORT' || fault === 'CAPTURE_FAIL') return { ok: false, reason: 'CAPTURE_ABORTED' };
+  if (fault === 'MISSING_OBSERVATIONS') {
+    const deadline = ownerObservationDeadlineMs();
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => { setTimeout(resolve, 50); });
+    }
+    return { ok: false, reason: 'PHASE_A_HELD_WITHOUT_DOMAIN_OUTCOME' };
+  }
+  return { ok: true, harnessRoot: root };
+}
+
+function publishOwnerCaptureResult(fields) {
+  const barrier = ownerLifecycleBarrierRoot();
+  const identity = ownerIdentityEnv();
+  if (!barrier || !identity) return;
+  const fault = offlineDriverFault();
+  const result = {
+    ok: fields.ok === true && fault !== 'TERMINAL_CAPTURE_FAIL',
+    runId: identity.runId,
+    attemptId: identity.attemptId,
+    sessionRefCommitment: identity.session,
+    operationPlanSha256: identity.plan,
+    scenarioId: identity.scenario,
+    scenarioOk: fields.scenarioOk === true && fault !== 'TERMINAL_CAPTURE_FAIL',
+    signatureVerified: fields.signatureVerified === true,
+    cleanupCompleted: fields.cleanupCompleted === true,
+    contentSha256: typeof fields.contentSha256 === 'string' ? fields.contentSha256 : null,
+    decision: typeof fields.decision === 'string' ? fields.decision : null,
+    reason: fault === 'TERMINAL_CAPTURE_FAIL' ? 'TERMINAL_CAPTURE_FAILED' : (fields.reason || null),
+  };
+  if (result.ok !== true) result.ok = false;
+  try {
+    writeFileSync(join(barrier, 'capture-result.json'), `${JSON.stringify(result)}\n`, { mode: 0o640 });
+  } catch {
+    /* Owner acceptance fails closed when the result is absent */
+  }
+}
+
+export function ownerBarrierAckAccepted(path) {
+  let st;
+  try { st = lstatSync(path); } catch { return false; }
+  if (!st.isFile() || st.isSymbolicLink()) return false;
+  if ((st.mode & 0o022) !== 0) return false;
+  const offline = process.env.TECP_B6_OFFLINE_CAPTURE === '1';
+  if (offline) {
+    if ((st.mode & 0o777) !== 0o600) return false;
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
+  } else if (st.uid !== 0 || (st.mode & 0o777) !== 0o444) {
+    return false;
+  }
+  try { return readFileSync(path, 'utf8') === 'ACK\n'; } catch { return false; }
+}
+
+export async function waitForOwnerBarrier(root, leaf, deadlineMs) {
+  const path = join(root, leaf);
+  while (Date.now() < deadlineMs) {
+    if (ownerBarrierAckAccepted(path)) return true;
+    await new Promise((resolve) => { setTimeout(resolve, 25); });
+  }
+  return false;
+}
+
 let b6LifecycleOwnerDepth = 0;
 const connectedGraphContexts = new WeakSet();
 const b6LiveGraphFollowUp = new WeakMap();
@@ -3889,9 +4042,9 @@ function harnessOwnedStructuralPlanPins() {
   // contiguous caller-SHA fallback literal checked by disposableOpsPilotDbHarness.test.js.
   return Object.freeze({
     canonicalMainSha: ['86c6803e9910', '80f89a019ad1d4ba', '39e032eb325b'].join(''),
-    governanceRevision: 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218',
-    rule02Blob: ['94656e07ce93', '11bf8fbfc7141c30', '816e2d9c74a0'].join(''),
-    rule02Digest: ['d2f2a7a015dda029e6ee0383', '115c1d2f4ae3c2fbce6b1d52', 'adb67b454abce6b5'].join(''),
+    governanceRevision: 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221',
+    rule02Blob: ['da7820aa38d1', 'f5d0c686f1891cbb', '71b47bcba81c'].join(''),
+    rule02Digest: ['118222175a259702aae4d0', '26dcc8cce3d4e0e8924c63454a', 'ab04cdb86fd818db'].join(''),
   });
 }
 
@@ -4365,9 +4518,9 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
         authenticLiveAcceptance: false,
         grantsAuthority: false,
         canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-        rule02Blob: 'b18bc7050a45b014d884d8aa6a4363f5b986b09e',
-        rule02Digest: '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218',
+        rule02Blob: 'da7820aa38d1f5d0c686f1891cbb71b47bcba81c',
+        rule02Digest: '118222175a259702aae4d026dcc8cce3d4e0e8924c63454aab04cdb86fd818db',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221',
       });
       if (sealed && sealed.ok === true && sealed.record) {
         authorityConsumptionSha256 = sealed.record.authorityConsumptionSha256;
@@ -4402,9 +4555,9 @@ export async function orchestrateOfflineB6ScenarioAttempts(requests = []) {
         grantsAuthority: false,
         producerProvenanceClass,
         canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-        rule02Blob: 'b18bc7050a45b014d884d8aa6a4363f5b986b09e',
-        rule02Digest: '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5',
-        governanceRevision: 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218',
+        rule02Blob: 'da7820aa38d1f5d0c686f1891cbb71b47bcba81c',
+        rule02Digest: '118222175a259702aae4d026dcc8cce3d4e0e8924c63454aab04cdb86fd818db',
+        governanceRevision: 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221',
       });
     }
     if (sealed && sealed.ok === true && sealed.authenticLiveAcceptance === false && sealed.grantsAuthority === false) {
@@ -4497,6 +4650,18 @@ export async function runB6InertProductionShapedRoute(input = {}) {
   return executeB6OwnedLifecycle(input, 'INERT');
 }
 
+function ownedLifecycleTtlMs(input) {
+  if (Number.isSafeInteger(input && input.ttlMs) && input.ttlMs > 0 && input.ttlMs <= OPS_PILOT_MAX_ONESHOT_TTL_MS) {
+    return input.ttlMs;
+  }
+  const exp = input && input.plan && Number.isSafeInteger(input.plan.exp) ? input.plan.exp : null;
+  if (exp != null) {
+    const remaining = exp - Date.now();
+    if (remaining > 0) return Math.min(remaining, OPS_PILOT_MAX_ONESHOT_TTL_MS);
+  }
+  return OPS_PILOT_DEFAULT_ONESHOT_TTL_MS;
+}
+
 async function executeB6OwnedLifecycle(input, mode) {
   const purpose = input.purpose || OPS_PILOT_B6_CAPABILITY_PURPOSE;
   const admitted = resolveOwnerRunnerSuiteAdmission(input.suitePath, { purpose });
@@ -4554,7 +4719,7 @@ async function executeB6OwnedLifecycle(input, mode) {
       purpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,
       capabilityPurpose: OPS_PILOT_B6_CAPABILITY_PURPOSE,
       requireOwnerInstalledTrust: true,
-      ttlMs: 60000,
+      ttlMs: ownedLifecycleTtlMs(input),
     }, { clock });
     if (!ticketResult || ticketResult.ok !== true || !ticketResult.ticket) {
       return b6RouteResult({
@@ -4663,17 +4828,30 @@ async function executeB6OwnedLifecycle(input, mode) {
   } finally {
     if (b6LifecycleOwnerDepth > 0) b6LifecycleOwnerDepth -= 1;
     stages.push('CLOSE_STOP_CLEANUP');
+    const pendingFollow = controller ? b6LiveGraphFollowUp.get(controller) : null;
+    const barrierRoot = ownerLifecycleBarrierRoot();
+    const observeConnected = !!(pendingFollow && pendingFollow.observationToken);
     try {
       const ended = await endAllRegisteredOwnedClientsForController(controller);
       clientEndValidated = ended?.ok === true && ended.allVerifiedClosed === true;
     } catch {
       clientEndValidated = false;
     }
+    if (observeConnected) {
+      if (!barrierRoot || !(await waitForOwnerBarrier(barrierRoot, 'clients-closed.ack', ownerObservationDeadlineMs()))) {
+        clientEndValidated = false;
+      }
+    }
     try {
       const stopped = await controller.stop();
       stopValidated = stopped?.ok === true;
     } catch {
       stopValidated = false;
+    }
+    if (observeConnected) {
+      if (!barrierRoot || !(await waitForOwnerBarrier(barrierRoot, 'postgres-stopped.ack', ownerObservationDeadlineMs()))) {
+        stopValidated = false;
+      }
     }
     try {
       cleanedReceipt = await controller.cleanup();
@@ -4716,6 +4894,15 @@ async function executeB6OwnedLifecycle(input, mode) {
       : null;
     let phaseB = null;
     if (followUp.observationToken && followUp.acknowledgementAccepted === true) {
+      const barrierRoot = ownerLifecycleBarrierRoot();
+      if (!barrierRoot || !(await waitForOwnerBarrier(barrierRoot, 'lifecycle-verified.ack', ownerObservationDeadlineMs()))) {
+        phaseB = Object.freeze({
+          ok: false,
+          downgraded: true,
+          scenarioVerified: false,
+          reason: 'OWNER_LIFECYCLE_VERIFICATION_REQUIRED',
+        });
+      } else {
       const phaseReceipt = pendingSqlPhase
         ? suite.issueOwnedLifecycleReceipt({
           source: 'LIFECYCLE_OWNER',
@@ -4733,6 +4920,7 @@ async function executeB6OwnedLifecycle(input, mode) {
         expMs: followUp.expMs,
         provenance: followUp.provenance,
       });
+      }
     } else if (followUp.observationToken) {
       phaseB = Object.freeze({
         ok: false,
@@ -4777,9 +4965,20 @@ async function executeB6OwnedLifecycle(input, mode) {
         programStatus: 'INCOMPLETE',
       });
     }
+    const phaseReasons = [...(finalized?.reasons || rest.reasons || ['LIVE_GRAPH_DENIED'])];
+    if (process.env.TECP_B6_OFFLINE_CAPTURE === '1' && phaseB && phaseB.ok !== true && typeof phaseB.reason === 'string' && !phaseReasons.includes(phaseB.reason)) {
+      phaseReasons.push(phaseB.reason);
+    }
+    const signedScenario = phaseB && typeof phaseB.record?.signature === 'string' && phaseB.cryptoVerified === true;
+    const scenarioDecision = typeof followUp.scenarioDecision === 'string' ? followUp.scenarioDecision : null;
+    const negativeSettled = signedScenario === true
+      && scenarioDecision != null
+      && ['DENY_REPLAY', 'DENY_REVOKED', 'DENY_STOP_OR_REVOCATION', 'EMERGENCY_STOP', 'ROLLBACK_OBSERVED'].includes(scenarioDecision);
+    const positiveSettled = signedScenario === true && followUp.scenarioRole === 'P_BIND_RELEASE';
     outcome = {
       ...rest,
-      reasons: Object.freeze(finalized?.reasons || rest.reasons || ['LIVE_GRAPH_DENIED']),
+      reasons: Object.freeze(phaseReasons),
+      decision: negativeSettled ? scenarioDecision : (positiveSettled ? 'ALLOW' : rest.decision),
       authenticLiveAcceptance: false,
       acceptanceClass: sanitized?.acceptanceClass || finalized?.acceptanceClass || 'STRUCTURAL_CONTRACT_VALIDATION',
       aggregate: finalized,
@@ -4792,7 +4991,7 @@ async function executeB6OwnedLifecycle(input, mode) {
       verifiedPhaseA: phaseB?.verifiedPhaseA === true,
       bindingsVerified: phaseB?.bindingsVerified === true,
       provenance: followUp.provenance || null,
-      ok: false,
+      ok: positiveSettled === true,
       okStructural: dual.okStructural === true,
       scenarioVerified: phaseB?.scenarioVerified === true,
       grantsAuthority: false,
@@ -4817,6 +5016,19 @@ async function executeB6OwnedLifecycle(input, mode) {
       scenarioEvidence: null,
     };
   }
+  const phaseRecord = outcome && outcome.scenarioEvidence && typeof outcome.scenarioEvidence.contentSha256 === 'string'
+    ? outcome.scenarioEvidence
+    : null;
+  publishOwnerCaptureResult({
+    ok: cleanupValidated === true && clientEndValidated === true && stopValidated === true
+      && phaseRecord != null && typeof phaseRecord.signature === 'string',
+    scenarioOk: phaseRecord != null && typeof phaseRecord.signature === 'string',
+    signatureVerified: phaseRecord != null && typeof phaseRecord.signature === 'string',
+    cleanupCompleted: cleanupValidated === true && clientEndValidated === true && stopValidated === true,
+    contentSha256: phaseRecord ? phaseRecord.contentSha256 : null,
+    decision: outcome && typeof outcome.decision === 'string' ? outcome.decision : null,
+    reason: outcome && Array.isArray(outcome.reasons) ? outcome.reasons[0] : null,
+  });
   return b6RouteResult({
     ...outcome,
     stages: Object.freeze([...stages]),
@@ -5309,6 +5521,7 @@ async function evaluateB6ConnectedLiveGraph(spec) {
         observationToken: phaseAStaged ? phaseA.token : admitted.observationToken || null,
         expMs: Number.isSafeInteger(admitted.expMs) ? admitted.expMs : plan.exp,
         provenance: admitted.provenance || spec.provenance || null,
+        scenarioDecision: typeof sqlPhase?.decision === 'string' ? sqlPhase.decision : null,
       });
     }
     const baseReasons = Array.isArray(sqlPhase?.reasons) && sqlPhase.reasons.length > 0
@@ -5506,6 +5719,16 @@ async function continueB6OwnedBootstrap(spec) {
       reasons: Object.freeze(applied?.reasons || ['APPLY_SCHEMAS_DENIED']),
       liveEligible: false,
       inertContract: spec.mode === 'INERT',
+      schemaBootstrapObserved: true,
+    };
+  }
+  const published = await publishOwnerExecutionBinding(spec.controller, spec.ownedProofClient);
+  if (!published.ok) {
+    return {
+      ok: false,
+      decision: OPS_PILOT_HARNESS_DECISIONS.DENY_LIVE_EXECUTION_AUTHORITY,
+      reasons: Object.freeze([published.reason || 'OWNER_EXECUTION_BINDING_FAILED']),
+      liveEligible: false,
       schemaBootstrapObserved: true,
     };
   }
