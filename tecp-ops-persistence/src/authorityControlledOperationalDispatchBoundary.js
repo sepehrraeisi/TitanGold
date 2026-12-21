@@ -24,7 +24,7 @@ import {
   triggerB6SessionEmergencyStop,
   withB6AdmittedInFlight,
 } from './b6AuthorizedLabSession.js';
-import { encodeB6OperationId } from './b6OperationPlan.js';
+import { encodeB6OperationId, computeOperationPlanSha256 } from './b6OperationPlan.js';
 import { projectSanitizedOperationalEvidence } from './sanitizedOperationalEvidence.js';
 import {
   createDurableAuthorityRegistries,
@@ -1317,14 +1317,29 @@ export async function bindTaskClaimLeaseWithLifecycleTicket(session, request, ti
   if (!ticket || typeof ticket !== 'object' || ticket.cloned === true || ticket.testOnly === true) {
     return deny(B6_BOUNDARY_DECISIONS.DENY_OWNED_CLIENT, ['LIFECYCLE_TICKET_REQUIRED']);
   }
-  return runLivePhase(session, request, 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT', ticket);
+  const bound = await runLivePhase(session, request, 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT', ticket);
+  if (bound && bound.ok === true) {
+    const client = requireBrandedClient(session, ticket);
+    if (!(await publishOwnerScenarioEvent(client, 'BIND_COMMITTED'))) {
+      return deny(B6_BOUNDARY_DECISIONS.DENY_TXN, ['OWNER_SCENARIO_EVENT_UNPUBLISHED']);
+    }
+    await holdForOwnerTransientObservation();
+  }
+  return bound;
 }
 
 export async function releaseTaskClaimLeaseWithLifecycleTicket(session, request, ticket) {
   if (!ticket || typeof ticket !== 'object' || ticket.cloned === true || ticket.testOnly === true) {
     return deny(B6_BOUNDARY_DECISIONS.DENY_OWNED_CLIENT, ['LIFECYCLE_TICKET_REQUIRED']);
   }
-  return runLivePhase(session, request, 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT', ticket);
+  const released = await runLivePhase(session, request, 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT', ticket);
+  if (released && released.ok === true) {
+    const client = requireBrandedClient(session, ticket);
+    if (!(await publishOwnerScenarioEvent(client, 'RELEASE_COMMITTED'))) {
+      return deny(B6_BOUNDARY_DECISIONS.DENY_TXN, ['OWNER_SCENARIO_EVENT_UNPUBLISHED']);
+    }
+  }
+  return released;
 }
 
 const REPLAY_TARGET_RULE = 'PROBE_TARGETS_IMMEDIATELY_PRECEDING_IN_SESSION_SEED';
@@ -1505,6 +1520,16 @@ function mintOwnedExecutorObservation(spec) {
   });
 }
 
+let activeNonAuthenticSessionCommitment = null;
+
+export function bindNonAuthenticGrantSession(session, sessionRefCommitment) {
+  if (!isNonAuthenticB6SessionSeam(session)) return false;
+  if (typeof sessionRefCommitment !== 'string' || !/^[0-9a-f]{64}$/.test(sessionRefCommitment)) return false;
+  if (activeNonAuthenticSessionCommitment && activeNonAuthenticSessionCommitment !== sessionRefCommitment) return false;
+  activeNonAuthenticSessionCommitment = sessionRefCommitment;
+  return true;
+}
+
 function planAttemptCommitments(plan, identity, attemptFallback) {
   const attemptId = (plan && typeof plan.attemptId === 'string' && plan.attemptId.length > 0)
     ? plan.attemptId
@@ -1514,12 +1539,14 @@ function planAttemptCommitments(plan, identity, attemptFallback) {
     operationPlanSha256 = plan.operationPlanSha256;
   } else if (identity && typeof identity.operationPlanSha256 === 'string' && identity.operationPlanSha256.length === 64) {
     operationPlanSha256 = identity.operationPlanSha256;
+  } else if (plan && typeof plan.attemptId === 'string' && typeof plan.scenarioId === 'string') {
+    operationPlanSha256 = computeOperationPlanSha256(plan);
   } else {
     operationPlanSha256 = sha256HexBoundary(JSON.stringify({ attemptId, role: attemptFallback }));
   }
   const sessionRefCommitment = (identity && typeof identity.jtiSha256 === 'string' && identity.jtiSha256.length === 64)
     ? sha256HexBoundary(identity.jtiSha256)
-    : sha256HexBoundary(`session-${attemptId}`);
+    : (activeNonAuthenticSessionCommitment || sha256HexBoundary(`session-${attemptId}`));
   return { attemptId, operationPlanSha256, sessionRefCommitment, plan };
 }
 
@@ -1530,9 +1557,9 @@ function commonObsFields(spec) {
   const operationPlanSha256 = spec.operationPlanSha256;
   const plan = spec.plan || null;
   const approvedMain = '86c6803e991080f89a019ad1d4ba39e032eb325b';
-  const approvedBlob = 'b18bc7050a45b014d884d8aa6a4363f5b986b09e';
-  const approvedDigest = '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5';
-  const approvedGov = 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218';
+  const approvedBlob = 'da7820aa38d1f5d0c686f1891cbb71b47bcba81c';
+  const approvedDigest = '118222175a259702aae4d026dcc8cce3d4e0e8924c63454aab04cdb86fd818db';
+  const approvedGov = 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221';
   // Governance evidence pins remain the approved baseline / Rule02 tip after this Governance.
   // Execution HEAD and plan Rule02 bindings are carried by grant.pinnedMainSha / plan fields / consumed provenance.
   const canonicalMainSha = approvedMain;
@@ -1810,6 +1837,7 @@ async function observeOwnedTerminalTransaction(client, spec) {
       }
       workCompleted = true;
       if (spec && spec.rollbackAfterMutation === true) {
+        await holdForOwnerTransientObservation();
         const intended = new Error('INTENDED_TERMINAL_ROLLBACK');
         intended.code = 'INTENDED_ROLLBACK';
         throw intended;
@@ -1964,6 +1992,9 @@ async function executeSharedReplaySeed(spec) {
     privateCommittedReplaySeedBySession.delete(session);
     return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_VALIDATION, [retained.decision || 'SEED_RETAIN_FAILED'], { testOnly });
   }
+  if (!(await publishOwnerScenarioEvent(client, 'SEED_COMMITTED'))) {
+    return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_TXN, ['OWNER_SCENARIO_EVENT_UNPUBLISHED'], { testOnly });
+  }
   const publicCommitments = Object.freeze({
     presentationIdCommitment: commitments.presentationIdCommitment,
     presentationBindingCommitment: commitments.presentationBindingCommitment,
@@ -1980,9 +2011,9 @@ async function executeSharedReplaySeed(spec) {
     sessionRefCommitment: c.sessionRefCommitment,
     operationPlanSha256: c.operationPlanSha256,
     canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-    rule02Blob: 'b18bc7050a45b014d884d8aa6a4363f5b986b09e',
-    rule02Digest: '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5',
-    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218',
+    rule02Blob: 'da7820aa38d1f5d0c686f1891cbb71b47bcba81c',
+    rule02Digest: '118222175a259702aae4d026dcc8cce3d4e0e8924c63454aab04cdb86fd818db',
+    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|R_REPLAY|' + String(c.attemptId) + '|PENDING'),
@@ -2135,6 +2166,9 @@ async function executeSharedReplayProbe(spec) {
       },
     );
   }
+  if (!(await publishOwnerScenarioEvent(spec.client, 'REPLAY_DENIED'))) {
+    return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_TXN, ['OWNER_SCENARIO_EVENT_UNPUBLISHED'], { testOnly });
+  }
   captureB6TerminalEvidenceSnapshot(session);
   const replayIdentity = getB6SessionIdentity(session);
   invalidateB6AuthorizedLabSession(session, 'REPLAY_PROBE_OBSERVED');
@@ -2150,9 +2184,9 @@ async function executeSharedReplayProbe(spec) {
     sessionRefCommitment: c.sessionRefCommitment,
     operationPlanSha256: c.operationPlanSha256,
     canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-    rule02Blob: 'b18bc7050a45b014d884d8aa6a4363f5b986b09e',
-    rule02Digest: '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5',
-    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218',
+    rule02Blob: 'da7820aa38d1f5d0c686f1891cbb71b47bcba81c',
+    rule02Digest: '118222175a259702aae4d026dcc8cce3d4e0e8924c63454aab04cdb86fd818db',
+    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|R_REPLAY|' + String(c.attemptId) + '|PENDING'),
@@ -2212,6 +2246,9 @@ async function executeSharedBoundedRollback(spec) {
     && observed.malformedSql !== true;
   const plan = spec.plan || getB6SessionPlan(spec.session);
   const identity = getB6SessionIdentity(spec.session);
+  if (boundedRollbackObserved === true && !(await publishOwnerScenarioEvent(spec.client, 'ROLLBACK_OBSERVED'))) {
+    return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_TXN, ['OWNER_SCENARIO_EVENT_UNPUBLISHED'], { testOnly });
+  }
   captureB6TerminalEvidenceSnapshot(spec.session);
   const terminalized = invalidateB6AuthorizedLabSession(spec.session, outcome);
   const c = planAttemptCommitments(plan, identity, 'B_ROLLBACK');
@@ -2302,6 +2339,12 @@ async function executeSharedEmergencyStop(spec) {
     admitReasons = Array.isArray(admitted && admitted.reasons) ? admitted.reasons : [];
   }
   const subsequent = checkpointAttributed === true && admitReasons.includes('EMERGENCY_STOP');
+  if (honoredTrigger === true && !(await publishOwnerScenarioEvent(spec.client, 'STOP_TRIGGERED'))) {
+    return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_TXN, ['OWNER_SCENARIO_EVENT_UNPUBLISHED'], { testOnly });
+  }
+  if (subsequent === true && !(await publishOwnerScenarioEvent(spec.client, 'SUBSEQUENT_MUTATION_DENIED'))) {
+    return structuralDeny(B6_BOUNDARY_DECISIONS.DENY_TXN, ['OWNER_SCENARIO_EVENT_UNPUBLISHED'], { testOnly });
+  }
   const c = planAttemptCommitments(plan, identity, 'S_STOP');
   const roleObservations = Object.freeze({
     schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
@@ -2314,9 +2357,9 @@ async function executeSharedEmergencyStop(spec) {
     sessionRefCommitment: c.sessionRefCommitment,
     operationPlanSha256: c.operationPlanSha256,
     canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-    rule02Blob: 'b18bc7050a45b014d884d8aa6a4363f5b986b09e',
-    rule02Digest: '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5',
-    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218',
+    rule02Blob: 'da7820aa38d1f5d0c686f1891cbb71b47bcba81c',
+    rule02Digest: '118222175a259702aae4d026dcc8cce3d4e0e8924c63454aab04cdb86fd818db',
+    governanceRevision: (plan && plan.governanceRevision) || 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|S_STOP|' + String(c.attemptId) + '|PENDING'),
@@ -2448,9 +2491,17 @@ export async function revokeOuterJtiInOwnedTransaction(client, registries, ident
       subsequentDecision: null,
     });
   }
+  const liveOwnedBinding = session ? readB6OwnedClientBinding(session) : null;
+  const liveOwnedClient = liveOwnedBinding != null && isB6PrivatelyOwnedClient(client, liveOwnedBinding) === true;
+  const ownedClient = ownedDisposableClients.has(client) === true || liveOwnedClient === true;
   let independentRevocationReconcile = false;
   try {
-    const reconciled = await awaitRegistry(registries.isRevoked(selected.key, scope));
+    const reconciled = ownedClient
+      ? await withOwnedWriteLeaseTransaction(client, async () => {
+        await assertOwnedWriteLeaseTransaction(client);
+        return awaitRegistry(registries.isRevoked(selected.key, scope));
+      })
+      : await awaitRegistry(registries.isRevoked(selected.key, scope));
     independentRevocationReconcile = attributedRevocationResult(reconciled) != null;
   } catch {
     independentRevocationReconcile = false;
@@ -2467,7 +2518,7 @@ export async function revokeOuterJtiInOwnedTransaction(client, registries, ident
   let subsequentAdmissionDecision = null;
   if (session && admitted && identity && typeof identity.jtiSha256 === 'string') {
     try {
-      const inert = createInertNonAuthenticClient('SHARED_OFFLINE_BIND_RELEASE');
+      const probeClient = ownedClient ? client : createInertNonAuthenticClient('SHARED_OFFLINE_BIND_RELEASE').client;
       const subsequent = await executeCanonicalMutationSequence({
         session,
         request: {
@@ -2481,7 +2532,7 @@ export async function revokeOuterJtiInOwnedTransaction(client, registries, ident
         }),
         action: 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT',
         authentic: false,
-        client: inert.client,
+        client: probeClient,
         registries,
         identityOverride: identity,
       });
@@ -2551,6 +2602,22 @@ export async function revokeOuterJtiInOwnedTransaction(client, registries, ident
   const attributable = independentRevocationReconcile === true
     && subsequentDenialViaCanonicalEnforcement === true
     && subsequentDenialViaCanonicalMutationAdmission === true;
+  if (independentRevocationReconcile === true && !(await publishOwnerScenarioEvent(client, 'REVOKE_COMMITTED'))) {
+    return Object.freeze({
+      ok: false,
+      revocationHonored: false,
+      reason: 'OWNER_SCENARIO_EVENT_UNPUBLISHED',
+      privateRoleObservationReceipt: null,
+    });
+  }
+  if (attributable === true && !(await publishOwnerScenarioEvent(client, 'SUBSEQUENT_DENIAL'))) {
+    return Object.freeze({
+      ok: false,
+      revocationHonored: false,
+      reason: 'OWNER_SCENARIO_EVENT_UNPUBLISHED',
+      privateRoleObservationReceipt: null,
+    });
+  }
   const roleObservations = Object.freeze({
     schemaVersion: 'B6_SCENARIO_EVIDENCE_V1',
     attestationRole: 'S2_B6_SCENARIO_EVIDENCE_ATTESTATION',
@@ -2559,16 +2626,18 @@ export async function revokeOuterJtiInOwnedTransaction(client, registries, ident
     scenarioId: 'S_REVOKE',
     programRole: 'S_REVOKE',
     attemptId: (plan && plan.attemptId) || 'S_REVOKE',
-    sessionRefCommitment: sha256HexBoundary(selected.key),
+    sessionRefCommitment: activeNonAuthenticSessionCommitment || sha256HexBoundary(selected.key),
     operationPlanSha256: (plan && typeof plan.operationPlanSha256 === 'string' && plan.operationPlanSha256.length === 64)
       ? plan.operationPlanSha256
       : (identity && typeof identity.operationPlanSha256 === 'string' && identity.operationPlanSha256.length === 64)
         ? identity.operationPlanSha256
-        : sha256HexBoundary(JSON.stringify({ attemptId: (plan && plan.attemptId) || 'S_REVOKE', role: 'S_REVOKE' })),
+        : (plan && typeof plan.attemptId === 'string' && typeof plan.scenarioId === 'string')
+          ? computeOperationPlanSha256(plan)
+          : sha256HexBoundary(JSON.stringify({ attemptId: (plan && plan.attemptId) || 'S_REVOKE', role: 'S_REVOKE' })),
     canonicalMainSha: '86c6803e991080f89a019ad1d4ba39e032eb325b',
-    rule02Blob: 'b18bc7050a45b014d884d8aa6a4363f5b986b09e',
-    rule02Digest: '8005abbe77fabda7bd1c9e072e0cf334fb48873e662b0af2e1c005a295f199c5',
-    governanceRevision: scope.governanceRevision || 'OPS_PILOT_001_S2_B6_B1_SHARED_SIGNATURE_ACTIVATION_GOVERNANCE_20261218',
+    rule02Blob: 'da7820aa38d1f5d0c686f1891cbb71b47bcba81c',
+    rule02Digest: '118222175a259702aae4d026dcc8cce3d4e0e8924c63454aab04cdb86fd818db',
+    governanceRevision: scope.governanceRevision || 'OPS_PILOT_001_S2_B6_OWNER_LIFECYCLE_OBSERVER_PIN_RECOVERY_GOVERNANCE_20261221',
     authenticLiveAcceptance: false,
     grantsAuthority: false,
     authorityConsumptionCommitment: sha256HexBoundary('OBS_AUTH_COMMITMENT|UNKNOWN|' + String((plan && plan.attemptId) || 'S_REVOKE') + '|PENDING'),
@@ -2778,8 +2847,8 @@ async function runOfflineScenario(session, request, action, work) {
   }, work);
 }
 
-function buildInternallyOwnedScenarioDeps(session) {
-  const client = requireBrandedClient(session, null);
+function buildInternallyOwnedScenarioDeps(session, ticket) {
+  const client = requireBrandedClient(session, ticket);
   if (!client) {
     return deny(B6_BOUNDARY_DECISIONS.DENY_OWNED_CLIENT, [
       'OWNED_CLIENT_NOT_BOUND',
@@ -2797,9 +2866,12 @@ function buildInternallyOwnedScenarioDeps(session) {
   return { ok: true, client, registries, plan };
 }
 
-async function runDormantProductionScenario(session, request, deps, action, execute) {
+async function runDormantProductionScenario(session, request, deps, action, execute, ticket) {
   if (deps !== undefined) {
     return deny(B6_BOUNDARY_DECISIONS.DENY_CALLER_AUTHORITY, ['CALLER_DEPS_NOT_AUTHORITY']);
+  }
+  if (!ticket || typeof ticket !== 'object' || ticket.cloned === true || ticket.testOnly === true) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_OWNED_CLIENT, ['LIFECYCLE_TICKET_REQUIRED']);
   }
   const callerReject = rejectScenarioCaller(request);
   if (callerReject) return deny(B6_BOUNDARY_DECISIONS.DENY_CALLER_AUTHORITY, [callerReject]);
@@ -2815,7 +2887,7 @@ async function runDormantProductionScenario(session, request, deps, action, exec
     taskId: request.taskId,
     resourceId: request.resourceId,
   }, async (admission) => {
-    const owned = buildInternallyOwnedScenarioDeps(session);
+    const owned = buildInternallyOwnedScenarioDeps(session, ticket);
     if (!owned.ok) return owned;
     return execute({
       session,
@@ -2830,43 +2902,50 @@ async function runDormantProductionScenario(session, request, deps, action, exec
   });
 }
 
-export async function committedOperationalReplaySeed(session, request, deps) {
-  return runDormantProductionScenario(
+export async function committedOperationalReplaySeed(session, request, deps, ticket) {
+  const seeded = await runDormantProductionScenario(
     session,
     request,
     deps,
     'COMMITTED_OPERATIONAL_REPLAY_SEED',
     (owned) => executeSharedReplaySeed(owned),
+    ticket,
   );
+  if (seeded && seeded.ok === true && seeded.seedRetained === true) await holdForOwnerTransientObservation();
+  return seeded;
 }
 
-export async function committedOperationalReplayProbe(session, request, deps) {
+export async function committedOperationalReplayProbe(session, request, deps, ticket) {
   return runDormantProductionScenario(
     session,
     request,
     deps,
     'COMMITTED_OPERATIONAL_REPLAY_PROBE',
     (owned) => executeSharedReplayProbe(owned),
+    ticket,
   );
 }
 
-export async function failureRollbackBoundedMutation(session, request, deps) {
+export async function failureRollbackBoundedMutation(session, request, deps, ticket) {
   return runDormantProductionScenario(
     session,
     request,
     deps,
     'FAILURE_ROLLBACK_BOUNDED_MUTATION',
     (owned) => executeSharedBoundedRollback(owned),
+    ticket,
   );
 }
 
-export async function triggerEmergencyStopBounded(session, request, deps) {
+export async function triggerEmergencyStopBounded(session, request, deps, ticket) {
+  await holdForOwnerTransientObservation();
   return runDormantProductionScenario(
     session,
     request,
     deps,
     'TRIGGER_EMERGENCY_STOP',
     (owned) => executeSharedEmergencyStop(owned),
+    ticket,
   );
 }
 
@@ -3029,13 +3108,15 @@ export function enforceAttributableCanonicalRevocation(input = {}) {
   });
 }
 
-export async function durableRevokeOuterJti(session, request, deps) {
+export async function durableRevokeOuterJti(session, request, deps, ticket) {
+  await holdForOwnerTransientObservation();
   return runDormantProductionScenario(
     session,
     request,
     deps,
     'DURABLE_REVOKE_OUTER_JTI',
     (owned) => executeSharedDurableRevoke(owned),
+    ticket,
   );
 }
 
@@ -3732,3 +3813,178 @@ export function getAuthorityControlledBoundaryContract() {
     auditEvidenceGovernanceRevision: AUDIT_EVIDENCE_GOVERNANCE_REVISION,
   });
 }
+
+const ownedDisposableClients = new WeakSet();
+
+export function brandOwnedDisposableClient(client) {
+  if (!client || typeof client.query !== 'function') return false;
+  const host = typeof client.host === 'string' ? client.host : '';
+  const database = typeof client.database === 'string' ? client.database : '';
+  if (!host.startsWith('/') || host.includes('..') || database !== 'dlp_proof') return false;
+  if (!host.includes('tecp-ops-pilot-s2-')) return false;
+  ownedDisposableClients.add(client);
+  return true;
+}
+
+function disposableRegistries(client, plan) {
+  const revokeScope = plan && plan.scenarioRole === 'S_REVOKE';
+  return createDurableAuthorityRegistries(client, {
+    issuerId: revokeScope ? S2_OWNER_CAPABILITY_ISSUER_B6 : 'TEST_ONLY',
+    audience: revokeScope && plan && typeof plan.venue === 'string' ? plan.venue : 'TEST_ONLY',
+    requireOwnedTxn: true,
+  });
+}
+
+async function publishOwnerScenarioEvent(client, eventName) {
+  const attemptId = process.env.TECP_B6_OWNER_ATTEMPT;
+  const scenarioId = process.env.TECP_B6_OWNER_SCENARIO;
+  if (!client || typeof client.query !== 'function') return false;
+  if (typeof attemptId !== 'string' || !/^[A-Za-z0-9_.:-]{1,96}$/.test(attemptId)) return false;
+  if (typeof scenarioId !== 'string' || !/^[A-Z0-9_]{3,32}$/.test(scenarioId)) return false;
+  if (typeof eventName !== 'string' || !/^[A-Z0-9_]{3,48}$/.test(eventName)) return false;
+  try {
+    await client.query('CREATE SCHEMA IF NOT EXISTS b6_owner_observation');
+    await client.query(`CREATE TABLE IF NOT EXISTS b6_owner_observation.scenario_event (
+      attempt_id text not null,
+      scenario_id text not null,
+      event_name text not null,
+      recorded_at timestamptz not null default clock_timestamp(),
+      primary key (attempt_id, event_name)
+    )`);
+    await client.query(
+      `INSERT INTO b6_owner_observation.scenario_event (attempt_id, scenario_id, event_name)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (attempt_id, event_name) DO NOTHING`,
+      [attemptId, scenarioId, eventName],
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function ownerBarrierAckAccepted(path) {
+  const { lstatSync, readFileSync } = await import('node:fs');
+  let st;
+  try { st = lstatSync(path); } catch { return false; }
+  if (!st.isFile() || st.isSymbolicLink()) return false;
+  if ((st.mode & 0o022) !== 0) return false;
+  const offline = process.env.TECP_B6_OFFLINE_CAPTURE === '1';
+  if (offline) {
+    if ((st.mode & 0o777) !== 0o600) return false;
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
+  } else if (st.uid !== 0 || (st.mode & 0o777) !== 0o444) {
+    return false;
+  }
+  try { return readFileSync(path, 'utf8') === 'ACK\n'; } catch { return false; }
+}
+
+async function holdForOwnerTransientObservation() {
+  const root = process.env.TECP_B6_OWNER_BARRIER_ROOT;
+  const deadline = Number(process.env.TECP_B6_OWNER_OBSERVATION_DEADLINE_MS);
+  if (typeof root !== 'string' || !root.startsWith('/') || root.includes('..')) return;
+  if (!Number.isSafeInteger(deadline) || deadline <= Date.now()) return;
+  const ack = `${root}/phase-a-transient.ack`;
+  while (Date.now() < deadline) {
+    if (await ownerBarrierAckAccepted(ack)) return;
+    await new Promise((resolve) => { setTimeout(resolve, 25); });
+  }
+}
+
+async function countLeaseRows(client) {
+  const res = await client.query('SELECT count(*)::int AS n FROM dlp_write_lease');
+  return res && res.rows && res.rows[0] ? Number(res.rows[0].n) : -1;
+}
+
+export async function executeOwnedDisposableRole(role, session, request) {
+  if (!isNonAuthenticB6SessionSeam(session)) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_SESSION, ['TEST_ONLY_SEAM_REQUIRED'], { testOnly: true });
+  }
+  const owned = globalThis.__tecpOwnedDisposableClient;
+  if (!owned || ownedDisposableClients.has(owned) !== true) {
+    return deny(B6_BOUNDARY_DECISIONS.DENY_OWNED_CLIENT, ['OWNED_DISPOSABLE_CLIENT_REQUIRED'], { testOnly: true });
+  }
+  const registries = disposableRegistries(owned, getB6SessionPlan(session));
+  const plan = getB6SessionPlan(session);
+  if (role === 'P_BIND_RELEASE') {
+    const bound = await withB6AdmittedInFlight(session, {
+      action: 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT',
+      principalId: request.principalId,
+      taskId: request.taskId,
+      resourceId: request.resourceId,
+    }, async (admission) => executeCanonicalMutationSequence({
+      session, request, admission, action: 'BIND_TASK_CLAIM_LEASE_WITH_AUDIT',
+      authentic: false, client: owned, registries,
+    }));
+    if (!bound || bound.ok !== true) return bound;
+    await holdForOwnerTransientObservation();
+    const released = await withB6AdmittedInFlight(session, {
+      action: 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT',
+      principalId: request.principalId,
+      taskId: request.taskId,
+      resourceId: request.resourceId,
+    }, async (admission) => executeCanonicalMutationSequence({
+      session, request, admission, action: 'RELEASE_TASK_CLAIM_LEASE_WITH_AUDIT',
+      authentic: false, client: owned, registries,
+    }));
+    return {
+      ok: released && released.ok === true,
+      decision: released && released.decision,
+      privateRoleObservationReceipt: released && released.privateRoleObservationReceipt,
+      scenarioRole: role,
+      reasons: released && released.reasons,
+    };
+  }
+  if (role === 'R_REPLAY') {
+    const seeded = await runOfflineScenario(session, request, 'COMMITTED_OPERATIONAL_REPLAY_SEED', async (admission) => (
+      executeSharedReplaySeed({
+        session, request, admission, registries, client: owned, testOnly: true,
+      })
+    ));
+    if (!seeded || seeded.ok !== true || seeded.seedRetained !== true) {
+      return { ok: false, seedFailed: true, decision: seeded && seeded.decision, scenarioRole: role, reasons: seeded && seeded.reasons };
+    }
+    await holdForOwnerTransientObservation();
+    const probed = await runOfflineScenario(session, request, 'COMMITTED_OPERATIONAL_REPLAY_PROBE', async (admission) => (
+      executeSharedReplayProbe({
+        session, request, admission, registries, client: owned, consumeCalls: () => 1, testOnly: true,
+      })
+    ));
+    return { ...probed, seedRetained: true, seedFailed: false, privateRoleObservationReceipt: probed && probed.privateRoleObservationReceipt };
+  }
+  if (role === 'B_ROLLBACK') {
+    return runOfflineScenario(session, request, 'FAILURE_ROLLBACK_BOUNDED_MUTATION', async (admission) => (
+      executeSharedBoundedRollback({
+        session, request, admission, client: owned, testOnly: true, plan,
+      })
+    ));
+  }
+  if (role === 'S_STOP') {
+    const stopped = await runOfflineScenario(session, request, 'TRIGGER_EMERGENCY_STOP', async (admission) => (
+      executeSharedEmergencyStop({ session, request, admission, testOnly: true })
+    ));
+    await holdForOwnerTransientObservation();
+    const leases = await countLeaseRows(owned);
+    if (leases !== 0) {
+      return { ok: false, decision: 'STOP_LEFT_DATABASE_MUTATION', scenarioRole: role, leaseRows: leases };
+    }
+    return stopped;
+  }
+  if (role === 'S_REVOKE') {
+    await holdForOwnerTransientObservation();
+    const revoked = await runOfflineScenario(session, request, 'DURABLE_REVOKE_OUTER_JTI', async (admission) => (
+      executeSharedDurableRevoke({
+        session, request, admission, registries, client: owned, plan, testOnly: true, sharedOfflineMechanics: true,
+      })
+    ));
+    return revoked;
+  }
+  return { ok: false, decision: 'UNKNOWN_SCENARIO_ROLE', scenarioRole: role };
+}
+
+export function rememberOwnedDisposableClient(client) {
+  if (ownedDisposableClients.has(client) !== true) return false;
+  globalThis.__tecpOwnedDisposableClient = client;
+  return true;
+}
+
