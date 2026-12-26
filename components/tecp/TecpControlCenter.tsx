@@ -6,6 +6,11 @@ import {
   stopTecpControlCenterTask,
   acceptTecpControlCenterTask,
   rejectTecpControlCenterTask,
+  pollTecpControlCenterMailbox,
+  authorizeTecpControlCenterTask,
+  correlateTecpControlCenterTask,
+  dispatchTecpControlCenterTask,
+  deliverTecpControlCenterTask,
 } from '../../services/api.ts';
 
 type Observation = {
@@ -103,6 +108,51 @@ const TecpControlCenter: React.FC = () => {
     }
   };
 
+  const onPoll = async () => {
+    try {
+      await pollTecpControlCenterMailbox();
+      await reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'poll failed');
+    }
+  };
+
+  const onAuthorize = async (id: string) => {
+    try {
+      await authorizeTecpControlCenterTask({ taskId: id, action: 'AUTHORIZE', decisionId: `ui-auth-${Date.now()}` });
+      await reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'authorize failed');
+    }
+  };
+
+  const onCorrelate = async (id: string) => {
+    try {
+      await correlateTecpControlCenterTask({ taskId: id, action: 'CORRELATE', decisionId: `ui-corr-${Date.now()}` });
+      await reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'correlate failed');
+    }
+  };
+
+  const onDispatch = async (id: string) => {
+    try {
+      await dispatchTecpControlCenterTask({ taskId: id, action: 'DISPATCH', decisionId: `ui-disp-${Date.now()}` });
+      await reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'dispatch failed');
+    }
+  };
+
+  const onDeliver = async (id: string) => {
+    try {
+      await deliverTecpControlCenterTask({ taskId: id, action: 'DELIVER', decisionId: `ui-del-${Date.now()}` });
+      await reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'deliver failed');
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div>
@@ -163,6 +213,18 @@ const TecpControlCenter: React.FC = () => {
               </div>
               {data?.managementAvailable && (
                 <div className="flex gap-2">
+                  <button className="rounded-md border border-border px-3 py-1" onClick={() => onAuthorize(task.taskId)}>
+                    {fa ? 'مجوز اجرا' : 'Authorize'}
+                  </button>
+                  <button className="rounded-md border border-border px-3 py-1" onClick={() => onCorrelate(task.taskId)}>
+                    {fa ? 'همبستگی' : 'Correlate'}
+                  </button>
+                  <button className="rounded-md border border-border px-3 py-1" onClick={() => onDispatch(task.taskId)}>
+                    {fa ? 'اعزام' : 'Dispatch'}
+                  </button>
+                  <button className="rounded-md border border-border px-3 py-1" onClick={() => onDeliver(task.taskId)}>
+                    {fa ? 'تحویل نتیجه' : 'Deliver'}
+                  </button>
                   <button className="rounded-md border border-border px-3 py-1" onClick={() => onAccept(task.taskId)}>
                     {fa ? 'پذیرش' : 'Accept'}
                   </button>
@@ -185,6 +247,9 @@ const TecpControlCenter: React.FC = () => {
           <input className="flex-1 rounded-md border border-border bg-background px-3 py-2" value={goal} onChange={(e) => setGoal(e.target.value)} placeholder="goal" />
           <button className="rounded-md bg-primary px-4 py-2 text-primary-foreground" onClick={onCreate} disabled={!data?.managementAvailable}>
             {fa ? 'ثبت' : 'Submit'}
+          </button>
+          <button className="rounded-md border border-border px-4 py-2" onClick={onPoll}>
+            {fa ? 'نظرسنجی صندوق' : 'Poll mailbox'}
           </button>
         </div>
         {!data?.managementAvailable && (

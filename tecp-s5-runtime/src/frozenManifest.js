@@ -14,6 +14,7 @@ import {
   S5_TRUST_PUBKEY,
   s5RuntimePaths,
 } from './osPrincipal.js';
+import { readInstallationBaseline } from './installationBaseline.js';
 
 export const S5_FROZEN_MANIFEST_KIND = 'TECP_S5_FROZEN_PRESTART_MANIFEST_V1';
 
@@ -75,9 +76,11 @@ export function buildFrozenPrestartManifest() {
     worktreePath: slot.worktreePath,
     head: existsSync(path.join(slot.worktreePath, '.git')) ? git(slot.worktreePath, ['rev-parse', 'HEAD']) : null,
   }));
+  const baseline = readInstallationBaseline(paths);
   return {
     kind: S5_FROZEN_MANIFEST_KIND,
     baselineSha: paths.baselineSha,
+    sourceTreeDigest: baseline.ok ? baseline.sourceTreeDigest : null,
     implementationHead: existsSync(path.join(impl, '.git')) ? git(impl, ['rev-parse', 'HEAD']) : null,
     cloneFiles,
     snapshotFiles,

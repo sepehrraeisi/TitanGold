@@ -25156,6 +25156,56 @@ export const rejectTecpControlCenterTask = async (payload: Record<string, unknow
     return response.json();
 };
 
+export const pollTecpControlCenterMailbox = async (): Promise<any> => {
+    const response = await fetch('/api/v1/tecp/mailbox/poll', {
+        method: 'POST',
+        headers: tecpAuthHeaders(),
+        body: JSON.stringify({}),
+    });
+    if (!response.ok) throw new Error('Failed to poll TECP mailbox');
+    return response.json();
+};
+
+export const authorizeTecpControlCenterTask = async (payload: Record<string, unknown>): Promise<any> => {
+    const response = await fetch('/api/v1/tecp/manage/authorize', {
+        method: 'POST',
+        headers: tecpAuthHeaders(),
+        body: JSON.stringify(payload),
+    });
+    if (!response.ok) throw new Error('Failed to authorize TECP task');
+    return response.json();
+};
+
+export const correlateTecpControlCenterTask = async (payload: Record<string, unknown>): Promise<any> => {
+    const response = await fetch('/api/v1/tecp/manage/correlate', {
+        method: 'POST',
+        headers: tecpAuthHeaders(),
+        body: JSON.stringify(payload),
+    });
+    if (!response.ok) throw new Error('Failed to correlate TECP task');
+    return response.json();
+};
+
+export const dispatchTecpControlCenterTask = async (payload: Record<string, unknown>): Promise<any> => {
+    const response = await fetch('/api/v1/tecp/manage/dispatch', {
+        method: 'POST',
+        headers: tecpAuthHeaders(),
+        body: JSON.stringify(payload),
+    });
+    if (!response.ok) throw new Error('Failed to dispatch TECP task');
+    return response.json();
+};
+
+export const deliverTecpControlCenterTask = async (payload: Record<string, unknown>): Promise<any> => {
+    const response = await fetch('/api/v1/tecp/manage/deliver', {
+        method: 'POST',
+        headers: tecpAuthHeaders(),
+        body: JSON.stringify(payload),
+    });
+    if (!response.ok) throw new Error('Failed to deliver TECP task');
+    return response.json();
+};
+
 export const resetDemoWallet = async (): Promise<void> => {
     const token = localStorage.getItem('titan_token') || sessionStorage.getItem('titan_token');
     if (!token) throw new Error('Authentication required');

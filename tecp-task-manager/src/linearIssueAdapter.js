@@ -23,7 +23,12 @@ export function linearCorrelationMarker(taskId) {
   return `TECP-TASK:${taskId}`;
 }
 
-export function createLinearIssueAdapter({ dataDir, transport, liveWriteEnabled = false } = {}) {
+export function createLinearIssueAdapter({
+  dataDir,
+  transport,
+  liveWriteEnabled = false,
+  operationalAuthority = null,
+} = {}) {
   if (!dataDir) throw new Error('linear adapter requires dataDir');
   if (!transport || typeof transport.searchByMarker !== 'function') {
     throw new Error('linear adapter requires fixture or injected transport');
@@ -31,8 +36,16 @@ export function createLinearIssueAdapter({ dataDir, transport, liveWriteEnabled 
 
   async function syncTaskIssue({ task, title, body } = {}) {
     if (!task || !task.taskId) return { ok: false, code: 'TASK_REQUIRED' };
-    if (liveWriteEnabled === true) {
-      return { ok: false, code: 'LIVE_LINEAR_WRITE_FORBIDDEN_IN_OFFLINE_IMPLEMENTATION' };
+    if (liveWriteEnabled === true && !operationalAuthority) {
+      return { ok: false, code: 'BOOLEAN_OR_ENV_LIVE_WRITE_AUTHORITY' };
+    }
+    if (transport.kind === 'LINEAR_LIVE_TRANSPORT') {
+      if (!operationalAuthority || operationalAuthority.kind !== 'TECP_S5_OPERATIONAL_AUTHORITY_V1') {
+        return { ok: false, code: 'OPERATIONAL_AUTHORITY_REQUIRED' };
+      }
+      if (!operationalAuthority.linearTeamId || !operationalAuthority.linearProjectId) {
+        return { ok: false, code: 'LINEAR_TEAM_PROJECT_BINDING_REQUIRED' };
+      }
     }
     const marker = linearCorrelationMarker(task.taskId);
     const pending = (await listMutations(dataDir, { taskId: task.taskId }))
@@ -65,7 +78,13 @@ export function createLinearIssueAdapter({ dataDir, transport, liveWriteEnabled 
     }
 
     const existing = await transport.searchByMarker({ marker });
+    if (existing && existing.ok === false) {
+      return { ok: false, code: existing.code || 'LINEAR_SEARCH_FAILED' };
+    }
     if (existing && existing.found) {
+      if (!existing.externalId) {
+        return { ok: false, code: 'LINEAR_CORRELATION_EXTERNAL_ID_REQUIRED' };
+      }
       return {
         ok: true,
         code: 'DEDUPLICATED',
@@ -95,7 +114,13 @@ export function createLinearIssueAdapter({ dataDir, transport, liveWriteEnabled 
         body: `${body || task.goal}\n\n${marker}`,
         marker,
       });
-      if (!created || created.outcome === 'UNKNOWN') {
+      if (created && created.ok === false) {
+        const unknown = await markUnknown(dataDir, intent.mutation.mutationId, {
+          note: created.code || 'Linear create denied',
+        });
+        return { ok: false, code: created.code || 'LINEAR_CREATE_DENIED', mutation: unknown.mutation };
+      }
+      if (!created || created.outcome === 'UNKNOWN' || !created.externalId) {
         const unknown = await markUnknown(dataDir, intent.mutation.mutationId, {
           note: 'Linear create outcome unknown',
         });

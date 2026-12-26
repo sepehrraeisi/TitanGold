@@ -509,7 +509,7 @@ describe('TECP Control Center security boundary', () => {
         tasks: [{ taskId: 's5-miss-1' }],
       }));
       await withServer(async (base) => {
-        await fetch(`${base}/tecp/mailbox/ingest`, {
+        const deniedIngest = await fetch(`${base}/tecp/mailbox/ingest`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -521,8 +521,26 @@ describe('TECP Control Center security boundary', () => {
               baseSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
               fileAllowlist: ['s5-ops/e2e-001.txt'],
             }),
+            githubIssueId: '9001',
           }),
         });
+        expect(deniedIngest.status).toBe(400);
+        expect((await deniedIngest.json()).code).toBe('MAILBOX_INGEST_REQUIRES_ROOT_POLL');
+        const { createS5ProductOrchestrator } = await import('../../../tecp-task-manager/src/taskManager.js');
+        const seeded = await createS5ProductOrchestrator({ dataDir: dir }).ingestMailboxRequest({
+          requestId: 'req-miss-1',
+          author: 'sepehrraeisi',
+          body: JSON.stringify({
+            taskId: 's5-miss-1',
+            goal: 'missing runtime',
+            baseSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            fileAllowlist: ['s5-ops/e2e-001.txt'],
+          }),
+          githubIssueId: '9001',
+          githubIssueNumber: 11,
+          fromRootPoll: true,
+        });
+        expect(seeded.ok).toBe(true);
         const authorized = await fetch(`${base}/tecp/manage/authorize`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
@@ -569,14 +587,69 @@ describe('TECP Control Center security boundary', () => {
       repository: 'sepehrraeisi/TitanGold',
       ownerActorId: 'owner-s5',
     };
+    const { writeInstallationBaseline, installationBaselinePath } = await import('../../../tecp-s5-runtime/src/installationBaseline.js');
+    const { s5RuntimePaths } = await import('../../../tecp-s5-runtime/src/osPrincipal.js');
+    writeInstallationBaseline({
+      filePath: installationBaselinePath(s5RuntimePaths()),
+      sourceCommitSha: fixture.baseline,
+      sourceTreeDigest: 'c'.repeat(64),
+    });
     freezeAndSign(fixture, [{ taskId: spec.taskId, fileAllowlist: [logical('s5-ops/e2e-001.txt')] }]);
+    await fsp.writeFile(path.join(fixture.root, 'control', 'github-issues.token'), 'isolated-github-token\n');
+    await fsp.writeFile(path.join(fixture.root, 'control', 'linear-api.key'), 'isolated-linear-key\n');
+    const mock = http.createServer((req, res) => {
+      if (String(req.url || '').startsWith('/repos/sepehrraeisi/TitanGold/issues') && req.method === 'GET') {
+        const issue = {
+          id: 9001,
+          number: 11,
+          body: JSON.stringify(spec),
+          title: 'public task',
+          user: { login: 'sepehrraeisi' },
+          created_at: '2026-12-26T00:00:00Z',
+          updated_at: '2026-12-26T00:00:00Z',
+        };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (/\/issues\/\d+(?:\?|$)/.test(String(req.url))) {
+          res.end(JSON.stringify(issue));
+          return;
+        }
+        res.end(JSON.stringify([issue]));
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+    await new Promise((resolve) => mock.listen(0, '127.0.0.1', resolve));
+    const mockPort = mock.address().port;
     process.env.TECP_OWNER_USER_ID = 'owner-42';
     process.env.TECP_S5_TASK_MANAGER_DATA_DIR = path.join(fixture.root, 'task-manager');
     process.env.TECP_MAILBOX_ALLOWLISTED_AUTHORS = 'sepehrraeisi';
+    process.env.TECP_S5_BRIDGE_SOCKET = path.join(fixture.root, 'bridge.sock');
+    process.env.TECP_S5_BRIDGE_HANDLER = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '../../../tecp-s5-runtime/src/externalBridgeBroker.js',
+    );
+    process.env.TECP_LINEAR_TEAM_ID = 'team-1';
+    process.env.TECP_LINEAR_PROJECT_ID = 'project-1';
+    process.env.TECP_S5_GITHUB_API_BASE = `http://127.0.0.1:${mockPort}`;
     delete process.env.TECP_S5_OFFLINE_FIXTURE;
+    execFileSync('chmod', ['0755', path.join(fixture.root, 'wrapper', 'tecp-s5-exec')]);
     const owner = tokenFor({ id: 'owner-42', role: 'Admin' });
     try {
       await withServer(async (base) => {
+        process.env.TECP_S5_OWNER_SESSION_VERIFY_URL = `${base}/tecp/session/owner`;
+        const bridge = spawn('python3', [
+          path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../tecp-s5-runtime/bin/tecp-s5-bridge'),
+        ], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+        for (let i = 0; i < 50; i += 1) {
+          try {
+            await fsp.access(process.env.TECP_S5_BRIDGE_SOCKET);
+            break;
+          } catch {
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
+        }
+        try {
         const ingest = await fetch(`${base}/tecp/mailbox/ingest`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
@@ -584,16 +657,27 @@ describe('TECP Control Center security boundary', () => {
             requestId: 'req-iso-1',
             author: 'sepehrraeisi',
             body: JSON.stringify(spec),
+            githubIssueId: 'forged',
           }),
         });
-        expect(ingest.status).toBe(200);
+        expect(ingest.status).toBe(400);
+        expect((await ingest.json()).code).toBe('MAILBOX_INGEST_REQUIRES_ROOT_POLL');
+        const polled = await fetch(`${base}/tecp/mailbox/poll`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        expect(polled.status).toBe(200);
+        const pollBody = await polled.json();
+        expect(pollBody.ok).toBe(true);
+        expect(pollBody.ingested[0].task.taskId).toBe('s5-iso-1');
         const authorized = await fetch(`${base}/tecp/manage/authorize`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
             action: 'AUTHORIZE',
             decisionId: 'd-iso-auth',
-            requestId: 'req-iso-1',
+            requestId: 'gh-11',
             taskId: 's5-iso-1',
           }),
         });
@@ -613,10 +697,13 @@ describe('TECP Control Center security boundary', () => {
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'DISPATCH', decisionId: 'd-iso-d', taskId: 's5-iso-1' }),
         });
-        expect(dispatched.status).toBe(400);
         const dispatchBody = await dispatched.json();
-        expect(dispatchBody.code).toBe('DISPATCH_REQUIRES_SLOT_SESSION');
-        expect(dispatchBody.coordinatorDispatch.code).toBe('DISPATCH_REQUESTED_AWAITING_SLOT_SESSION');
+        expect(dispatchBody.code).not.toBe('DISPATCH_REQUIRES_SLOT_SESSION');
+        expect(dispatchBody.launch.invocationBoundaryReached).toBe(true);
+        expect(dispatchBody.launch.sessionEstablished).toBe(false);
+        expect(dispatchBody.launch.providerSessionSuccessful).toBe(false);
+        expect(dispatchBody.launch.argv).toEqual(expect.arrayContaining(['run-session', '--operational', 'true']));
+        expect(['SLOT_PROCESS_EXITED', 'SLOT_PROCESS_STARTED', 'DISPATCH_PROCESS_STARTED']).toContain(dispatchBody.launch.code);
 
         const stopped = await fetch(`${base}/tecp/manage/stop`, {
           method: 'POST',
@@ -628,8 +715,18 @@ describe('TECP Control Center security boundary', () => {
         expect(stoppedBody.operation).toBe('CONTROLLED_STOP');
         expect(stoppedBody.runtimeBoundary).toBe('S5_COORDINATOR');
         expect(stoppedBody.recoveryDistinct).toBe(true);
+        } finally {
+          try { bridge.kill(); } catch { /* already exited */ }
+        }
       });
     } finally {
+      try { mock.close(); } catch { /* already closed */ }
+      delete process.env.TECP_S5_OWNER_SESSION_VERIFY_URL;
+      delete process.env.TECP_S5_BRIDGE_SOCKET;
+      delete process.env.TECP_S5_BRIDGE_HANDLER;
+      delete process.env.TECP_LINEAR_TEAM_ID;
+      delete process.env.TECP_LINEAR_PROJECT_ID;
+      delete process.env.TECP_S5_GITHUB_API_BASE;
       if (originalIsolated === undefined) delete process.env.TECP_S5_ISOLATED_TEST;
       else process.env.TECP_S5_ISOLATED_TEST = originalIsolated;
       if (originalRoot === undefined) delete process.env.TECP_S5_TEST_ROOT;
@@ -646,6 +743,32 @@ describe('TECP Control Center security boundary', () => {
       await fsp.rm(fixture.root, { recursive: true, force: true });
     }
   }, 30000);
+
+  it('never loads GitHub, Linear, or Cursor credentials in the Control Center backend', async () => {
+    const source = await fsp.readFile(
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../routes/tecpControlCenter.js'),
+      'utf8',
+    );
+    expect(source).not.toMatch(/github-issues\.token|linear-api\.key|cursor-api\.key/);
+    expect(source).not.toMatch(/readRootCredential|GITHUB_TOKEN|LINEAR_API_KEY/);
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-cc-cred-'));
+    process.env.TECP_OWNER_USER_ID = 'owner-42';
+    process.env.TECP_S5_TASK_MANAGER_DATA_DIR = dir;
+    const owner = tokenFor({ id: 'owner-42', role: 'Admin' });
+    try {
+      await withServer(async (base) => {
+        const res = await fetch(`${base}/tecp/mailbox/poll`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ credential: '/etc/titangold-s5/github-issues.token' }),
+        });
+        expect(res.status).toBe(400);
+        expect((await res.json()).code).toBe('ARBITRARY_EXECUTION_OR_PATH_FORBIDDEN');
+      });
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
 
   it('rejects invalid sessions', async () => {
     mockQuery.mockResolvedValue({ rows: [] });

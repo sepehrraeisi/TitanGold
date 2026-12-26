@@ -6,9 +6,10 @@
 import os from 'node:os';
 import path from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
+import { readInstallationBaseline } from './installationBaseline.js';
 
 export const S5_SLOT_COUNT = 5;
-export const S5_BASELINE_SHA = '12a163e76d0b02a2d9c0b5b9b5df103efe25a315';
+export const S5_BRIDGE_SOCKET = '/var/lib/tecp-s5/bridge.sock';
 export const S5_IMPLEMENTATION_CLONE = '/home/ubuntu/worktrees/titangold-tecp-s5';
 export const S5_OWNER_ACTOR_ID = 'owner-s5';
 export const S5_BROKER_SOCKET = '/var/lib/tecp-s5/broker.sock';
@@ -79,11 +80,26 @@ function isolatedRoot() {
   return resolved;
 }
 
+function liveBaselineSha() {
+  const loaded = readInstallationBaseline({ isolated: false });
+  return loaded.ok ? loaded.sourceCommitSha : null;
+}
+
+function isolatedBaselineSha(root) {
+  const loaded = readInstallationBaseline({
+    isolated: true,
+    controlDir: path.join(root, 'control'),
+  });
+  if (loaded.ok) return loaded.sourceCommitSha;
+  // Protected isolated fixtures remain compatible only under /tmp isolated tests.
+  return process.env.TECP_S5_TEST_BASELINE_SHA || null;
+}
+
 function liveBasePaths() {
   return {
     isolated: false,
     implementationClone: S5_IMPLEMENTATION_CLONE,
-    baselineSha: S5_BASELINE_SHA,
+    baselineSha: liveBaselineSha(),
     dataDir: S5_DATA_DIR,
     stateDir: S5_STATE_DIR,
     controlDir: S5_CONTROL_DIR,
@@ -99,6 +115,7 @@ function liveBasePaths() {
     trustKid: S5_TRUST_KID,
     credentialPath: S5_CREDENTIAL_PATH,
     socketPath: S5_BROKER_SOCKET,
+    bridgeSocketPath: S5_BRIDGE_SOCKET,
     heartbeatDir: path.join(S5_STATE_DIR, 'heartbeats'),
     bindingDir: path.join(S5_CONTROL_DIR, 'session-bindings'),
     reservationDir: path.join(S5_CONTROL_DIR, 'provider-reservations'),
@@ -169,7 +186,7 @@ export function s5RuntimePaths() {
   return Object.freeze({
     isolated: true,
     implementationClone: path.join(root, 'impl'),
-    baselineSha: process.env.TECP_S5_TEST_BASELINE_SHA || S5_BASELINE_SHA,
+    baselineSha: isolatedBaselineSha(root),
     dataDir: path.join(root, 'task-manager'),
     stateDir: root,
     controlDir: path.join(root, 'control'),
@@ -185,6 +202,7 @@ export function s5RuntimePaths() {
     trustKid: path.join(root, 'control', 'test-kid.txt'),
     credentialPath: path.join(root, 'control', 'cursor-api.key'),
     socketPath: path.join(root, 'broker.sock'),
+    bridgeSocketPath: path.join(root, 'bridge.sock'),
     heartbeatDir: path.join(root, 'heartbeats'),
     bindingDir: path.join(root, 'control', 'session-bindings'),
     reservationDir: path.join(root, 'control', 'provider-reservations'),

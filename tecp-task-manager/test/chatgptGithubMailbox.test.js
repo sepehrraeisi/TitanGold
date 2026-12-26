@@ -81,3 +81,39 @@ test('sanitized result delivery withholds secret-like material', async () => {
     await fsp.rm(dir, { recursive: true, force: true });
   }
 });
+
+test('mailbox binds receipts to originating GitHub issue id and body hash', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-mail-'));
+  try {
+    const mailbox = createChatgptGithubMailbox({
+      dataDir: dir,
+      allowlistedAuthors: ['sepehrraeisi'],
+    });
+    const submitted = await mailbox.submit({
+      requestId: 'gh-11',
+      author: 'sepehrraeisi',
+      body: '{"taskId":"tecp-s5-e2e-001"}',
+      githubIssueId: '555',
+      githubIssueNumber: 11,
+    });
+    assert.equal(submitted.ok, true);
+    assert.equal(submitted.request.githubIssueId, '555');
+    assert.equal(submitted.request.githubReceiptBound, true);
+    assert.equal(submitted.request.executionAuthorized, false);
+    assert.equal(submitted.request.bridgeEstablished, false);
+    await mailbox.authorizeExecution({
+      requestId: 'gh-11',
+      ownerDecision: { ok: true, decisionId: 'd-mail' },
+      executionGrant: { valid: true, grantId: 'g-mail' },
+    });
+    const delivered = await mailbox.deliverResult({
+      requestId: 'gh-11',
+      result: { summary: 'sanitized', githubPublication: { commentId: 'c1', originatingIssueId: '555' } },
+    });
+    assert.equal(delivered.ok, true);
+    assert.equal(delivered.request.githubPublication.originatingIssueId, '555');
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
+

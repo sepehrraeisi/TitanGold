@@ -92,6 +92,26 @@ function fiveUnavailableSlots() {
   }));
 }
 
+function requireOwnerSession(req, res, next) {
+  const binding = resolveOwnerIdentityBinding(process.env);
+  const decision = authorizeOwnerDecision({
+    authenticatedUser: req.user,
+    sessionValid: true,
+    requiredRole: 'Admin',
+    ownerBinding: binding,
+    decision: {
+      decisionId: 'session-owner',
+      action: 'SESSION_VERIFY',
+    },
+  });
+  if (!decision.ok) {
+    const status = decision.code === 'OWNER_IDENTITY_UNRESOLVED' ? 503 : 403;
+    return res.status(status).json({ error: decision.code, code: decision.code });
+  }
+  req.ownerDecision = decision;
+  return next();
+}
+
 function orchestratorFor(dataDir) {
   return createS5ProductOrchestrator({ dataDir, env: process.env });
 }
@@ -106,6 +126,16 @@ function rejectForbiddenFields(body, res) {
 
 router.use(authenticate);
 router.use(requireValidSession);
+
+router.get('/session/owner', requireOwnerSession, async (req, res) => {
+  return res.json({
+    ok: true,
+    ownerUserId: req.ownerDecision.ownerUserId,
+    role: req.user && req.user.role,
+    sessionValid: true,
+    authorityClass: 'AUTHENTICATED_OWNER_DECISION',
+  });
+});
 
 router.get('/observation', async (req, res) => {
   const configured = configuredDataDir();
@@ -136,6 +166,23 @@ router.get('/observation', async (req, res) => {
   }
 });
 
+router.post('/mailbox/poll', async (req, res) => {
+  if (rejectForbiddenFields(req.body || {}, res)) return;
+  const configured = configuredDataDir();
+  if (!configured.ok) {
+    return res.status(503).json({ ok: false, code: configured.code });
+  }
+  try {
+    const polled = await orchestratorFor(configured.dataDir).pollMailbox();
+    return res.status(polled.ok ? 200 : 400).json({
+      ...polled,
+      pollIsNotExecutionAuthority: true,
+    });
+  } catch (err) {
+    return res.status(503).json({ ok: false, code: err.code || 'MAILBOX_POLL_UNAVAILABLE' });
+  }
+});
+
 router.post('/mailbox/ingest', async (req, res) => {
   const body = req.body || {};
   if (rejectForbiddenFields(body, res)) return;
@@ -144,6 +191,13 @@ router.post('/mailbox/ingest', async (req, res) => {
     return res.status(503).json({ ok: false, code: configured.code });
   }
   try {
+    if (process.env.TECP_S5_OFFLINE_FIXTURE !== '1') {
+      return res.status(400).json({
+        ok: false,
+        code: 'MAILBOX_INGEST_REQUIRES_ROOT_POLL',
+        mailboxReceiptIsExecutionAuthority: false,
+      });
+    }
     const ingested = await orchestratorFor(configured.dataDir).ingestMailboxRequest({
       requestId: body.requestId,
       author: body.author,
@@ -151,6 +205,7 @@ router.post('/mailbox/ingest', async (req, res) => {
       confidentialityClass: body.confidentialityClass || 'PUBLIC_NON_SENSITIVE',
       edited: body.edited === true,
       commentAuthor: body.commentAuthor || null,
+      fromRootPoll: false,
     });
     return res.status(ingested.ok ? 200 : 400).json({
       ...ingested,
@@ -169,6 +224,12 @@ router.post('/manage/tasks', requireOwnerManagement, async (req, res) => {
     return res.status(503).json({ ok: false, code: configured.code });
   }
   try {
+    if (process.env.TECP_S5_OFFLINE_FIXTURE !== '1') {
+      return res.status(400).json({
+        ok: false,
+        code: 'MAILBOX_INGEST_REQUIRES_ROOT_POLL',
+      });
+    }
     const created = await orchestratorFor(configured.dataDir).ingestMailboxRequest({
       requestId: body.requestId || `cc-${body.taskId}`,
       author: body.author
@@ -186,6 +247,7 @@ router.post('/manage/tasks', requireOwnerManagement, async (req, res) => {
         confidentialityClass: body.confidentialityClass || 'PUBLIC_NON_SENSITIVE',
       }),
       confidentialityClass: body.confidentialityClass || 'PUBLIC_NON_SENSITIVE',
+      fromRootPoll: false,
     });
     return res.status(created.ok ? 200 : 400).json(created);
   } catch (err) {
@@ -226,6 +288,7 @@ router.post('/manage/authorize', requireOwnerManagement, async (req, res) => {
       requestId: req.body?.requestId,
       taskId: req.body?.taskId,
       ownerDecision: req.ownerDecision,
+      sessionToken: req.token,
     });
     return res.status(authorized.ok ? 200 : 400).json(authorized);
   } catch (err) {
@@ -241,6 +304,7 @@ router.post('/manage/correlate', requireOwnerManagement, async (req, res) => {
   try {
     const correlated = await orchestratorFor(configured.dataDir).correlateExternalIssues({
       taskId: req.body?.taskId,
+      ownerDecision: req.ownerDecision,
     });
     return res.status(correlated.ok ? 200 : 400).json(correlated);
   } catch (err) {
@@ -277,6 +341,7 @@ router.post('/manage/accept', requireOwnerManagement, async (req, res) => {
       taskId: req.body?.taskId,
       ownerDecision: req.ownerDecision,
       acknowledgement: req.body?.note || null,
+      sessionToken: req.token,
     });
     return res.status(accepted.ok ? 200 : 400).json(accepted);
   } catch (err) {
@@ -294,6 +359,7 @@ router.post('/manage/reject', requireOwnerManagement, async (req, res) => {
       taskId: req.body?.taskId,
       ownerDecision: req.ownerDecision,
       reason: req.body?.reason || null,
+      sessionToken: req.token,
     });
     return res.status(rejected.ok ? 200 : 400).json(rejected);
   } catch (err) {
@@ -344,6 +410,7 @@ router.post('/manage/recover', requireOwnerManagement, async (req, res) => {
       taskId: req.body?.taskId,
       ownerDecision: req.ownerDecision,
       reason: req.body?.reason || 'OWNER_AUTHORIZED_RECOVERY',
+      sessionToken: req.token,
     });
     return res.status(recovered.ok ? 200 : 400).json(recovered);
   } catch (err) {
