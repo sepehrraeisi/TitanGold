@@ -1,0 +1,118 @@
+/**
+ * Root-owned S5 installation baseline.
+ * Live execution reads only this file. Path listing is not execution authority.
+ */
+
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
+import path from 'node:path';
+
+export const S5_INSTALLATION_BASELINE_KIND = 'TECP_S5_INSTALLATION_BASELINE_V1';
+export const S5_LIVE_INSTALLATION_BASELINE_PATH = '/etc/titangold-s5/installation-baseline.json';
+
+function sha256(value) {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+export function installationBaselinePath(paths) {
+  if (paths && paths.isolated) {
+    return path.join(paths.controlDir, 'installation-baseline.json');
+  }
+  return S5_LIVE_INSTALLATION_BASELINE_PATH;
+}
+
+export function observeSourceIdentity(sourceRoot) {
+  const sourceCommitSha = execFileSync(
+    'git',
+    ['-c', `safe.directory=${sourceRoot}`, '-C', sourceRoot, 'rev-parse', 'HEAD'],
+    { encoding: 'utf8', timeout: 30_000 },
+  ).trim();
+  const tree = execFileSync(
+    'git',
+    ['-c', `safe.directory=${sourceRoot}`, '-C', sourceRoot, 'rev-parse', 'HEAD^{tree}'],
+    { encoding: 'utf8', timeout: 30_000 },
+  ).trim();
+  return {
+    sourceCommitSha,
+    sourceTreeDigest: sha256(`${sourceCommitSha}:${tree}`),
+    gitTree: tree,
+  };
+}
+
+export function writeInstallationBaseline({
+  filePath,
+  sourceCommitSha,
+  sourceTreeDigest,
+  installedAtMs = Date.now(),
+} = {}) {
+  if (!filePath || !sourceCommitSha || !sourceTreeDigest) {
+    return { ok: false, code: 'INSTALLATION_BASELINE_INCOMPLETE' };
+  }
+  mkdirSync(path.dirname(filePath), { recursive: true });
+  const record = {
+    kind: S5_INSTALLATION_BASELINE_KIND,
+    sourceCommitSha,
+    sourceTreeDigest,
+    installedAtMs,
+  };
+  writeFileSync(filePath, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o644 });
+  return { ok: true, code: 'OK', record };
+}
+
+function ownerModeOk(filePath, isolated) {
+  const st = statSync(filePath);
+  if (isolated) return { ok: true };
+  if (st.uid !== 0) return { ok: false, code: 'INSTALLATION_BASELINE_NOT_ROOT_OWNED' };
+  if ((st.mode & 0o022) !== 0) return { ok: false, code: 'INSTALLATION_BASELINE_WRITABLE' };
+  return { ok: true };
+}
+
+export function readInstallationBaseline(paths) {
+  const filePath = installationBaselinePath(paths);
+  if (!existsSync(filePath)) {
+    return { ok: false, code: 'INSTALLATION_BASELINE_MISSING', filePath };
+  }
+  try {
+    const mode = ownerModeOk(filePath, Boolean(paths && paths.isolated));
+    if (!mode.ok) return { ...mode, filePath };
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    if (!parsed || parsed.kind !== S5_INSTALLATION_BASELINE_KIND) {
+      return { ok: false, code: 'INSTALLATION_BASELINE_KIND_MISMATCH', filePath };
+    }
+    if (typeof parsed.sourceCommitSha !== 'string' || !/^[0-9a-f]{40}$/.test(parsed.sourceCommitSha)) {
+      return { ok: false, code: 'INSTALLATION_BASELINE_SHA_INVALID', filePath };
+    }
+    if (typeof parsed.sourceTreeDigest !== 'string' || parsed.sourceTreeDigest.length !== 64) {
+      return { ok: false, code: 'INSTALLATION_BASELINE_TREE_DIGEST_INVALID', filePath };
+    }
+    return {
+      ok: true,
+      code: 'OK',
+      filePath,
+      sourceCommitSha: parsed.sourceCommitSha,
+      sourceTreeDigest: parsed.sourceTreeDigest,
+      installedAtMs: parsed.installedAtMs || null,
+    };
+  } catch (err) {
+    return { ok: false, code: 'INSTALLATION_BASELINE_UNREADABLE', message: err.message, filePath };
+  }
+}
+
+export function requireLiveInstallationBaseline(paths) {
+  if (paths && paths.isolated) {
+    const isolated = readInstallationBaseline(paths);
+    if (isolated.ok) return isolated;
+    if (process.env.TECP_S5_TEST_BASELINE_SHA) {
+      return {
+        ok: true,
+        code: 'ISOLATED_FIXTURE_BASELINE',
+        sourceCommitSha: process.env.TECP_S5_TEST_BASELINE_SHA,
+        sourceTreeDigest: null,
+        isolatedFixture: true,
+      };
+    }
+    return isolated;
+  }
+  return readInstallationBaseline(paths);
+}

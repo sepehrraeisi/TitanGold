@@ -31,7 +31,8 @@ FREEZE="/var/lib/tecp-s5-control/frozen-prestart-manifest.json"
 PREFLIGHT_MODE="/var/lib/tecp-s5/authority/preflight-mode.json"
 INTERCEPT_FLAG=0
 SOCKET_PATH="/var/lib/tecp-s5/broker.sock"
-BASELINE="12a163e76d0b02a2d9c0b5b9b5df103efe25a315"
+BASELINE_FILE="/etc/titangold-s5/installation-baseline.json"
+BASELINE=""
 NODE_BIN="/usr/local/lib/tecp-s5/node/bin/node"
 GROUP_ID="${TECP_S5_GROUP_ID:-}"
 GROUP_WAIT_MS="${TECP_S5_GROUP_WAIT_MS:-120000}"
@@ -110,13 +111,29 @@ if [[ "$WT_MODE" != "700" ]]; then
   echo "TECP_S5_WORKTREE_MODE_INVALID" >&2
   exit 2
 fi
+if [[ ! -x "$NODE_BIN" ]]; then
+  echo "TECP_S5_NODE_MISSING" >&2
+  exit 2
+fi
+require_root_file "$BASELINE_FILE" BASELINE
+BASELINE="$(python3 - "$BASELINE_FILE" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+if doc.get("kind") != "TECP_S5_INSTALLATION_BASELINE_V1":
+    raise SystemExit("TECP_S5_BASELINE_KIND_MISMATCH")
+sha = doc.get("sourceCommitSha")
+if not isinstance(sha, str) or len(sha) != 40 or any(ch not in "0123456789abcdef" for ch in sha):
+    raise SystemExit("TECP_S5_BASELINE_SHA_INVALID")
+print(sha)
+PY
+)"
+if [[ -z "$BASELINE" ]]; then
+  echo "TECP_S5_BASELINE_MISSING" >&2
+  exit 2
+fi
 HEAD="$(git -c "safe.directory=${WORKTREE}" -C "$WORKTREE" rev-parse HEAD)"
 if [[ "$HEAD" != "$BASELINE" ]]; then
   echo "TECP_S5_WORKTREE_HEAD_MISMATCH" >&2
-  exit 2
-fi
-if [[ ! -x "$NODE_BIN" ]]; then
-  echo "TECP_S5_NODE_MISSING" >&2
   exit 2
 fi
 

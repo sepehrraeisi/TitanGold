@@ -45,11 +45,13 @@ Commands:
   priority --task-id ID --priority N [--actor ACTOR]
   ops
   mailbox-submit --request-id ID --author NAME --body JSON
+  poll-mailbox
   correlate --task-id ID
   observe
   authorize-execution --request-id ID --task-id ID
   dispatch --task-id ID [--hold-running]
   deliver-result --request-id ID --task-id ID
+  publish-result --request-id ID --task-id ID
   owner-accept --task-id ID
   owner-reject --task-id ID [--reason TEXT]
   controlled-stop --task-id ID
@@ -166,11 +168,13 @@ async function main(argv = process.argv.slice(2)) {
 
   const s5Commands = new Set([
     'mailbox-submit',
+    'poll-mailbox',
     'correlate',
     'observe',
     'authorize-execution',
     'dispatch',
     'deliver-result',
+    'publish-result',
     'owner-accept',
     'owner-reject',
     'controlled-stop',
@@ -179,21 +183,23 @@ async function main(argv = process.argv.slice(2)) {
     const orchestrator = createS5ProductOrchestrator({ dataDir });
     let out;
     if (command === 'mailbox-submit') {
-      out = await orchestrator.ingestMailboxRequest({
-        requestId: parsed.flags['request-id'],
-        author: parsed.flags.author,
-        body: parsed.flags.body,
-        confidentialityClass: parsed.flags.confidentiality || 'PUBLIC_NON_SENSITIVE',
-      });
-    } else if (command === 'correlate') {
-      out = await orchestrator.correlateExternalIssues({ taskId: parsed.flags['task-id'] });
+      if (process.env.TECP_S5_OFFLINE_FIXTURE !== '1') {
+        out = { ok: false, code: 'MAILBOX_INGEST_REQUIRES_ROOT_POLL' };
+      } else {
+        out = await orchestrator.ingestMailboxRequest({
+          requestId: parsed.flags['request-id'],
+          author: parsed.flags.author,
+          body: parsed.flags.body,
+          confidentialityClass: parsed.flags.confidentiality || 'PUBLIC_NON_SENSITIVE',
+          fromRootPoll: false,
+        });
+      }
+    } else if (command === 'poll-mailbox') {
+      out = await orchestrator.pollMailbox();
+    } else if (command === 'correlate' || command === 'deliver-result' || command === 'publish-result') {
+      out = rejectSameUidCliAsOwnerIdentity();
     } else if (command === 'observe') {
       out = await orchestrator.observe();
-    } else if (command === 'deliver-result') {
-      out = await orchestrator.deliverMailboxResult({
-        requestId: parsed.flags['request-id'],
-        taskId: parsed.flags['task-id'],
-      });
     } else {
       out = rejectSameUidCliAsOwnerIdentity();
     }

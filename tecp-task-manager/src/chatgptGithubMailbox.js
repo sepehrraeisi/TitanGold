@@ -72,6 +72,8 @@ export function createChatgptGithubMailbox({
     confidentialityClass = 'PUBLIC_NON_SENSITIVE',
     edited = false,
     commentAuthor = null,
+    githubIssueId = null,
+    githubIssueNumber = null,
   } = {}) {
     if (!requestId || !author || typeof body !== 'string') {
       return { ok: false, code: 'MAILBOX_REQUEST_INCOMPLETE' };
@@ -112,6 +114,9 @@ export function createChatgptGithubMailbox({
       executionAuthorized: false,
       chatgptOriginProven: false,
       allowlistedGithubIdentityProvesChatgptOrigin: false,
+      githubIssueId: githubIssueId || null,
+      githubIssueNumber: githubIssueNumber || null,
+      githubReceiptBound: Boolean(githubIssueId),
       bridgeEstablished: false,
       transport: publicTransport ? 'PUBLIC_GITHUB_MAILBOX_CANDIDATE' : 'PRIVATE_TRANSPORT',
       ownerDecisionId: null,
@@ -198,6 +203,7 @@ export function createChatgptGithubMailbox({
         ...pending,
         status: 'RESULT_DELIVERED_SANITIZED',
         result: sanitized.result,
+        githubPublication: result && result.githubPublication ? result.githubPublication : null,
         deliveryAttempt: {
           deliveryId: resolvedDeliveryId,
           state: 'DELIVERED',

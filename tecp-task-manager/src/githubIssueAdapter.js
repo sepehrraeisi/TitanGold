@@ -24,7 +24,12 @@ export function githubCorrelationMarker(taskId) {
   return `TECP-TASK:${taskId}`;
 }
 
-export function createGithubIssueAdapter({ dataDir, transport, liveWriteEnabled = false } = {}) {
+export function createGithubIssueAdapter({
+  dataDir,
+  transport,
+  liveWriteEnabled = false,
+  operationalAuthority = null,
+} = {}) {
   if (!dataDir) throw new Error('github adapter requires dataDir');
   if (!transport || typeof transport.searchByMarker !== 'function') {
     throw new Error('github adapter requires fixture or injected transport');
@@ -32,8 +37,35 @@ export function createGithubIssueAdapter({ dataDir, transport, liveWriteEnabled 
 
   async function syncTaskIssue({ task, title, body } = {}) {
     if (!task || !task.taskId) return { ok: false, code: 'TASK_REQUIRED' };
-    if (liveWriteEnabled === true) {
-      return { ok: false, code: 'LIVE_GITHUB_WRITE_FORBIDDEN_IN_OFFLINE_IMPLEMENTATION' };
+    if (liveWriteEnabled === true && !operationalAuthority) {
+      return { ok: false, code: 'BOOLEAN_OR_ENV_LIVE_WRITE_AUTHORITY' };
+    }
+    if (transport.kind === 'GITHUB_LIVE_TRANSPORT') {
+      if (!operationalAuthority || operationalAuthority.kind !== 'TECP_S5_OPERATIONAL_AUTHORITY_V1') {
+        return { ok: false, code: 'OPERATIONAL_AUTHORITY_REQUIRED' };
+      }
+      if (operationalAuthority.githubIssueId && typeof transport.bindOriginatingIssue === 'function') {
+        const bound = await transport.bindOriginatingIssue({
+          githubIssueId: operationalAuthority.githubIssueId,
+          taskId: task.taskId,
+        });
+        if (!bound || bound.ok === false) {
+          return { ok: false, code: bound && bound.code ? bound.code : 'ORIGINATING_MAILBOX_RECEIPT_REQUIRED' };
+        }
+        return {
+          ok: true,
+          code: 'BOUND_ORIGINATING_ISSUE',
+          correlation: {
+            provider: 'GITHUB',
+            marker: githubCorrelationMarker(task.taskId),
+            externalId: bound.externalId || operationalAuthority.githubIssueId,
+            url: bound.url || null,
+            boundTaskId: task.taskId,
+            originatingMailboxIssue: true,
+          },
+        };
+      }
+      return { ok: false, code: 'ORIGINATING_MAILBOX_RECEIPT_REQUIRED' };
     }
     const marker = githubCorrelationMarker(task.taskId);
     const pending = (await listMutations(dataDir, { taskId: task.taskId }))

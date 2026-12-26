@@ -136,6 +136,23 @@ router.get('/observation', async (req, res) => {
   }
 });
 
+router.post('/mailbox/poll', async (req, res) => {
+  if (rejectForbiddenFields(req.body || {}, res)) return;
+  const configured = configuredDataDir();
+  if (!configured.ok) {
+    return res.status(503).json({ ok: false, code: configured.code });
+  }
+  try {
+    const polled = await orchestratorFor(configured.dataDir).pollMailbox();
+    return res.status(polled.ok ? 200 : 400).json({
+      ...polled,
+      pollIsNotExecutionAuthority: true,
+    });
+  } catch (err) {
+    return res.status(503).json({ ok: false, code: err.code || 'MAILBOX_POLL_UNAVAILABLE' });
+  }
+});
+
 router.post('/mailbox/ingest', async (req, res) => {
   const body = req.body || {};
   if (rejectForbiddenFields(body, res)) return;
@@ -144,6 +161,13 @@ router.post('/mailbox/ingest', async (req, res) => {
     return res.status(503).json({ ok: false, code: configured.code });
   }
   try {
+    if (process.env.TECP_S5_OFFLINE_FIXTURE !== '1') {
+      return res.status(400).json({
+        ok: false,
+        code: 'MAILBOX_INGEST_REQUIRES_ROOT_POLL',
+        mailboxReceiptIsExecutionAuthority: false,
+      });
+    }
     const ingested = await orchestratorFor(configured.dataDir).ingestMailboxRequest({
       requestId: body.requestId,
       author: body.author,
@@ -151,6 +175,7 @@ router.post('/mailbox/ingest', async (req, res) => {
       confidentialityClass: body.confidentialityClass || 'PUBLIC_NON_SENSITIVE',
       edited: body.edited === true,
       commentAuthor: body.commentAuthor || null,
+      fromRootPoll: false,
     });
     return res.status(ingested.ok ? 200 : 400).json({
       ...ingested,
@@ -169,6 +194,12 @@ router.post('/manage/tasks', requireOwnerManagement, async (req, res) => {
     return res.status(503).json({ ok: false, code: configured.code });
   }
   try {
+    if (process.env.TECP_S5_OFFLINE_FIXTURE !== '1') {
+      return res.status(400).json({
+        ok: false,
+        code: 'MAILBOX_INGEST_REQUIRES_ROOT_POLL',
+      });
+    }
     const created = await orchestratorFor(configured.dataDir).ingestMailboxRequest({
       requestId: body.requestId || `cc-${body.taskId}`,
       author: body.author
@@ -186,6 +217,7 @@ router.post('/manage/tasks', requireOwnerManagement, async (req, res) => {
         confidentialityClass: body.confidentialityClass || 'PUBLIC_NON_SENSITIVE',
       }),
       confidentialityClass: body.confidentialityClass || 'PUBLIC_NON_SENSITIVE',
+      fromRootPoll: false,
     });
     return res.status(created.ok ? 200 : 400).json(created);
   } catch (err) {
@@ -241,6 +273,7 @@ router.post('/manage/correlate', requireOwnerManagement, async (req, res) => {
   try {
     const correlated = await orchestratorFor(configured.dataDir).correlateExternalIssues({
       taskId: req.body?.taskId,
+      ownerDecision: req.ownerDecision,
     });
     return res.status(correlated.ok ? 200 : 400).json(correlated);
   } catch (err) {

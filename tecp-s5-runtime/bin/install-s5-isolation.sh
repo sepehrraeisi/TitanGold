@@ -7,7 +7,13 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 2
 fi
 SRC_ROOT="${1:-/home/ubuntu/worktrees/titangold-tecp-s5}"
-BASELINE=12a163e76d0b02a2d9c0b5b9b5df103efe25a315
+BASELINE="$(git -c "safe.directory=${SRC_ROOT}" -C "$SRC_ROOT" rev-parse HEAD)"
+TREE="$(git -c "safe.directory=${SRC_ROOT}" -C "$SRC_ROOT" rev-parse 'HEAD^{tree}')"
+TREE_DIGEST="$(python3 - "$BASELINE" "$TREE" <<'PY'
+import hashlib, sys
+print(hashlib.sha256(f"{sys.argv[1]}:{sys.argv[2]}".encode()).hexdigest())
+PY
+)"
 
 # S5 must never reuse S4 stores, wrappers, credentials, or worktrees.
 for forbidden in /var/lib/tecp-s4 /var/lib/tecp-s4-control /etc/titangold-s4 /usr/local/lib/tecp-s4 /usr/local/sbin/tecp-s4-exec; do
@@ -27,6 +33,7 @@ fi
 install -d -o root -g root -m 0755 /etc/titangold-s5
 install -d -o root -g root -m 0755 /usr/local/lib/tecp-s5
 install -d -o root -g root -m 0750 /var/lib/tecp-s5-control
+install -d -o root -g root -m 0750 /var/lib/tecp-s5-control/evidence-custody
 install -d -o root -g tecp-s5 -m 0751 /var/lib/tecp-s5
 install -d -o root -g root -m 0700 /var/lib/tecp-s5/task-manager
 install -d -o root -g root -m 0700 /var/lib/tecp-s5/authority
@@ -41,6 +48,22 @@ fi
 install -o root -g root -m 0000 /dev/null /usr/local/lib/tecp-s5/deny-placeholder
 install -o root -g root -m 0755 "$SRC_ROOT/tecp-s5-runtime/bin/tecp-s5-exec" /usr/local/sbin/tecp-s5-exec
 install -o root -g root -m 0755 "$SRC_ROOT/tecp-s5-runtime/bin/tecp-s5-contain" /usr/local/sbin/tecp-s5-contain
+install -o root -g root -m 0755 "$SRC_ROOT/tecp-s5-runtime/bin/tecp-s5-bridge" /usr/local/sbin/tecp-s5-bridge
+python3 - "$BASELINE" "$TREE_DIGEST" <<'PY'
+import json, time, os
+record = {
+    "kind": "TECP_S5_INSTALLATION_BASELINE_V1",
+    "sourceCommitSha": os.environ.get("BASELINE") or __import__("sys").argv[1],
+    "sourceTreeDigest": __import__("sys").argv[2],
+    "installedAtMs": int(time.time() * 1000),
+}
+path = "/etc/titangold-s5/installation-baseline.json"
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(record, handle, indent=2)
+    handle.write("\n")
+os.chmod(path, 0o644)
+PY
+chown root:root /etc/titangold-s5/installation-baseline.json
 
 python3 - <<'PY'
 import json, os, pwd, subprocess
