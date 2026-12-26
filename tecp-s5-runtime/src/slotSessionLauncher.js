@@ -19,7 +19,8 @@ import { s5RuntimePaths, slotById } from './osPrincipal.js';
 import { requireLiveInstallationBaseline } from './installationBaseline.js';
 import { verifyFrozenPrestartManifest, hashFrozenManifest } from './frozenManifest.js';
 import { findGrantedSlot, verifyS5MissionGrant } from './missionGrant.js';
-import { loadConsumedJtis, loadRevokedJtis } from './jtiLog.js';
+import { loadJtiSetsOrDeny } from './jtiLog.js';
+import { readSessionInstructionFile } from './sessionInstruction.js';
 
 function occupancyRoot(paths) {
   return paths.controlDir;
@@ -59,12 +60,29 @@ function dispatchIntentPath(paths, taskId) {
 }
 
 export function sanitizedLauncherEnv(paths) {
-  return {
-    PATH: `${path.dirname(paths.nodeBin)}:/usr/bin:/bin`,
+  const env = {
+    PATH: `${path.dirname(paths.nodeBin)}:/usr/sbin:/usr/bin:/bin`,
     HOME: '/tmp',
     USER: 'root',
     LOGNAME: 'root',
   };
+  if (paths.isolated) {
+    env.TECP_S5_ISOLATED_TEST = '1';
+    env.TECP_S5_TEST_ROOT = paths.stateDir;
+    env.TECP_S5_TEST_BASELINE_SHA = paths.baselineSha;
+    env.TECP_S5_SOCKET = paths.socketPath;
+    env.TECP_S5_NODE = paths.nodeBin;
+    if (process.env.TECP_S5_PROVIDER_SUBSTITUTE === '1') {
+      env.TECP_S5_PROVIDER_SUBSTITUTE = '1';
+    }
+    if (process.env.TECP_S5_CHECKSUM_ROUNDS) {
+      env.TECP_S5_CHECKSUM_ROUNDS = process.env.TECP_S5_CHECKSUM_ROUNDS;
+    }
+    if (process.env.TECP_S5_TASK_OUTPUT) {
+      env.TECP_S5_TASK_OUTPUT = process.env.TECP_S5_TASK_OUTPUT;
+    }
+  }
+  return env;
 }
 
 export function buildLaunchArgv({ slot, taskId, paths = s5RuntimePaths() } = {}) {
@@ -213,9 +231,11 @@ export async function launchAuthorizedSlotSession({
   let grant;
   try {
     const envelope = JSON.parse(readFileSync(paths.grantPath, 'utf8'));
+    const jtis = loadJtiSetsOrDeny();
+    if (!jtis.ok) return { ok: false, code: jtis.code };
     const verified = verifyS5MissionGrant(envelope, { allowReplay: true }, {
-      consumedJtis: loadConsumedJtis(),
-      revokedJtis: loadRevokedJtis(),
+      consumedJtis: jtis.consumedJtis,
+      revokedJtis: jtis.revokedJtis,
     });
     if (!verified.ok) {
       return { ok: false, code: verified.decision || verified.code || 'GRANT_VERIFICATION_FAILED' };
@@ -312,6 +332,12 @@ export async function launchAuthorizedSlotSession({
     sessionEstablished: false,
     providerSessionSuccessful: false,
   };
+  const existingInstruction = readSessionInstructionFile(taskId, paths);
+  if (!existingInstruction.ok) {
+    releaseSlotLock(paths, chosen);
+    return { ok: false, code: existingInstruction.code || 'SESSION_INSTRUCTION_MISSING', taskId };
+  }
+  record.instructionDigest = existingInstruction.instruction.digest;
   const reserved = exclusiveReserve(recordFile, record);
   if (!reserved.ok) {
     releaseSlotLock(paths, chosen);

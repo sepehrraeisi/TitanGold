@@ -74,39 +74,121 @@ export function createGithubMailboxBridge({ env = process.env } = {}) {
     async publishResult({
       taskId,
       mailboxRequestId,
+      ownerDecision,
       ownerDecisionId,
       grantJti,
       githubIssueId,
+      sessionToken,
       result,
     } = {}) {
       return bridgeRequest({
         op: 'DELIVER_RESULT',
         taskId,
         mailboxRequestId,
+        ownerDecision,
         ownerDecisionId,
         grantJti,
         githubIssueId,
+        sessionToken,
         result,
       }, { socketPath: bridgeSocketPath(env) });
     },
     async dispatchLaunch({
       taskId,
       ownerDecisionId,
+      ownerDecision,
       grantJti,
       mailboxRequestId,
+      sessionToken,
     } = {}) {
       return bridgeRequest({
         op: 'DISPATCH_LAUNCH',
         taskId,
         ownerDecisionId,
+        ownerDecision,
         grantJti,
         mailboxRequestId,
+        sessionToken,
       }, { socketPath: bridgeSocketPath(env) });
     },
-    async archiveEvidence({ taskId, ownerDecisionId, grantJti, sessionToken } = {}) {
+    async archiveEvidence({ taskId, ownerDecision, ownerDecisionId, grantJti, sessionToken } = {}) {
       return bridgeRequest({
         op: 'ARCHIVE_EVIDENCE',
         taskId,
+        ownerDecision,
+        ownerDecisionId,
+        grantJti,
+        sessionToken,
+      }, { socketPath: bridgeSocketPath(env) });
+    },
+    async verifyAuthority() {
+      return bridgeRequest({ op: 'VERIFY_AUTHORITY' }, { socketPath: bridgeSocketPath(env) });
+    },
+    async observe() {
+      return bridgeRequest({ op: 'OBSERVE' }, { socketPath: bridgeSocketPath(env) });
+    },
+    async correlate({ taskId, ownerDecision, ownerDecisionId, grantJti, mailboxRequestId, sessionToken } = {}) {
+      return bridgeRequest({
+        op: 'CORRELATE',
+        taskId,
+        ownerDecision,
+        ownerDecisionId,
+        grantJti,
+        mailboxRequestId,
+        sessionToken,
+      }, { socketPath: bridgeSocketPath(env) });
+    },
+    async acceptResult({ taskId, ownerDecision, ownerDecisionId, authorizeDecisionId, grantJti, sessionToken, acknowledgement } = {}) {
+      return bridgeRequest({
+        op: 'ACCEPT_RESULT',
+        taskId,
+        ownerDecision,
+        ownerDecisionId,
+        authorizeDecisionId,
+        grantJti,
+        sessionToken,
+        acknowledgement,
+      }, { socketPath: bridgeSocketPath(env) });
+    },
+    async rejectResult({ taskId, ownerDecision, ownerDecisionId, authorizeDecisionId, grantJti, sessionToken, reason } = {}) {
+      return bridgeRequest({
+        op: 'REJECT_RESULT',
+        taskId,
+        ownerDecision,
+        ownerDecisionId,
+        authorizeDecisionId,
+        grantJti,
+        sessionToken,
+        reason,
+      }, { socketPath: bridgeSocketPath(env) });
+    },
+    async controlledStop({ taskId, ownerDecision, ownerDecisionId, grantJti, sessionToken } = {}) {
+      return bridgeRequest({
+        op: 'CONTROLLED_STOP',
+        taskId,
+        ownerDecision,
+        ownerDecisionId,
+        grantJti,
+        sessionToken,
+      }, { socketPath: bridgeSocketPath(env) });
+    },
+    async recoverTask({ taskId, ownerDecision, ownerDecisionId, grantJti, sessionToken, reason } = {}) {
+      return bridgeRequest({
+        op: 'RECOVER_TASK',
+        taskId,
+        ownerDecision,
+        ownerDecisionId,
+        grantJti,
+        sessionToken,
+        reason,
+      }, { socketPath: bridgeSocketPath(env) });
+    },
+    async setPriority({ taskId, priority, ownerDecision, ownerDecisionId, grantJti, sessionToken } = {}) {
+      return bridgeRequest({
+        op: 'SET_PRIORITY',
+        taskId,
+        priority,
+        ownerDecision,
         ownerDecisionId,
         grantJti,
         sessionToken,

@@ -23,7 +23,8 @@ import {
   writeEvidence,
 } from './localEvidence.js';
 import { verifyFrozenPrestartManifest } from './frozenManifest.js';
-import { consumeJti, loadConsumedJtis, loadRevokedJtis } from './jtiLog.js';
+import { consumeJti, loadConsumedJtis, loadRevokedJtis, loadJtiSetsOrDeny } from './jtiLog.js';
+import { readSessionInstructionFile } from './sessionInstruction.js';
 import {
   findGrantedSlot,
   grantAllowsTask,
@@ -152,6 +153,8 @@ function authenticateGrant({ principal, phase, nowMs, allowReplay }) {
     const freezeCheck = verifyFrozenPrestartManifest(loaded.envelope.claims.frozenManifestSha256);
     if (!freezeCheck.ok) return freezeCheck;
   }
+  const jtis = loadJtiSetsOrDeny();
+  if (!jtis.ok) return jtis;
   const verified = verifyS5MissionGrant(loaded.envelope, {
     principalId: principal.principalId,
     sessionId: principal.sessionId,
@@ -160,8 +163,8 @@ function authenticateGrant({ principal, phase, nowMs, allowReplay }) {
     allowReplay,
   }, {
     nowMs,
-    consumedJtis: loadConsumedJtis(),
-    revokedJtis: loadRevokedJtis(),
+    consumedJtis: jtis.consumedJtis,
+    revokedJtis: jtis.revokedJtis,
   });
   if (!verified.ok) return verified;
   const slot = findGrantedSlot(verified.grant, principal);
@@ -849,10 +852,12 @@ async function coordinatorHandleUnlocked(request, peer, options = {}) {
     if (op === 'requestDispatch') {
       const loaded = loadMissionGrantEnvelope(paths.grantPath);
       if (!loaded.ok) return loaded;
+      const jtis = loadJtiSetsOrDeny();
+      if (!jtis.ok) return jtis;
       const verified = verifyS5MissionGrant(loaded.envelope, { allowReplay: true }, {
         nowMs,
-        consumedJtis: loadConsumedJtis(),
-        revokedJtis: loadRevokedJtis(),
+        consumedJtis: jtis.consumedJtis,
+        revokedJtis: jtis.revokedJtis,
       });
       if (!verified.ok) return verified;
       return withManager(async (manager) => {
@@ -1162,7 +1167,9 @@ async function coordinatorHandleUnlocked(request, peer, options = {}) {
       if (!capped.ok) return capped;
       claimed.task = capped.task;
       restoreWorkspaceWritable(principal.worktreePath);
-      if (!loadConsumedJtis().has(grantAuth.grant.jti)) {
+      const consumed = loadJtiSetsOrDeny();
+      if (!consumed.ok) return consumed;
+      if (!consumed.consumedJtis.has(grantAuth.grant.jti)) {
         consumeJti(grantAuth.grant.jti);
       }
       recordDecision({ op, decision: claimed.code, taskId: request.taskId, principalId: principal.principalId });
@@ -1344,8 +1351,48 @@ async function coordinatorHandleUnlocked(request, peer, options = {}) {
         attempt: status.task.attempt,
         prestartFiles,
       });
-      const verified = verifyLocalMutationEvidence(evidence);
+      const instruction = readSessionInstructionFile(request.taskId, paths);
+      if (request.taskId === 'tecp-s5-e2e-001' && !instruction.ok) {
+        return { ok: false, code: instruction.code || 'SESSION_INSTRUCTION_MISSING' };
+      }
+      if (instruction.ok) {
+        const launchRecordPath = path.join(paths.controlDir, 'slot-launches', `${request.taskId}.json`);
+        if (existsSync(launchRecordPath)) {
+          try {
+            const launchRecord = JSON.parse(readFileSync(launchRecordPath, 'utf8'));
+            if (launchRecord.instructionDigest && launchRecord.instructionDigest !== instruction.instruction.digest) {
+              return { ok: false, code: 'SESSION_INSTRUCTION_DIGEST_MISMATCH' };
+            }
+            if (instruction.instruction.grantJti && auth.grant && instruction.instruction.grantJti !== auth.grant.jti) {
+              return { ok: false, code: 'SESSION_INSTRUCTION_GRANT_MISMATCH' };
+            }
+          } catch {
+            return { ok: false, code: 'SESSION_INSTRUCTION_MALFORMED' };
+          }
+        }
+      }
+      const expected = instruction.ok ? instruction.instruction.expectedResult : null;
+      const verified = verifyLocalMutationEvidence(evidence, {
+        taskId: request.taskId,
+        expectedResult: expected,
+      });
       if (!verified.ok) return verified;
+      if (instruction.ok) {
+        evidence.instructionDigest = instruction.instruction.digest;
+        evidence.grantJti = instruction.instruction.grantJti || (auth.grant && auth.grant.jti) || null;
+      }
+      const reserved = currentSlotReservation(principal, paths, auth.grant);
+      if (!reserved) return { ok: false, code: 'DENY_PROVIDER_RESERVATION_MISSING' };
+      if (grantMissionMode(auth.grant) === S5_OPERATIONAL_MODE) {
+        if (reserved.providerCreationOutcome !== 'CREATED') {
+          return { ok: false, code: 'PROVIDER_CREATION_EVIDENCE_REQUIRED', outcome: reserved.providerCreationOutcome || null };
+        }
+        if (!reserved.agentId) {
+          return { ok: false, code: 'PROVIDER_CREATION_EVIDENCE_REQUIRED' };
+        }
+      } else if (reserved.providerCreationOutcome !== 'CREATED' && reserved.providerCreationOutcome !== 'INTERCEPTED') {
+        return { ok: false, code: 'PROVIDER_CREATION_EVIDENCE_REQUIRED', outcome: reserved.providerCreationOutcome || null };
+      }
       writeEvidence(request.taskId, evidence);
       const completed = await manager.completeLocalUnpublished({
         taskId: request.taskId,

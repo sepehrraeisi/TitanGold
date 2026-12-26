@@ -25,7 +25,7 @@ import { archiveEvidenceCustody } from './evidenceCustody.js';
 import { launchAuthorizedSlotSession } from './slotSessionLauncher.js';
 import { hashFrozenManifest, verifyFrozenPrestartManifest } from './frozenManifest.js';
 import { verifyS5MissionGrant } from './missionGrant.js';
-import { loadConsumedJtis, loadRevokedJtis } from './jtiLog.js';
+import { loadJtiSetsOrDeny } from './jtiLog.js';
 import {
   recordIntent,
   markAttempted,
@@ -315,7 +315,7 @@ function resolveTrustedOwnerUserId(paths) {
   return { ok: true, ownerUserId: value };
 }
 
-function resolveOwnerSessionVerifyUrl(env = process.env) {
+function resolveOwnerSessionVerifyUrl(env = process.env, paths = s5RuntimePaths()) {
   const override = env.TECP_S5_OWNER_SESSION_VERIFY_URL;
   if (override) {
     if (!isolatedTestBoundary(env)) {
@@ -332,7 +332,25 @@ function resolveOwnerSessionVerifyUrl(env = process.env) {
     }
     return { ok: true, url: parsed.toString() };
   }
-  return { ok: true, url: 'http://127.0.0.1:5001/api/v1/tecp/session/owner' };
+  const filePath = paths.controlCenterEndpointPath;
+  try {
+    const link = lstatSync(filePath);
+    if (link.isSymbolicLink() || !link.isFile()) {
+      return { ok: false, code: 'CONTROL_CENTER_ENDPOINT_INVALID' };
+    }
+    const st = statSync(filePath);
+    if (!paths.isolated && (st.uid !== 0 || (st.mode & 0o022) !== 0)) {
+      return { ok: false, code: 'CONTROL_CENTER_ENDPOINT_CUSTODY_INVALID' };
+    }
+    const url = readFileSync(filePath, 'utf8').trim();
+    const parsed = new URL(url);
+    if (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') {
+      return { ok: false, code: 'CONTROL_CENTER_ENDPOINT_INVALID' };
+    }
+    return { ok: true, url: parsed.toString() };
+  } catch {
+    return { ok: false, code: 'CONTROL_CENTER_ENDPOINT_MISSING' };
+  }
 }
 
 async function verifyOwnerSessionProof(paths, request) {
@@ -340,7 +358,7 @@ async function verifyOwnerSessionProof(paths, request) {
   if (typeof token !== 'string' || !token.trim()) {
     return deny('OWNER_SESSION_PROOF_REQUIRED');
   }
-  const target = resolveOwnerSessionVerifyUrl();
+  const target = resolveOwnerSessionVerifyUrl(process.env, paths);
   if (!target.ok) return deny(target.code);
   let res;
   try {
@@ -369,8 +387,22 @@ async function verifyOwnerSessionProof(paths, request) {
   if (String(body.ownerUserId) !== String(trusted.ownerUserId)) {
     return deny('OWNER_IDENTITY_MISMATCH');
   }
-  if (body.role && body.role !== 'Admin') {
+  if (!body.role || body.role !== 'admin') {
     return deny('ADMIN_ROLE_ALONE_INSUFFICIENT');
+  }
+  return { ok: true, ownerUserId: trusted.ownerUserId };
+}
+
+function requireAuthenticatedOwnerIdentity(paths, request) {
+  const decision = request && request.ownerDecision;
+  if (!decision || decision.ok !== true || decision.authorityClass !== 'AUTHENTICATED_OWNER_DECISION') {
+    return deny('AUTHENTICATED_OWNER_DECISION_REQUIRED');
+  }
+  if (!decision.ownerUserId) return deny('OWNER_IDENTITY_UNRESOLVED');
+  const trusted = resolveTrustedOwnerUserId(paths);
+  if (!trusted.ok) return trusted;
+  if (String(decision.ownerUserId) !== String(trusted.ownerUserId)) {
+    return deny('OWNER_IDENTITY_MISMATCH');
   }
   return { ok: true, ownerUserId: trusted.ownerUserId };
 }
@@ -453,7 +485,7 @@ function parseApprovedMailboxIssue(issue) {
     return null;
   }
   if (!spec || typeof spec !== 'object') return null;
-  if (!spec.taskId || !spec.goal || !spec.baseSha || !Array.isArray(spec.fileAllowlist)) return null;
+  if (!spec.taskId || !spec.goal || !spec.baseSha || !Array.isArray(spec.fileAllowlist) || !spec.expectedResult) return null;
   return { body, spec };
 }
 
@@ -485,6 +517,21 @@ async function reverifyOriginatingBody(paths, receipt) {
 
 function ownerAuthorizationIntentPath(paths, taskId) {
   return path.join(paths.dataDir, 'owner-authorization-intents', `${taskId}.json`);
+}
+
+function writeRootOwnerAuthorizationIntent(paths, request) {
+  const decision = request.ownerDecision || {};
+  mkdirSync(path.dirname(ownerAuthorizationIntentPath(paths, request.taskId)), { recursive: true, mode: 0o700 });
+  writeFileSync(ownerAuthorizationIntentPath(paths, request.taskId), `${JSON.stringify({
+    kind: 'S5_OWNER_AUTHORIZATION_INTENT',
+    taskId: request.taskId,
+    decisionId: request.ownerDecisionId,
+    ownerUserId: decision.ownerUserId,
+    authorityClass: decision.authorityClass,
+    action: decision.action || 'AUTHORIZE',
+    requestedAtMs: Date.now(),
+    recordedBy: 'ROOT_BRIDGE',
+  }, null, 2)}\n`, { mode: 0o600 });
 }
 
 function requireOwnerAuthorizationIntent(paths, request) {
@@ -653,9 +700,11 @@ async function reverifyOwnerAuthority(paths, request, { requireGrant = true, req
   if (grant.kind === 'TECP_S5_OFFLINE_FIXTURE_GRANT' || !grant.claims || !grant.signature) {
     return deny('FIXTURE_GRANT_IS_NOT_LIVE_AUTHORITY');
   }
+  const jtis = loadJtiSetsOrDeny();
+  if (!jtis.ok) return deny(jtis.code);
   const verified = verifyS5MissionGrant(grant, { allowReplay: true }, {
-    consumedJtis: loadConsumedJtis(),
-    revokedJtis: loadRevokedJtis(),
+    consumedJtis: jtis.consumedJtis,
+    revokedJtis: jtis.revokedJtis,
   });
   if (!verified.ok) {
     return deny(verified.decision || verified.code || 'GRANT_VERIFICATION_FAILED');
@@ -688,7 +737,8 @@ async function reverifyOwnerAuthority(paths, request, { requireGrant = true, req
     }
     if (!task.ownerAuthorization.decisionId) return deny('BRIDGE_AUTHORITY_REQUIRED');
     if (decisionId !== task.ownerAuthorization.decisionId) {
-      return deny('OWNER_DECISION_MISMATCH');
+      const identity = requireAuthenticatedOwnerIdentity(paths, request);
+      if (!identity.ok) return deny('OWNER_DECISION_MISMATCH');
     }
   }
   const logState = inspectOwnerDecisionLog(
@@ -839,6 +889,16 @@ async function journaledExternalMutation({
 }
 
 export async function handleBridgeRequest(envelope = {}) {
+  try {
+    return await handleBridgeRequestUnlocked(envelope);
+  } catch (err) {
+    return deny(err && err.code ? err.code : 'BRIDGE_HANDLER_FAILED', {
+      message: err && err.message ? err.message : 'BRIDGE_HANDLER_FAILED',
+    });
+  }
+}
+
+async function handleBridgeRequestUnlocked(envelope = {}) {
   const paths = s5RuntimePaths();
   const peer = envelope.peer || {};
   const request = envelope.request || {};
@@ -850,6 +910,48 @@ export async function handleBridgeRequest(envelope = {}) {
   if (!request.requestId) return deny('BRIDGE_REQUEST_ID_REQUIRED');
   const reserved = reserveReplay(paths, request.requestId);
   if (!reserved.ok) return deny(reserved.code);
+
+  if (request.op === 'VERIFY_AUTHORITY') {
+    const baseline = requireLiveInstallationBaseline(paths);
+    if (!baseline.ok) return deny(baseline.code || 'INSTALLATION_BASELINE_REQUIRED');
+    const grant = loadJson(paths.grantPath, null);
+    if (!grant) return deny('EXECUTION_GRANT_REQUIRED');
+    if (grant.kind === 'TECP_S5_OFFLINE_FIXTURE_GRANT' || !grant.claims || !grant.signature) {
+      return deny('FIXTURE_GRANT_IS_NOT_LIVE_AUTHORITY');
+    }
+    const jtis = loadJtiSetsOrDeny();
+    if (!jtis.ok) return deny(jtis.code);
+    const verified = verifyS5MissionGrant(grant, { allowReplay: true }, {
+      consumedJtis: jtis.consumedJtis,
+      revokedJtis: jtis.revokedJtis,
+    });
+    if (!verified.ok) return deny(verified.decision || verified.code || 'GRANT_VERIFICATION_FAILED');
+    if (jtis.revokedJtis.has(verified.grant.jti)) return deny('DENY_REVOKED');
+    const freeze = loadJson(paths.frozenManifestPath, null);
+    if (!freeze) return deny('FROZEN_MANIFEST_HASH_REQUIRED');
+    const freezeHash = hashFrozenManifest(freeze);
+    if (freezeHash !== verified.grant.frozenManifestSha256) {
+      return deny('FROZEN_MANIFEST_HASH_MISMATCH');
+    }
+    const liveFreeze = verifyFrozenPrestartManifest(verified.grant.frozenManifestSha256);
+    if (!liveFreeze.ok) return deny(liveFreeze.code || 'DENY_FROZEN_MANIFEST_MISMATCH');
+    return sanitize({
+      ok: true,
+      code: 'AUTHORITY_VERIFIED',
+      grantId: verified.grant.jti,
+      frozenManifestSha256: verified.grant.frozenManifestSha256,
+      maxConcurrentSessions: verified.grant.maxConcurrentSessions,
+      taskIds: (verified.grant.tasks || []).map((row) => row && row.taskId).filter(Boolean),
+      revoked: false,
+      consumed: jtis.consumedJtis.has(verified.grant.jti),
+    });
+  }
+
+  if (request.op === 'OBSERVE') {
+    const { createS5ProductOrchestrator } = await import('../../tecp-task-manager/src/taskManager.js');
+    const orch = createS5ProductOrchestrator({ dataDir: paths.dataDir, env: process.env, bridgeWriter: true });
+    return sanitize(await orch.observe({ nowMs: Date.now() }));
+  }
 
   if (request.op === 'POLL_MAILBOX') {
     const baseline = requireLiveInstallationBaseline(paths);
@@ -894,6 +996,7 @@ export async function handleBridgeRequest(envelope = {}) {
     if (!sessionBound.ok) return sessionBound;
     const ownerBound = requireAuthenticatedOwnerDecision(paths, request);
     if (!ownerBound.ok) return ownerBound;
+    writeRootOwnerAuthorizationIntent(paths, request);
     const intentBound = requireOwnerAuthorizationIntent(paths, request);
     if (!intentBound.ok) return intentBound;
     const recordedAuth = await reverifyOwnerAuthority(paths, request, { requireDecisionLog: false });
@@ -945,8 +1048,8 @@ export async function handleBridgeRequest(envelope = {}) {
     const parsed = parseApprovedMailboxIssue(fetched.body);
     if (!parsed) return deny('MAILBOX_TASK_SPEC_REQUIRED');
     const { createS5ProductOrchestrator } = await import('../../tecp-task-manager/src/taskManager.js');
-    const orch = createS5ProductOrchestrator({ dataDir: paths.dataDir, env: process.env });
-    return sanitize(await orch.ingestMailboxRequest({
+    const orch = createS5ProductOrchestrator({ dataDir: paths.dataDir, env: process.env, bridgeWriter: true });
+    const ingested = await orch.ingestMailboxRequest({
       requestId: `gh-${fetched.body.number}`,
       author,
       body: parsed.body,
@@ -955,7 +1058,8 @@ export async function handleBridgeRequest(envelope = {}) {
       githubIssueId: String(fetched.body.id),
       githubIssueNumber: fetched.body.number,
       fromRootPoll: true,
-    }));
+    });
+    return sanitize(ingested);
   }
 
   if (request.op === 'RECORD_OWNER_RESULT') {
@@ -972,6 +1076,18 @@ export async function handleBridgeRequest(envelope = {}) {
     }
     const sessionBound = await verifyOwnerSessionProof(paths, request);
     if (!sessionBound.ok) return sessionBound;
+    mkdirSync(path.dirname(ownerResultIntentPath(paths, request.taskId)), { recursive: true, mode: 0o700 });
+    writeFileSync(ownerResultIntentPath(paths, request.taskId), `${JSON.stringify({
+      kind: 'S5_OWNER_RESULT_INTENT',
+      taskId: request.taskId,
+      decisionId: decision.decisionId,
+      ownerUserId: decision.ownerUserId,
+      authorityClass: decision.authorityClass,
+      action,
+      authorizeDecisionId: request.authorizeDecisionId || null,
+      requestedAtMs: Date.now(),
+      recordedBy: 'ROOT_BRIDGE',
+    }, null, 2)}\n`, { mode: 0o600 });
     const resultIntent = requireOwnerResultIntent(paths, request);
     if (!resultIntent.ok) return resultIntent;
     const authResult = await reverifyOwnerAuthority(paths, {
@@ -992,8 +1108,86 @@ export async function handleBridgeRequest(envelope = {}) {
     });
   }
 
+  if (['ACCEPT_RESULT', 'REJECT_RESULT', 'CONTROLLED_STOP', 'RECOVER_TASK', 'SET_PRIORITY'].includes(request.op)) {
+    const sessionBound = await verifyOwnerSessionProof(paths, request);
+    if (!sessionBound.ok) return sessionBound;
+    const { createS5ProductOrchestrator } = await import('../../tecp-task-manager/src/taskManager.js');
+    const orch = createS5ProductOrchestrator({ dataDir: paths.dataDir, env: process.env, bridgeWriter: true });
+    if (request.op === 'ACCEPT_RESULT') {
+      return sanitize(await orch.acceptOwnerResult({
+        taskId: request.taskId,
+        ownerDecision: request.ownerDecision,
+        acknowledgement: request.acknowledgement || null,
+        sessionToken: request.sessionToken,
+      }));
+    }
+    if (request.op === 'REJECT_RESULT') {
+      return sanitize(await orch.rejectOwnerResult({
+        taskId: request.taskId,
+        ownerDecision: request.ownerDecision,
+        reason: request.reason || null,
+        sessionToken: request.sessionToken,
+      }));
+    }
+    if (request.op === 'CONTROLLED_STOP') {
+      return sanitize(await orch.controlledStop({
+        taskId: request.taskId,
+        ownerDecision: request.ownerDecision,
+      }));
+    }
+    if (request.op === 'RECOVER_TASK') {
+      return sanitize(await orch.recoverTask({
+        taskId: request.taskId,
+        ownerDecision: request.ownerDecision,
+        reason: request.reason || 'OWNER_AUTHORIZED_RECOVERY',
+        sessionToken: request.sessionToken,
+      }));
+    }
+    if (request.op === 'SET_PRIORITY') {
+      const { createTaskManager } = await import('../../tecp-task-manager/src/taskManager.js');
+      let manager = null;
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        try {
+          manager = await createTaskManager({ dataDir: paths.dataDir });
+          break;
+        } catch (err) {
+          if (!err || err.code !== 'MANAGER_LOCK_HELD' || attempt === 39) throw err;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+      }
+      try {
+        return sanitize(await manager.setPriority({
+          taskId: request.taskId,
+          priority: Number(request.priority),
+          actorId: 'owner-s5',
+        }));
+      } finally {
+        await manager.close();
+      }
+    }
+  }
+
   const auth = await reverifyOwnerAuthority(paths, request, { requireGrant: request.op !== 'POLL_MAILBOX' });
   if (!auth.ok) return auth.code ? auth : deny('BRIDGE_AUTHORITY_REQUIRED');
+
+  if (request.op === 'CORRELATE') {
+    const sessionBound = await verifyOwnerSessionProof(paths, request);
+    if (!sessionBound.ok) return sessionBound;
+    try {
+      const { createS5ProductOrchestrator } = await import('../../tecp-task-manager/src/taskManager.js');
+      const orch = createS5ProductOrchestrator({ dataDir: paths.dataDir, env: process.env, bridgeWriter: true });
+      return sanitize(await orch.correlateExternalIssues({
+        taskId: request.taskId,
+        ownerDecision: request.ownerDecision || {
+          ok: true,
+          decisionId: request.ownerDecisionId,
+          action: 'CORRELATE',
+        },
+      }));
+    } catch (err) {
+      return deny(err && err.code ? err.code : 'CORRELATE_FAILED', { message: err && err.message ? err.message : 'CORRELATE_FAILED' });
+    }
+  }
 
   if (request.op === 'GITHUB_SEARCH') {
     if (request.repository && request.repository !== 'sepehrraeisi/TitanGold') {
@@ -1094,6 +1288,8 @@ export async function handleBridgeRequest(envelope = {}) {
   }
 
   if (request.op === 'DISPATCH_LAUNCH') {
+    const sessionBound = await verifyOwnerSessionProof(paths, request);
+    if (!sessionBound.ok) return sessionBound;
     if (!auth.task || auth.task.status !== 'PENDING') {
       return deny('LAUNCH_REQUIRES_PENDING_TASK', { status: auth.task && auth.task.status });
     }
@@ -1106,11 +1302,26 @@ export async function handleBridgeRequest(envelope = {}) {
       grantJti,
       fencingToken,
     });
+    const intentPath = path.join(paths.dataDir, 'dispatch-intents', `${request.taskId}.json`);
+    mkdirSync(path.dirname(intentPath), { recursive: true, mode: 0o700 });
+    writeFileSync(intentPath, `${JSON.stringify({
+      kind: 'S5_DISPATCH_INTENT',
+      taskId: request.taskId,
+      grantId: grantJti,
+      requestedAtMs: Date.now(),
+      awaitingSlotSession: true,
+      slotPeerRequired: true,
+      controlCenterDoesNotImpersonateSlot: true,
+      fencingToken,
+      recordedBy: 'ROOT_BRIDGE',
+    }, null, 2)}\n`, { mode: 0o600 });
     const launched = await launchAuthorizedSlotSession({ taskId: request.taskId });
     return sanitize(launched);
   }
 
   if (request.op === 'DELIVER_RESULT') {
+    const sessionBound = await verifyOwnerSessionProof(paths, request);
+    if (!sessionBound.ok) return sessionBound;
     const terminal = requireIndependentOwnerResult(paths, auth.task, 'DELIVER_RESULT');
     if (!terminal.ok) return terminal;
     const receipt = auth.task && auth.task.mailboxRequestId
@@ -1161,10 +1372,6 @@ export async function handleBridgeRequest(envelope = {}) {
     return sanitize(archiveEvidenceCustody({ taskId: request.taskId || null }));
   }
 
-  if (request.op === 'CORRELATE') {
-    return sanitize({ ok: true, code: 'CORRELATE_AUTHORIZED' });
-  }
-
   return deny('BRIDGE_OPERATION_UNKNOWN');
 }
 
@@ -1178,18 +1385,26 @@ const isDirect = process.argv[1]
   && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isDirect) {
-  const raw = await readStdin();
-  if (Buffer.byteLength(raw) > BRIDGE_MAX_REQUEST_BYTES) {
-    process.stdout.write(`${JSON.stringify(deny('BRIDGE_REQUEST_TOO_LARGE'))}\n`);
-    process.exit(0);
-  }
-  let envelope;
-  try {
-    envelope = JSON.parse(raw || '{}');
-  } catch {
-    process.stdout.write(`${JSON.stringify(deny('BRIDGE_REQUEST_SCHEMA_INVALID'))}\n`);
-    process.exit(0);
-  }
-  const result = await handleBridgeRequest(envelope);
-  process.stdout.write(`${JSON.stringify(result)}\n`);
+  // Finish module evaluation before handling so nested dynamic imports of this
+  // module from the orchestrator cannot deadlock on top-level await.
+  void (async () => {
+    const raw = await readStdin();
+    if (Buffer.byteLength(raw) > BRIDGE_MAX_REQUEST_BYTES) {
+      process.stdout.write(`${JSON.stringify(deny('BRIDGE_REQUEST_TOO_LARGE'))}\n`);
+      process.exit(0);
+    }
+    let envelope;
+    try {
+      envelope = JSON.parse(raw || '{}');
+    } catch {
+      process.stdout.write(`${JSON.stringify(deny('BRIDGE_REQUEST_SCHEMA_INVALID'))}\n`);
+      process.exit(0);
+    }
+    const result = await handleBridgeRequest(envelope);
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+  })().catch((err) => {
+    process.stdout.write(`${JSON.stringify(deny(err && err.code ? err.code : 'BRIDGE_HANDLER_FAILED', {
+      message: err && err.message ? err.message : 'BRIDGE_HANDLER_FAILED',
+    }))}\n`);
+  });
 }

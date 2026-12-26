@@ -1663,7 +1663,31 @@ async function resolveS5RuntimePaths(env = process.env) {
   }
 }
 
-async function loadMissionGrant(dataDir, env = process.env) {
+async function loadMissionGrant(dataDir, env = process.env, { bridgeWriter = false } = {}) {
+  if (env.TECP_S5_OFFLINE_FIXTURE !== '1' && bridgeWriter !== true) {
+    const { createGithubMailboxBridge } = await import('./githubMailboxBridge.js');
+    const bridge = createGithubMailboxBridge({ env });
+    let facts = await bridge.verifyAuthority();
+    if ((!facts || facts.code === 'BRIDGE_HELPER_ABSENT') && env.TECP_S5_ISOLATED_TEST === '1') {
+      const { handleBridgeRequest } = await import('../../tecp-s5-runtime/src/externalBridgeBroker.js');
+      facts = await handleBridgeRequest({
+        peer: { uid: typeof process.getuid === 'function' ? process.getuid() : null },
+        request: { op: 'VERIFY_AUTHORITY', requestId: randomUUID() },
+      });
+    }
+    if (!facts || facts.ok !== true) {
+      return { ok: false, code: (facts && facts.code) || 'EXECUTION_GRANT_REQUIRED' };
+    }
+    return {
+      ok: true,
+      valid: true,
+      grantId: facts.grantId,
+      tasks: (facts.taskIds || []).map((taskId) => ({ taskId })),
+      maxConcurrentSessions: facts.maxConcurrentSessions,
+      frozenManifestSha256: facts.frozenManifestSha256,
+      signed: true,
+    };
+  }
   const candidates = [];
   const configured = typeof env.TECP_S5_MISSION_GRANT_PATH === 'string'
     ? env.TECP_S5_MISSION_GRANT_PATH.trim()
@@ -1696,10 +1720,12 @@ async function loadMissionGrant(dataDir, env = process.env) {
 
   if (loaded.claims && typeof loaded.signature === 'string' && loaded.signature.length > 0) {
     const { verifyS5MissionGrant } = await import('../../tecp-s5-runtime/src/missionGrant.js');
-    const { loadConsumedJtis, loadRevokedJtis } = await import('../../tecp-s5-runtime/src/jtiLog.js');
+    const { loadJtiSetsOrDeny } = await import('../../tecp-s5-runtime/src/jtiLog.js');
+    const jtis = loadJtiSetsOrDeny();
+    if (!jtis.ok) return jtis;
     const verified = verifyS5MissionGrant(loaded, { allowReplay: true }, {
-      consumedJtis: loadConsumedJtis(),
-      revokedJtis: loadRevokedJtis(),
+      consumedJtis: jtis.consumedJtis,
+      revokedJtis: jtis.revokedJtis,
     });
     if (!verified.ok) {
       return {
@@ -2074,11 +2100,56 @@ export function createS5ProductOrchestrator({
   githubTransport = null,
   linearTransport = null,
   runtime = null,
+  bridgeWriter = false,
 } = {}) {
   if (!dataDir) throw new Error('orchestrator requires dataDir');
 
+  function liveControlCenterPath() {
+    return env.TECP_S5_OFFLINE_FIXTURE !== '1' && bridgeWriter !== true;
+  }
+
+  async function liveBridgeCall(op, payload = {}) {
+    const { createGithubMailboxBridge } = await import('./githubMailboxBridge.js');
+    const bridge = createGithubMailboxBridge({ env });
+    const method = {
+      VERIFY_AUTHORITY: 'verifyAuthority',
+      OBSERVE: 'observe',
+      CORRELATE: 'correlate',
+      RECORD_OWNER_DECISION: 'recordOwnerDecision',
+      DISPATCH_LAUNCH: 'dispatchLaunch',
+      ACCEPT_RESULT: 'acceptResult',
+      REJECT_RESULT: 'rejectResult',
+      CONTROLLED_STOP: 'controlledStop',
+      RECOVER_TASK: 'recoverTask',
+      ARCHIVE_EVIDENCE: 'archiveEvidence',
+      DELIVER_RESULT: 'publishResult',
+      SET_PRIORITY: 'setPriority',
+    }[op];
+    let result = method ? await bridge[method](payload) : { ok: false, code: 'BRIDGE_OPERATION_UNKNOWN' };
+    const socketMissing = !result || (result.code === 'BRIDGE_HELPER_ABSENT' && result.note !== 'bridge timeout');
+    if (socketMissing
+      && env.TECP_S5_ISOLATED_TEST === '1'
+      && String(env.TECP_S5_TEST_ROOT || '').startsWith('/tmp')) {
+      const { handleBridgeRequest } = await import('../../tecp-s5-runtime/src/externalBridgeBroker.js');
+      result = await handleBridgeRequest({
+        peer: { uid: typeof process.getuid === 'function' ? process.getuid() : null },
+        request: { op, requestId: randomUUID(), ...payload },
+      });
+    }
+    return result || { ok: false, code: 'BRIDGE_HELPER_ABSENT' };
+  }
+
   async function withManager(fn) {
-    const manager = await createTaskManager({ dataDir });
+    let manager = null;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      try {
+        manager = await createTaskManager({ dataDir });
+        break;
+      } catch (err) {
+        if (!err || err.code !== 'MANAGER_LOCK_HELD' || attempt === 39) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    }
     try {
       return await fn(manager);
     } finally {
@@ -2108,6 +2179,93 @@ export function createS5ProductOrchestrator({
       if (offline) {
         gh = gh || createDurableFixtureGithubTransport(dataDir);
         ln = ln || createDurableFixtureLinearTransport(dataDir);
+      } else if (bridgeWriter === true) {
+        gh = {
+          kind: 'GITHUB_LIVE_TRANSPORT',
+          async searchByMarker(args) {
+            const { handleBridgeRequest } = await import('../../tecp-s5-runtime/src/externalBridgeBroker.js');
+            return handleBridgeRequest({
+              peer: { uid: typeof process.getuid === 'function' ? process.getuid() : 0 },
+              request: {
+                op: 'GITHUB_SEARCH',
+                requestId: randomUUID(),
+                ...args,
+                taskId: operationalAuthority && operationalAuthority.taskId,
+                ownerDecisionId: operationalAuthority && operationalAuthority.ownerDecisionId,
+                grantJti: operationalAuthority && operationalAuthority.grantId,
+                mailboxRequestId: operationalAuthority && operationalAuthority.mailboxRequestId,
+              },
+            });
+          },
+          async createIssue(args) {
+            const { handleBridgeRequest } = await import('../../tecp-s5-runtime/src/externalBridgeBroker.js');
+            return handleBridgeRequest({
+              peer: { uid: typeof process.getuid === 'function' ? process.getuid() : 0 },
+              request: {
+                op: 'GITHUB_CREATE',
+                requestId: randomUUID(),
+                ...args,
+                taskId: operationalAuthority && operationalAuthority.taskId,
+                ownerDecisionId: operationalAuthority && operationalAuthority.ownerDecisionId,
+                grantJti: operationalAuthority && operationalAuthority.grantId,
+                mailboxRequestId: operationalAuthority && operationalAuthority.mailboxRequestId,
+              },
+            });
+          },
+          async bindOriginatingIssue(args) {
+            const { handleBridgeRequest } = await import('../../tecp-s5-runtime/src/externalBridgeBroker.js');
+            return handleBridgeRequest({
+              peer: { uid: typeof process.getuid === 'function' ? process.getuid() : 0 },
+              request: {
+                op: 'GITHUB_BIND_ORIGIN',
+                requestId: randomUUID(),
+                ...args,
+                taskId: args.taskId || (operationalAuthority && operationalAuthority.taskId),
+                ownerDecisionId: operationalAuthority && operationalAuthority.ownerDecisionId,
+                grantJti: operationalAuthority && operationalAuthority.grantId,
+                mailboxRequestId: operationalAuthority && operationalAuthority.mailboxRequestId,
+                githubIssueId: args.githubIssueId || (operationalAuthority && operationalAuthority.githubIssueId),
+              },
+            });
+          },
+        };
+        ln = {
+          kind: 'LINEAR_LIVE_TRANSPORT',
+          async searchByMarker(args) {
+            const { handleBridgeRequest } = await import('../../tecp-s5-runtime/src/externalBridgeBroker.js');
+            return handleBridgeRequest({
+              peer: { uid: typeof process.getuid === 'function' ? process.getuid() : 0 },
+              request: {
+                op: 'LINEAR_SEARCH',
+                requestId: randomUUID(),
+                ...args,
+                taskId: operationalAuthority && operationalAuthority.taskId,
+                ownerDecisionId: operationalAuthority && operationalAuthority.ownerDecisionId,
+                grantJti: operationalAuthority && operationalAuthority.grantId,
+                mailboxRequestId: operationalAuthority && operationalAuthority.mailboxRequestId,
+                teamId: operationalAuthority && operationalAuthority.linearTeamId,
+                projectId: operationalAuthority && operationalAuthority.linearProjectId,
+              },
+            });
+          },
+          async createIssue(args) {
+            const { handleBridgeRequest } = await import('../../tecp-s5-runtime/src/externalBridgeBroker.js');
+            return handleBridgeRequest({
+              peer: { uid: typeof process.getuid === 'function' ? process.getuid() : 0 },
+              request: {
+                op: 'LINEAR_CREATE',
+                requestId: randomUUID(),
+                ...args,
+                taskId: operationalAuthority && operationalAuthority.taskId,
+                ownerDecisionId: operationalAuthority && operationalAuthority.ownerDecisionId,
+                grantJti: operationalAuthority && operationalAuthority.grantId,
+                mailboxRequestId: operationalAuthority && operationalAuthority.mailboxRequestId,
+                teamId: operationalAuthority && operationalAuthority.linearTeamId,
+                projectId: operationalAuthority && operationalAuthority.linearProjectId,
+              },
+            });
+          },
+        };
       } else {
         // Product defaults construct live transports through the root bridge.
         // Injected transports are not the product path.
@@ -2182,9 +2340,12 @@ export function createS5ProductOrchestrator({
     const submitted = await box.submit(input);
     if (!submitted.ok && submitted.code !== 'REPLAY_REJECTED') return submitted;
     const spec = parseMailboxTaskSpec(input.body);
-    if (!spec || !spec.taskId || !spec.goal || !spec.baseSha || !Array.isArray(spec.fileAllowlist)) {
-      return { ok: false, code: 'MAILBOX_TASK_SPEC_REQUIRED', request: submitted.request };
+    if (!spec || !spec.taskId || !spec.goal || !spec.baseSha || !Array.isArray(spec.fileAllowlist) || !spec.expectedResult) {
+      return { ok: false, code: spec && !spec.expectedResult ? 'EXPECTED_RESULT_REQUIRED' : 'MAILBOX_TASK_SPEC_REQUIRED', request: submitted.request };
     }
+    const { validateExpectedResult, buildSessionInstruction, writeSessionInstruction } = await import('../../tecp-s5-runtime/src/sessionInstruction.js');
+    const expected = validateExpectedResult(spec.taskId, spec.expectedResult, spec.fileAllowlist);
+    if (!expected.ok) return { ...expected, request: submitted.request };
     const { toLogicalAllowlist } = await import('../../tecp-s5-runtime/src/canonicalResources.js');
     const canonicalAllowlist = toLogicalAllowlist(spec.fileAllowlist);
     if (!canonicalAllowlist.ok) {
@@ -2217,6 +2378,33 @@ export function createS5ProductOrchestrator({
         mailboxRequestId: input.requestId,
       });
       if (!created.ok) return created;
+      const { createHash } = await import('node:crypto');
+      let grantJti = null;
+      if (env.TECP_S5_OFFLINE_FIXTURE !== '1') {
+        const { s5RuntimePaths } = await import('../../tecp-s5-runtime/src/osPrincipal.js');
+        const paths = s5RuntimePaths();
+        if (paths.isolated || bridgeWriter === true) {
+          try {
+            const grant = JSON.parse(await fsp.readFile(paths.grantPath, 'utf8'));
+            grantJti = grant && grant.claims ? grant.claims.jti : null;
+          } catch {
+            grantJti = null;
+          }
+          const built = buildSessionInstruction({
+            taskId: spec.taskId,
+            goal: spec.goal,
+            repository: spec.repository || 'sepehrraeisi/TitanGold',
+            baseSha: spec.baseSha,
+            fileAllowlist: canonicalAllowlist.allowlist,
+            expectedResult: expected.expectedResult,
+            mailboxBodySha256: createHash('sha256').update(String(input.body || ''), 'utf8').digest('hex'),
+            grantJti,
+          });
+          if (!built.ok) return { ...built, request: submitted.request, task: created.task };
+          const written = writeSessionInstruction(built.instruction, paths);
+          if (!written.ok) return { ...written, request: submitted.request, task: created.task };
+        }
+      }
       return {
         ok: true,
         code: 'SUBMITTED_NOT_EXECUTABLE',
@@ -2231,7 +2419,7 @@ export function createS5ProductOrchestrator({
   async function buildLiveAuthority({ manager, taskId, ownerDecision }) {
     const status = await manager.status({ taskId });
     if (!status.ok) return status;
-    const grant = await loadMissionGrant(dataDir, env);
+    const grant = await loadMissionGrant(dataDir, env, { bridgeWriter });
     if (!grant.ok) return grant;
     let box;
     try {
@@ -2284,15 +2472,39 @@ export function createS5ProductOrchestrator({
     if (!ownerDecision || ownerDecision.ok !== true) {
       return { ok: false, code: 'OWNER_DECISION_REQUIRED' };
     }
-    const grant = await loadMissionGrant(dataDir, env);
+    if (liveControlCenterPath()) {
+      return liveBridgeCall('ARCHIVE_EVIDENCE', {
+        taskId,
+        ownerDecision,
+        ownerDecisionId: ownerDecision.decisionId,
+        sessionToken: isolatedOwnerSessionToken(sessionToken),
+      });
+    }
+    const grant = await loadMissionGrant(dataDir, env, { bridgeWriter });
     if (!grant.ok) return grant;
     const status = await withManager((manager) => manager.status({ taskId }));
     const boundDecisionId = status && status.ok && status.task && status.task.ownerAuthorization
       ? status.task.ownerAuthorization.decisionId
       : ownerDecision.decisionId;
+    if (bridgeWriter === true) {
+      const { handleBridgeRequest } = await import('../../tecp-s5-runtime/src/externalBridgeBroker.js');
+      return handleBridgeRequest({
+        peer: { uid: typeof process.getuid === 'function' ? process.getuid() : 0 },
+        request: {
+          op: 'ARCHIVE_EVIDENCE',
+          taskId,
+          ownerDecision,
+          ownerDecisionId: boundDecisionId,
+          grantJti: grant.grantId,
+          sessionToken: isolatedOwnerSessionToken(sessionToken),
+          requestId: randomUUID(),
+        },
+      });
+    }
     const bridge = createGithubMailboxBridge({ env });
     return bridge.archiveEvidence({
       taskId,
+      ownerDecision,
       ownerDecisionId: boundDecisionId,
       grantJti: grant.grantId,
       sessionToken: isolatedOwnerSessionToken(sessionToken),
@@ -2306,10 +2518,8 @@ export function createS5ProductOrchestrator({
       return { ok: false, code: (polled && polled.code) || 'BRIDGE_HELPER_ABSENT' };
     }
     const ingested = [];
-    const { s5RuntimePaths } = await import('../../tecp-s5-runtime/src/osPrincipal.js');
-    const runtimePaths = s5RuntimePaths();
     for (const issue of polled.issues || []) {
-      if (!runtimePaths.isolated && env.TECP_S5_OFFLINE_FIXTURE !== '1') {
+      if (liveControlCenterPath()) {
         const result = await bridge.ingestMailbox(issue);
         ingested.push(result);
         continue;
@@ -2336,7 +2546,20 @@ export function createS5ProductOrchestrator({
     };
   }
 
-  async function correlateExternalIssues({ taskId, ownerDecision = null } = {}) {
+  async function correlateExternalIssues({ taskId, ownerDecision = null, sessionToken = null } = {}) {
+    if (liveControlCenterPath()) {
+      if (!ownerDecision || ownerDecision.ok !== true) {
+        return { ok: false, code: 'OWNER_DECISION_REQUIRED' };
+      }
+      const grant = await loadMissionGrant(dataDir, env, { bridgeWriter });
+      return liveBridgeCall('CORRELATE', {
+        taskId,
+        ownerDecision,
+        ownerDecisionId: ownerDecision.decisionId,
+        grantJti: grant.ok ? grant.grantId : null,
+        sessionToken: isolatedOwnerSessionToken(sessionToken),
+      });
+    }
     return withManager(async (manager) => {
       const status = await manager.status({ taskId });
       if (!status.ok) return status;
@@ -2405,8 +2628,34 @@ export function createS5ProductOrchestrator({
     if (!ownerDecision || ownerDecision.ok !== true) {
       return { ok: false, code: 'OWNER_DECISION_REQUIRED' };
     }
-    const grant = await loadMissionGrant(dataDir, env);
+    const grant = await loadMissionGrant(dataDir, env, { bridgeWriter });
     if (!grant.ok) return grant;
+    if (liveControlCenterPath()) {
+      if (ownerDecision.authorityClass !== 'AUTHENTICATED_OWNER_DECISION' || !ownerDecision.ownerUserId) {
+        return { ok: false, code: 'AUTHENTICATED_OWNER_DECISION_REQUIRED' };
+      }
+      const recorded = await liveBridgeCall('RECORD_OWNER_DECISION', {
+        taskId,
+        ownerDecisionId: ownerDecision.decisionId,
+        ownerDecision,
+        grantJti: grant.grantId,
+        mailboxRequestId: requestId,
+        sessionToken: isolatedOwnerSessionToken(sessionToken),
+      });
+      if (!recorded || recorded.ok !== true) {
+        return { ok: false, code: (recorded && recorded.code) || 'OWNER_DECISION_LOG_REQUIRED', recorded };
+      }
+      const observed = await liveBridgeCall('OBSERVE', {});
+      const task = observed && observed.projection && Array.isArray(observed.projection.tasks)
+        ? observed.projection.tasks.find((row) => row.taskId === taskId)
+        : null;
+      return {
+        ok: true,
+        code: 'EXECUTION_AUTHORIZED',
+        task,
+        grantId: grant.grantId,
+      };
+    }
     return withManager(async (manager) => {
       const status = await manager.status({ taskId });
       if (!status.ok) return status;
@@ -2499,12 +2748,41 @@ export function createS5ProductOrchestrator({
     ownerDecision,
     holdRunning = false,
     nowMs,
+    sessionToken = null,
   } = {}) {
     if (!ownerDecision || ownerDecision.ok !== true) {
       return { ok: false, code: 'OWNER_DECISION_REQUIRED' };
     }
-    const grant = await loadMissionGrant(dataDir, env);
+    const grant = await loadMissionGrant(dataDir, env, { bridgeWriter });
     if (!grant.ok) return grant;
+    if (liveControlCenterPath()) {
+      const launched = await liveBridgeCall('DISPATCH_LAUNCH', {
+        taskId,
+        ownerDecision,
+        ownerDecisionId: ownerDecision.decisionId,
+        grantJti: grant.grantId,
+        sessionToken: isolatedOwnerSessionToken(sessionToken),
+      });
+      if (!launched || launched.ok !== true) {
+        return {
+          ok: false,
+          code: (launched && launched.code) || 'BRIDGE_HELPER_ABSENT',
+          launch: launched,
+          intentPreserved: true,
+          taskMarkedSuccessful: false,
+          sessionEstablished: false,
+          providerSessionSuccessful: false,
+        };
+      }
+      return {
+        ok: launched.code === 'SLOT_PROCESS_STARTED' || launched.code === 'DISPATCH_PROCESS_STARTED',
+        code: launched.code === 'SLOT_PROCESS_STARTED' ? 'DISPATCH_PROCESS_STARTED' : launched.code,
+        launch: launched,
+        controlCenterDoesNotImpersonateSlot: true,
+        sessionEstablished: false,
+        providerSessionSuccessful: false,
+      };
+    }
     const resolved = await resolveRuntime({ dataDir, env, injectedRuntime: runtime });
     if (!resolved.ok) return resolved;
     const prepared = await withManager(async (manager) => {
@@ -2621,7 +2899,49 @@ export function createS5ProductOrchestrator({
     }));
   }
 
+  async function setTaskPriority({ taskId, priority, ownerDecision, sessionToken } = {}) {
+    if (liveControlCenterPath()) {
+      if (!ownerDecision || ownerDecision.ok !== true) {
+        return { ok: false, code: 'OWNER_DECISION_REQUIRED' };
+      }
+      const grant = await loadMissionGrant(dataDir, env, { bridgeWriter });
+      return liveBridgeCall('SET_PRIORITY', {
+        taskId,
+        priority,
+        ownerDecision,
+        ownerDecisionId: ownerDecision.decisionId,
+        grantJti: grant.ok ? grant.grantId : null,
+        sessionToken: isolatedOwnerSessionToken(sessionToken),
+      });
+    }
+    return withManager((manager) => manager.setPriority({
+      taskId,
+      priority,
+      actorId: 'owner-s5',
+    }));
+  }
+
   async function observe({ nowMs } = {}) {
+    if (liveControlCenterPath()) {
+      const observed = await liveBridgeCall('OBSERVE', {});
+      if (!observed || observed.ok !== true) {
+        return {
+          ok: true,
+          code: (observed && observed.code) || 'OBSERVATION_UNAVAILABLE',
+          projection: projectOpsState({ tasks: [], slots: [1, 2, 3, 4, 5].map((slot) => projectRuntimeSlotState({
+            slot,
+            principalId: S5_SLOT_PRINCIPALS[slot - 1],
+            sessionId: `s5-session-${slot}`,
+            task: null,
+            runtimeObserved: false,
+            nowMs,
+          })) }),
+          runtimeAvailable: false,
+          liveBridgeEstablished: false,
+        };
+      }
+      return { ...observed, liveBridgeEstablished: true };
+    }
     const resolved = await resolveRuntime({ dataDir, env, injectedRuntime: runtime });
     let projected = null;
     if (resolved.ok && resolved.runtime.kind === 'S5_COORDINATOR_RUNTIME') {
@@ -2673,7 +2993,7 @@ export function createS5ProductOrchestrator({
     if (!ownerDecision || ownerDecision.authorityClass !== 'AUTHENTICATED_OWNER_DECISION' || !ownerDecision.ownerUserId) {
       return { ok: false, code: 'AUTHENTICATED_OWNER_DECISION_REQUIRED' };
     }
-    const grant = await loadMissionGrant(dataDir, env);
+    const grant = await loadMissionGrant(dataDir, env, { bridgeWriter });
     if (!grant.ok) return grant;
     await writeJsonFile(path.join(dataDir, 'owner-result-intents', `${taskId}.json`), {
       kind: 'S5_OWNER_RESULT_INTENT',
@@ -2685,21 +3005,12 @@ export function createS5ProductOrchestrator({
       authorizeDecisionId: authorizeDecisionId || null,
       requestedAtMs: Date.now(),
     });
-    const bridge = createGithubMailboxBridge({ env });
     const ownerSessionToken = isolatedOwnerSessionToken(sessionToken);
-    let recorded = await bridge.recordOwnerResult({
-      taskId,
-      ownerDecisionId: ownerDecision.decisionId,
-      authorizeDecisionId,
-      ownerDecision,
-      grantJti: grant.grantId,
-      sessionToken: ownerSessionToken,
-    });
-    if ((!recorded || recorded.code === 'BRIDGE_HELPER_ABSENT')
-      && env.TECP_S5_ISOLATED_TEST === '1') {
+    let recorded = null;
+    if (bridgeWriter === true) {
       const { handleBridgeRequest } = await import('../../tecp-s5-runtime/src/externalBridgeBroker.js');
       recorded = await handleBridgeRequest({
-        peer: { uid: typeof process.getuid === 'function' ? process.getuid() : null },
+        peer: { uid: typeof process.getuid === 'function' ? process.getuid() : 0 },
         request: {
           op: 'RECORD_OWNER_RESULT',
           taskId,
@@ -2711,6 +3022,33 @@ export function createS5ProductOrchestrator({
           requestId: randomUUID(),
         },
       });
+    } else {
+      const bridge = createGithubMailboxBridge({ env });
+      recorded = await bridge.recordOwnerResult({
+        taskId,
+        ownerDecisionId: ownerDecision.decisionId,
+        authorizeDecisionId,
+        ownerDecision,
+        grantJti: grant.grantId,
+        sessionToken: ownerSessionToken,
+      });
+      if ((!recorded || recorded.code === 'BRIDGE_HELPER_ABSENT')
+        && env.TECP_S5_ISOLATED_TEST === '1') {
+        const { handleBridgeRequest } = await import('../../tecp-s5-runtime/src/externalBridgeBroker.js');
+        recorded = await handleBridgeRequest({
+          peer: { uid: typeof process.getuid === 'function' ? process.getuid() : null },
+          request: {
+            op: 'RECORD_OWNER_RESULT',
+            taskId,
+            ownerDecisionId: ownerDecision.decisionId,
+            authorizeDecisionId,
+            ownerDecision,
+            grantJti: grant.grantId,
+            sessionToken: ownerSessionToken,
+            requestId: randomUUID(),
+          },
+        });
+      }
     }
     if (!recorded || recorded.ok !== true) {
       return { ok: false, code: (recorded && recorded.code) || 'OWNER_RESULT_LOG_REQUIRED', recorded };
@@ -2721,6 +3059,15 @@ export function createS5ProductOrchestrator({
   async function acceptOwnerResult({ taskId, ownerDecision, acknowledgement, sessionToken, nowMs } = {}) {
     if (!ownerDecision || ownerDecision.ok !== true) {
       return { ok: false, code: 'OWNER_DECISION_REQUIRED' };
+    }
+    if (liveControlCenterPath()) {
+      return liveBridgeCall('ACCEPT_RESULT', {
+        taskId,
+        ownerDecision: { ...ownerDecision, action: ownerDecision.action || 'ACCEPT' },
+        ownerDecisionId: ownerDecision.decisionId,
+        sessionToken: isolatedOwnerSessionToken(sessionToken),
+        acknowledgement,
+      });
     }
     const status = await withManager((manager) => manager.status({ taskId }));
     if (!status.ok) return status;
@@ -2744,6 +3091,15 @@ export function createS5ProductOrchestrator({
     if (!ownerDecision || ownerDecision.ok !== true) {
       return { ok: false, code: 'OWNER_DECISION_REQUIRED' };
     }
+    if (liveControlCenterPath()) {
+      return liveBridgeCall('REJECT_RESULT', {
+        taskId,
+        ownerDecision: { ...ownerDecision, action: 'REJECT' },
+        ownerDecisionId: ownerDecision.decisionId,
+        sessionToken: isolatedOwnerSessionToken(sessionToken),
+        reason,
+      });
+    }
     const status = await withManager((manager) => manager.status({ taskId }));
     if (!status.ok) return status;
     const recorded = await recordOwnerResultOnBridge({
@@ -2762,7 +3118,40 @@ export function createS5ProductOrchestrator({
     }));
   }
 
-  async function deliverMailboxResult({ requestId, taskId, deliveryId } = {}) {
+  async function deliverMailboxResult({
+    requestId,
+    taskId,
+    deliveryId,
+    ownerDecision = null,
+    sessionToken = null,
+  } = {}) {
+    if (liveControlCenterPath()) {
+      if (!ownerDecision || ownerDecision.ok !== true) {
+        return { ok: false, code: 'OWNER_DECISION_REQUIRED' };
+      }
+      const observed = await liveBridgeCall('OBSERVE', {});
+      const task = observed && observed.projection && Array.isArray(observed.projection.tasks)
+        ? observed.projection.tasks.find((row) => row.taskId === taskId)
+        : null;
+      if (!task) return { ok: false, code: (observed && observed.code) || 'TASK_REQUIRED' };
+      if (task.status === 'LOCAL_UNPUBLISHED_VERIFIED' || task.status === 'PENDING' || task.status === 'RUNNING') {
+        return { ok: false, code: 'OWNER_DECISION_REQUIRED_BEFORE_COMPLETION_DELIVERY', status: task.status };
+      }
+      return liveBridgeCall('DELIVER_RESULT', {
+        taskId,
+        mailboxRequestId: requestId || null,
+        ownerDecision,
+        ownerDecisionId: ownerDecision.decisionId,
+        githubIssueId: task.githubCorrelation && task.githubCorrelation.externalId,
+        sessionToken: isolatedOwnerSessionToken(sessionToken),
+        result: {
+          taskId,
+          status: task.status,
+          completed: task.status === 'OWNER_ACCEPTED',
+          failed: task.status === 'OWNER_REJECTED',
+        },
+      });
+    }
     return withManager(async (manager) => {
       const status = await manager.status({ taskId });
       if (!status.ok) return status;
@@ -2857,9 +3246,17 @@ export function createS5ProductOrchestrator({
     });
   }
 
-  async function controlledStop({ taskId, ownerDecision, nowMs } = {}) {
+  async function controlledStop({ taskId, ownerDecision, nowMs, sessionToken = null } = {}) {
     if (!ownerDecision || ownerDecision.ok !== true) {
       return { ok: false, code: 'OWNER_DECISION_REQUIRED' };
+    }
+    if (liveControlCenterPath()) {
+      return liveBridgeCall('CONTROLLED_STOP', {
+        taskId,
+        ownerDecision,
+        ownerDecisionId: ownerDecision.decisionId,
+        sessionToken: isolatedOwnerSessionToken(sessionToken),
+      });
     }
     const resolved = await resolveRuntime({ dataDir, env, injectedRuntime: runtime });
     if (!resolved.ok) return resolved;
@@ -2869,9 +3266,18 @@ export function createS5ProductOrchestrator({
     return withManager((manager) => resolved.runtime.controlledStop({ manager, taskId, nowMs }));
   }
 
-  async function recoverTask({ taskId, ownerDecision, reason, nowMs } = {}) {
+  async function recoverTask({ taskId, ownerDecision, reason, nowMs, sessionToken = null } = {}) {
     if (!ownerDecision || ownerDecision.ok !== true) {
       return { ok: false, code: 'OWNER_DECISION_REQUIRED' };
+    }
+    if (liveControlCenterPath()) {
+      return liveBridgeCall('RECOVER_TASK', {
+        taskId,
+        ownerDecision,
+        ownerDecisionId: ownerDecision.decisionId,
+        sessionToken: isolatedOwnerSessionToken(sessionToken),
+        reason: reason || 'OWNER_AUTHORIZED_RECOVERY',
+      });
     }
     const resolved = await resolveRuntime({ dataDir, env, injectedRuntime: runtime });
     if (!resolved.ok) return resolved;
@@ -2893,6 +3299,7 @@ export function createS5ProductOrchestrator({
   return {
     ingestMailboxRequest,
     pollMailbox,
+    setTaskPriority,
     correlateExternalIssues,
     authorizeOwnerExecution,
     dispatchRuntime,

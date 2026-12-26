@@ -12,21 +12,28 @@ test('unresolved owner identity fail-closes and admin role alone is insufficient
   assert.equal(unresolved.code, 'OWNER_IDENTITY_UNRESOLVED');
   const binding = resolveOwnerIdentityBinding({ TECP_OWNER_USER_ID: 'owner-42' });
   const adminOnly = authorizeOwnerDecision({
-    authenticatedUser: { id: 'admin-1', role: 'Admin' },
+    authenticatedUser: { id: 'admin-1', role: 'admin' },
     sessionValid: true,
     ownerBinding: binding,
     decision: { decisionId: 'd1', action: 'STOP' },
   });
   assert.equal(adminOnly.code, 'ADMIN_ROLE_ALONE_INSUFFICIENT');
-  const owner = authorizeOwnerDecision({
+  const displayAdmin = authorizeOwnerDecision({
     authenticatedUser: { id: 'owner-42', role: 'Admin' },
+    sessionValid: true,
+    ownerBinding: binding,
+    decision: { decisionId: 'd1', action: 'STOP' },
+  });
+  assert.equal(displayAdmin.code, 'INSUFFICIENT_PERMISSIONS');
+  const owner = authorizeOwnerDecision({
+    authenticatedUser: { id: 'owner-42', role: 'admin' },
     sessionValid: true,
     ownerBinding: binding,
     decision: { decisionId: 'd1', action: 'STOP' },
   });
   assert.equal(owner.ok, true);
   const stale = authorizeOwnerDecision({
-    authenticatedUser: { id: 'owner-42', role: 'Admin' },
+    authenticatedUser: { id: 'owner-42', role: 'admin' },
     sessionValid: false,
     ownerBinding: binding,
     decision: { decisionId: 'd1', action: 'STOP' },

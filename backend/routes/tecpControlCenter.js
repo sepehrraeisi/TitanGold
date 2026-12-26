@@ -67,7 +67,7 @@ function requireOwnerManagement(req, res, next) {
   const decision = authorizeOwnerDecision({
     authenticatedUser: req.user,
     sessionValid: true,
-    requiredRole: 'Admin',
+    requiredRole: 'admin',
     ownerBinding: binding,
     decision: {
       decisionId: req.body?.decisionId || `cc-${Date.now()}`,
@@ -97,7 +97,7 @@ function requireOwnerSession(req, res, next) {
   const decision = authorizeOwnerDecision({
     authenticatedUser: req.user,
     sessionValid: true,
-    requiredRole: 'Admin',
+    requiredRole: 'admin',
     ownerBinding: binding,
     decision: {
       decisionId: 'session-owner',
@@ -158,7 +158,7 @@ router.get('/observation', async (req, res) => {
       configured: true,
       projection: observed.projection,
       managementAvailable: resolveOwnerIdentityBinding(process.env).ok === true,
-      liveBridgeEstablished: false,
+      liveBridgeEstablished: observed.liveBridgeEstablished === true,
       runtimeAvailable: observed.runtimeAvailable === true,
     });
   } catch (err) {
@@ -261,18 +261,13 @@ router.post('/manage/priority', requireOwnerManagement, async (req, res) => {
     return res.status(503).json({ ok: false, code: configured.code });
   }
   try {
-    const { createTaskManager } = await import('../../tecp-task-manager/src/taskManager.js');
-    const manager = await createTaskManager({ dataDir: configured.dataDir });
-    try {
-      const updated = await manager.setPriority({
-        taskId: req.body?.taskId,
-        priority: Number(req.body?.priority),
-        actorId: 'owner-s5',
-      });
-      return res.status(updated.ok ? 200 : 400).json(updated);
-    } finally {
-      await manager.close();
-    }
+    const updated = await orchestratorFor(configured.dataDir).setTaskPriority({
+      taskId: req.body?.taskId,
+      priority: Number(req.body?.priority),
+      ownerDecision: req.ownerDecision,
+      sessionToken: req.token,
+    });
+    return res.status(updated.ok ? 200 : 400).json(updated);
   } catch (err) {
     return res.status(503).json({ ok: false, code: err.code || 'MANAGEMENT_UNAVAILABLE' });
   }
@@ -305,6 +300,7 @@ router.post('/manage/correlate', requireOwnerManagement, async (req, res) => {
     const correlated = await orchestratorFor(configured.dataDir).correlateExternalIssues({
       taskId: req.body?.taskId,
       ownerDecision: req.ownerDecision,
+      sessionToken: req.token,
     });
     return res.status(correlated.ok ? 200 : 400).json(correlated);
   } catch (err) {
@@ -324,6 +320,7 @@ router.post('/manage/dispatch', requireOwnerManagement, async (req, res) => {
       taskId: body.taskId,
       ownerDecision: req.ownerDecision,
       holdRunning: body.holdRunning === true,
+      sessionToken: req.token,
     });
     return res.status(dispatched.ok ? 200 : 400).json(dispatched);
   } catch (err) {
@@ -377,6 +374,8 @@ router.post('/manage/deliver', requireOwnerManagement, async (req, res) => {
       requestId: req.body?.requestId,
       taskId: req.body?.taskId,
       deliveryId: req.body?.deliveryId || null,
+      ownerDecision: req.ownerDecision,
+      sessionToken: req.token,
     });
     return res.status(delivered.ok ? 200 : 400).json(delivered);
   } catch (err) {
@@ -393,6 +392,7 @@ router.post('/manage/stop', requireOwnerManagement, async (req, res) => {
     const stopped = await orchestratorFor(configured.dataDir).controlledStop({
       taskId: req.body?.taskId,
       ownerDecision: req.ownerDecision,
+      sessionToken: req.token,
     });
     return res.status(stopped.ok ? 200 : 400).json(stopped);
   } catch (err) {

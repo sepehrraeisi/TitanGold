@@ -30,6 +30,8 @@ export const S5_NODE_BIN = '/usr/local/lib/tecp-s5/node/bin/node';
 export const S5_PREFLIGHT_MODE_PATH = '/var/lib/tecp-s5/authority/preflight-mode.json';
 export const S5_RULE01_PATH = '/home/ubuntu/worktrees/titangold-tecp-s5/.cursor/rules/titangold-core-engineering-rules.mdc';
 export const S5_RULE02_PATH = '/home/ubuntu/worktrees/titangold-tecp-s5/.cursor/rules/titangold-current-active-work.mdc';
+export const S5_CONTROL_CENTER_ENDPOINT_PATH = '/etc/titangold-s5/control-center-endpoint';
+export const S5_SESSION_INSTRUCTION_DIR = '/var/lib/tecp-s5-control/session-instructions';
 
 export const S5_SLOT_BINDINGS = Object.freeze([
   Object.freeze({ slot: 1, principalId: 'tecp-s5-1', sessionId: 's5-session-1', worktreePath: '/home/ubuntu/worktrees/titangold-tecp-s5-w1' }),
@@ -134,6 +136,8 @@ function liveBasePaths() {
     sessionTrustKid: path.join(S5_SESSION_META_DIR, 'kid.txt'),
     nodeBin: S5_NODE_BIN,
     preflightModePath: S5_PREFLIGHT_MODE_PATH,
+    controlCenterEndpointPath: S5_CONTROL_CENTER_ENDPOINT_PATH,
+    sessionInstructionDir: S5_SESSION_INSTRUCTION_DIR,
     slots: S5_SLOT_BINDINGS,
   };
 }
@@ -164,6 +168,9 @@ function applyRootPreflightOverlay(base) {
       consumedLog: overlay.consumedLog || base.consumedLog,
       revokedLog: overlay.revokedLog || base.revokedLog,
       frozenManifestPath: overlay.frozenManifestPath || base.frozenManifestPath,
+      sessionInstructionDir: overlay.sessionInstructionDir || base.sessionInstructionDir,
+      controlCenterEndpointPath: overlay.controlCenterEndpointPath || base.controlCenterEndpointPath,
+      nodeBin: overlay.nodeBin || base.nodeBin,
       decisionsLog: overlay.decisionsLog || base.decisionsLog,
       heartbeatDir: overlay.heartbeatDir || base.heartbeatDir,
       slots: Array.isArray(overlay.slots) && overlay.slots.length === 5 ? overlay.slots : base.slots,
@@ -221,6 +228,8 @@ export function s5RuntimePaths() {
     sessionTrustKid: path.join(root, 'session-meta', 'kid.txt'),
     nodeBin: process.env.TECP_S5_NODE || process.execPath,
     preflightModePath: path.join(root, 'authority', 'preflight-mode.json'),
+    controlCenterEndpointPath: path.join(root, 'control', 'control-center-endpoint'),
+    sessionInstructionDir: path.join(root, 'control', 'session-instructions'),
     slots,
   });
 }

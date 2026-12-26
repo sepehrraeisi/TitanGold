@@ -100,10 +100,14 @@ async function main() {
     return;
   }
   if (command === 'run-session') {
+    if (flags.prompt) {
+      process.stdout.write(`${JSON.stringify({ ok: false, code: 'CALLER_PROMPT_SUBSTITUTION_FORBIDDEN' })}\n`);
+      process.exitCode = 2;
+      return;
+    }
     const result = await runPreparedSession({
       slot: Number(flags.slot),
       taskId: flags['task-id'],
-      prompt: flags.prompt || null,
       allowOperationalLaunch: flags['operational'] === true || flags.operational === 'true',
     });
     process.stdout.write(`${JSON.stringify(result)}\n`);

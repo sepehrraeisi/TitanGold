@@ -48,7 +48,13 @@ if [[ -z "$PROVISIONING_GROUP_NAME" ]]; then
   echo "S5_INSTALL_PROVISIONING_GROUP_MISSING" >&2
   exit 2
 fi
-install -d -o root -g "$PROVISIONING_GROUP_NAME" -m 0770 /var/lib/tecp-s5/task-manager
+install -d -o root -g root -m 0700 /var/lib/tecp-s5/task-manager
+install -d -o root -g root -m 0700 /var/lib/tecp-s5-control/session-instructions
+install -o root -g root -m 0600 /dev/null /var/lib/tecp-s5-control/consumed.jti.log
+install -o root -g root -m 0600 /dev/null /var/lib/tecp-s5-control/revoked.jti.log
+printf '%s\n' 'http://127.0.0.1:5001/api/v1/tecp/session/owner' > /etc/titangold-s5/control-center-endpoint
+chown root:root /etc/titangold-s5/control-center-endpoint
+chmod 0644 /etc/titangold-s5/control-center-endpoint
 install -d -o root -g root -m 0700 /var/lib/tecp-s5/authority
 install -d -o root -g root -m 0700 /var/lib/tecp-s5/heartbeats
 install -d -o root -g root -m 0700 /var/lib/tecp-s5/containment

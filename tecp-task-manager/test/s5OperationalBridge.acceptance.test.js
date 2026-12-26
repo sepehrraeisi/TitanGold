@@ -42,7 +42,7 @@ async function startOwnerSessionVerifier() {
     res.end(JSON.stringify({
       ok: true,
       ownerUserId: 'owner-42',
-      role: 'Admin',
+      role: 'admin',
       sessionValid: true,
       authorityClass: 'AUTHENTICATED_OWNER_DECISION',
     }));
@@ -55,6 +55,29 @@ async function startOwnerSessionVerifier() {
     url,
     close: () => server.close(),
   };
+}
+
+async function writeE2eInstruction(fixture, taskId = 'tecp-s5-e2e-001') {
+  const { buildSessionInstruction, writeSessionInstruction, readSessionInstructionFile, verifySessionInstruction } = await import('../../tecp-s5-runtime/src/sessionInstruction.js');
+  const existing = readSessionInstructionFile(taskId);
+  if (existing.ok) {
+    const verified = verifySessionInstruction(existing.instruction, { taskId });
+    if (!verified.ok) throw new Error(verified.code);
+    return;
+  }
+  const built = buildSessionInstruction({
+    taskId,
+    goal: 'Write independent marker s5-ops/e2e-001.txt',
+    repository: 'sepehrraeisi/TitanGold',
+    baseSha: fixture.baseline,
+    fileAllowlist: ['s5-ops/e2e-001.txt'],
+    expectedResult: { kind: 'NON_EMPTY_FILE_MUTATION', path: 's5-ops/e2e-001.txt' },
+    mailboxBodySha256: 'a'.repeat(64),
+    grantJti: 's5-jti-test-001',
+  });
+  if (!built.ok) throw new Error(built.code);
+  const written = writeSessionInstruction(built.instruction);
+  if (!written.ok) throw new Error(written.code);
 }
 
 async function writePendingTask(fixture, taskId) {
@@ -224,6 +247,7 @@ test('product defaults reach GitHub, Linear, mailbox, and launcher boundaries', 
     goal: 'Write independent marker s5-ops/e2e-001.txt',
     baseSha: fixture.baseline,
     fileAllowlist: ['s5-ops/e2e-001.txt'],
+      expectedResult: { kind: 'NON_EMPTY_FILE_MUTATION', path: 's5-ops/e2e-001.txt' },
     repository: 'sepehrraeisi/TitanGold',
     ownerActorId: 'owner-s5',
   };
@@ -302,7 +326,7 @@ test('product defaults reach GitHub, Linear, mailbox, and launcher boundaries', 
       taskId: 'tecp-s5-e2e-001',
       ownerDecision: { ok: true, decisionId: 'd-live', action: 'CORRELATE' },
     });
-    assert.equal(correlated.ok, true, `${correlated.code} ${JSON.stringify(correlated.github)} ${JSON.stringify(correlated.linear)}`);
+    assert.equal(correlated.ok, true, correlated.code);
     assert.equal(correlated.task.githubCorrelation.externalId, '9001');
     assert.equal(correlated.github.code, 'BOUND_ORIGINATING_ISSUE');
 
@@ -343,6 +367,7 @@ test('product defaults reach GitHub, Linear, mailbox, and launcher boundaries', 
         mailboxRequestId: 'gh-11',
         githubIssueId: '9001',
         githubIssueNumber: 11,
+        sessionToken: ISOLATED_OWNER_SESSION_TOKEN,
         result: { summary: 'sanitized isolated result' },
         requestId: 'deliver-pending',
       },
@@ -362,6 +387,7 @@ test('product defaults reach GitHub, Linear, mailbox, and launcher boundaries', 
         mailboxRequestId: 'gh-11',
         githubIssueId: '9001',
         githubIssueNumber: 11,
+        sessionToken: ISOLATED_OWNER_SESSION_TOKEN,
         result: { summary: 'sanitized isolated result' },
         requestId: 'deliver-forged-status',
       },
@@ -378,6 +404,7 @@ test('product defaults reach GitHub, Linear, mailbox, and launcher boundaries', 
         mailboxRequestId: 'gh-11',
         githubIssueId: '9001',
         githubIssueNumber: 11,
+        sessionToken: ISOLATED_OWNER_SESSION_TOKEN,
         result: { summary: 'sanitized isolated result' },
         requestId: 'deliver-1',
       },
@@ -502,6 +529,7 @@ test('root bridge fail-closes mismatched Owner decision, Linear target, stale ba
     goal: 'Write independent marker s5-ops/e2e-001.txt',
     baseSha: fixture.baseline,
     fileAllowlist: ['s5-ops/e2e-001.txt'],
+      expectedResult: { kind: 'NON_EMPTY_FILE_MUTATION', path: 's5-ops/e2e-001.txt' },
     repository: 'sepehrraeisi/TitanGold',
     ownerActorId: 'owner-s5',
   };
@@ -522,22 +550,9 @@ test('root bridge fail-closes mismatched Owner decision, Linear target, stale ba
     created_at: '2026-12-26T00:00:00Z',
     updated_at: '2026-12-26T00:00:00Z',
   };
-  const failCloseMock = await new Promise((resolve) => {
-    const server = createServer(async (req, res) => {
-      if (String(req.url || '').startsWith('/repos/sepehrraeisi/TitanGold/issues') && req.method === 'GET') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        if (/\/issues\/\d+(?:\?|$)/.test(String(req.url))) {
-          res.end(JSON.stringify(failCloseIssue));
-          return;
-        }
-        res.end(JSON.stringify([failCloseIssue]));
-        return;
-      }
-      res.writeHead(404);
-      res.end('{}');
-    });
-    server.listen(0, '127.0.0.1', () => resolve(server));
-  });
+  const failCloseMockState = await startMockApis();
+  failCloseMockState.issues.push(failCloseIssue);
+  const failCloseMock = failCloseMockState.server;
   process.env.TECP_S5_ISOLATED_TEST = '1';
   process.env.TECP_S5_TEST_ROOT = fixture.root;
   process.env.TECP_S5_TEST_BASELINE_SHA = fixture.baseline;
@@ -572,7 +587,7 @@ test('root bridge fail-closes mismatched Owner decision, Linear target, stale ba
   const uid = process.getuid();
   const mismatch = await handleBridgeRequest({
     peer: { uid },
-    request: { op: 'DISPATCH_LAUNCH', taskId: spec.taskId, ownerDecisionId: 'WRONG-DECISION', requestId: 'neg-mismatch' },
+    request: { op: 'DISPATCH_LAUNCH', taskId: spec.taskId, ownerDecisionId: 'WRONG-DECISION', sessionToken: ISOLATED_OWNER_SESSION_TOKEN, requestId: 'neg-mismatch' },
   });
   assert.equal(mismatch.code, 'OWNER_DECISION_MISMATCH');
   await fsp.writeFile(path.join(fixture.root, 'control', 'authorization-decisions.jsonl'), `${JSON.stringify({
@@ -586,7 +601,7 @@ test('root bridge fail-closes mismatched Owner decision, Linear target, stale ba
   await fsp.chmod(path.join(fixture.root, 'control', 'authorization-decisions.jsonl'), 0o600);
   const rejectedLog = await handleBridgeRequest({
     peer: { uid },
-    request: { op: 'CORRELATE', taskId: spec.taskId, ownerDecisionId: 'd-live', requestId: 'neg-reject-log' },
+    request: { op: 'CORRELATE', taskId: spec.taskId, ownerDecisionId: 'd-live', sessionToken: ISOLATED_OWNER_SESSION_TOKEN, requestId: 'neg-reject-log' },
   });
   assert.equal(rejectedLog.code, 'OWNER_DECISION_REJECTED');
   await fsp.writeFile(path.join(fixture.root, 'control', 'authorization-decisions.jsonl'), `${JSON.stringify({
@@ -625,12 +640,12 @@ test('root bridge fail-closes mismatched Owner decision, Linear target, stale ba
   assert.equal(wrongTeam.code, 'LINEAR_TEAM_PROJECT_BINDING_MISMATCH');
   const replayFirst = await handleBridgeRequest({
     peer: { uid },
-    request: { op: 'CORRELATE', taskId: spec.taskId, ownerDecisionId: 'd-live', requestId: 'replay-1' },
+    request: { op: 'CORRELATE', taskId: spec.taskId, ownerDecisionId: 'd-live', sessionToken: ISOLATED_OWNER_SESSION_TOKEN, requestId: 'replay-1' },
   });
   assert.equal(replayFirst.ok, true, replayFirst.code);
   const replaySecond = await handleBridgeRequest({
     peer: { uid },
-    request: { op: 'CORRELATE', taskId: spec.taskId, ownerDecisionId: 'd-live', requestId: 'replay-1' },
+    request: { op: 'CORRELATE', taskId: spec.taskId, ownerDecisionId: 'd-live', sessionToken: ISOLATED_OWNER_SESSION_TOKEN, requestId: 'replay-1' },
   });
   assert.equal(replaySecond.code, 'BRIDGE_REPLAY_REJECTED');
   writeInstallationBaseline({
@@ -655,7 +670,7 @@ test('root bridge fail-closes mismatched Owner decision, Linear target, stale ba
   })}\n`);
   const badGrant = await handleBridgeRequest({
     peer: { uid },
-    request: { op: 'DISPATCH_LAUNCH', taskId: spec.taskId, ownerDecisionId: 'd-live', requestId: 'neg-grant' },
+    request: { op: 'DISPATCH_LAUNCH', taskId: spec.taskId, ownerDecisionId: 'd-live', sessionToken: ISOLATED_OWNER_SESSION_TOKEN, requestId: 'neg-grant' },
   });
   assert.equal(badGrant.ok, false);
   const forgedIngest = await orch.ingestMailboxRequest({
@@ -679,6 +694,7 @@ test('launcher rejects arbitrary slot and task schemas and duplicate launches', 
   });
   freezeAndSign(fixture, [{ taskId: 'tecp-s5-e2e-001', fileAllowlist: [logical('s5-ops/e2e-001.txt')] }]);
   await writePendingTask(fixture, 'tecp-s5-e2e-001');
+  await writeE2eInstruction(fixture);
   const bad = buildLaunchArgv({ slot: 9, taskId: 'tecp-s5-e2e-001' });
   assert.equal(bad.code, 'SLOT_SCHEMA_INVALID');
   const launched = [];
@@ -721,6 +737,7 @@ test('acceptance findings R01-R06 fail closed under adversarial fixtures', async
     goal: 'Write independent marker s5-ops/e2e-001.txt',
     baseSha: fixture.baseline,
     fileAllowlist: ['s5-ops/e2e-001.txt'],
+      expectedResult: { kind: 'NON_EMPTY_FILE_MUTATION', path: 's5-ops/e2e-001.txt' },
     repository: 'sepehrraeisi/TitanGold',
     ownerActorId: 'owner-s5',
   };
@@ -928,6 +945,7 @@ test('acceptance findings R01-R06 fail closed under adversarial fixtures', async
         op: 'CORRELATE',
         taskId: spec.taskId,
         ownerDecisionId: 'forged-decision',
+        sessionToken: ISOLATED_OWNER_SESSION_TOKEN,
         requestId: 'adv-forged',
       },
     });
@@ -959,6 +977,7 @@ test('acceptance findings R01-R06 fail closed under adversarial fixtures', async
         op: 'DISPATCH_LAUNCH',
         taskId: spec.taskId,
         ownerDecisionId: 'forged-decision',
+        sessionToken: ISOLATED_OWNER_SESSION_TOKEN,
         requestId: 'adv-forged-dispatch',
       },
     });
@@ -982,6 +1001,7 @@ test('acceptance findings R01-R06 fail closed under adversarial fixtures', async
         op: 'CORRELATE',
         taskId: spec.taskId,
         ownerDecisionId: 'd-live',
+        sessionToken: ISOLATED_OWNER_SESSION_TOKEN,
         requestId: 'adv-forged-log-no-root',
       },
     });
@@ -1000,6 +1020,7 @@ test('acceptance findings R01-R06 fail closed under adversarial fixtures', async
         op: 'CORRELATE',
         taskId: spec.taskId,
         ownerDecisionId: 'd-live',
+        sessionToken: ISOLATED_OWNER_SESSION_TOKEN,
         requestId: 'adv-caller-log',
       },
     });
@@ -1021,6 +1042,7 @@ test('acceptance findings R01-R06 fail closed under adversarial fixtures', async
         op: 'CORRELATE',
         taskId: spec.taskId,
         ownerDecisionId: 'd-live',
+        sessionToken: ISOLATED_OWNER_SESSION_TOKEN,
         requestId: 'adv-edited-body',
       },
     });
@@ -1172,6 +1194,7 @@ test('acceptance findings R01-R06 fail closed under adversarial fixtures', async
         ownerDecisionId: 'd-live',
         githubIssueId: '9001',
         githubIssueNumber: 99,
+        sessionToken: ISOLATED_OWNER_SESSION_TOKEN,
         result: { summary: 'nope' },
         requestId: 'adv-number',
       },
@@ -1189,6 +1212,7 @@ test('acceptance findings R01-R06 fail closed under adversarial fixtures', async
         ownerDecisionId: 'd-live',
         githubIssueId: '9001',
         githubIssueNumber: 11,
+        sessionToken: ISOLATED_OWNER_SESSION_TOKEN,
         result: { summary: 'nope' },
         requestId: 'adv-forged-accept',
       },
@@ -1205,6 +1229,7 @@ test('acceptance findings R01-R06 fail closed under adversarial fixtures', async
         ownerDecisionId: 'd-live',
         githubIssueId: '9001',
         githubIssueNumber: 11,
+        sessionToken: ISOLATED_OWNER_SESSION_TOKEN,
         result: { summary: 'failed' },
         requestId: 'adv-failed-deliver',
       },
@@ -1270,6 +1295,7 @@ test('acceptance findings R01-R06 fail closed under adversarial fixtures', async
         ownerDecisionId: 'd-live',
         githubIssueId: '9001',
         githubIssueNumber: 11,
+        sessionToken: ISOLATED_OWNER_SESSION_TOKEN,
         result: { summary: 'token ghp_abcdefghijklmnopqrstuvwxyz1234' },
         requestId: 'adv-secret',
       },
@@ -1288,6 +1314,7 @@ test('acceptance findings R01-R06 fail closed under adversarial fixtures', async
     const forgedIntentLaunch = await launchAuthorizedSlotSession({ taskId: spec.taskId });
     assert.equal(forgedIntentLaunch.code, 'DISPATCH_AUTHORIZATION_REQUIRED');
     await writeRootDispatchAuthorization(fixture, spec.taskId);
+    await writeE2eInstruction(fixture, spec.taskId);
     const [launchA, launchB] = await Promise.all([
       launchAuthorizedSlotSession({
         taskId: spec.taskId,
