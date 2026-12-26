@@ -59,6 +59,19 @@ node src/cli.js recover --task-id docs-refresh-1 --reason MANUAL
 
 Add `--json` for machine-readable output.
 
+## S5 connected product commands
+
+Mailbox receipt is not execution authority. Same-UID CLI identity is not authenticated Owner identity.
+
+```bash
+node src/cli.js mailbox-submit --request-id req-1 --author sepehrraeisi --body '{"taskId":"s5-1","goal":"...","baseSha":"<40 hex>","fileAllowlist":["s5-ops/e2e-001.txt"]}'
+node src/cli.js correlate --task-id s5-1
+node src/cli.js observe
+node src/cli.js deliver-result --request-id req-1 --task-id s5-1
+```
+
+Owner authorize, dispatch, accept, reject, and controlled stop require the authenticated Control Center boundary.
+
 ## Evidence verification
 
 `verify` queries authoritative GitHub metadata via allowlisted `gh` (or an injected reader in tests):
@@ -94,6 +107,10 @@ npm test
 ```
 
 Automated tests use disposable temp directories and inert GitHub fixtures. They do **not** claim a real GitHub-backed engineering acceptance has completed.
+
+## S5 integrated offline extensions
+
+S5 adds durable queue priorities, dependency-aware `next`, an outbound mutation journal, offline GitHub/Linear adapters, a candidate ChatGPT GitHub mailbox, Owner-decision checks, and truthful ops projection. Live GitHub/Linear writes remain forbidden. The public mailbox is transport only and is not an established ChatGPT–TECP bridge. Same-UID CLI acknowledgement is not authenticated Owner identity.
 
 ## Package layout
 

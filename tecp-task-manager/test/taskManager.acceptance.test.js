@@ -1640,3 +1640,67 @@ test('reconciliation denies missing historical evidence', async () => {
     await fsp.rm(dir, { recursive: true, force: true });
   }
 });
+
+test('S5 next prefers higher priority among ready pending tasks', async () => {
+  const dir = await fsp.mkdtemp(path.join(await import('node:os').then((m) => m.tmpdir()), 'tm-s5-'));
+  const manager = await createTaskManager({ dataDir: dir });
+  try {
+    const low = await manager.create({
+      taskId: 'low-priority',
+      ownerActorId: 'owner-1',
+      goal: 'low',
+      repository: 'sepehrraeisi/TitanGold',
+      baseSha: BASE,
+      fileAllowlist: ['docs/low.md'],
+      priority: 1,
+    });
+    const high = await manager.create({
+      taskId: 'high-priority',
+      ownerActorId: 'owner-1',
+      goal: 'high',
+      repository: 'sepehrraeisi/TitanGold',
+      baseSha: BASE,
+      fileAllowlist: ['docs/high.md'],
+      priority: 8,
+    });
+    assert.equal(low.ok, true);
+    assert.equal(high.ok, true);
+    const next = await manager.next();
+    assert.equal(next.ok, true);
+    assert.equal(next.task.taskId, 'high-priority');
+  } finally {
+    await manager.close();
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('S5 dependency blocks next until predecessor completes', async () => {
+  const dir = await fsp.mkdtemp(path.join(await import('node:os').then((m) => m.tmpdir()), 'tm-s5d-'));
+  const manager = await createTaskManager({ dataDir: dir });
+  try {
+    await manager.create({
+      taskId: 'pred',
+      ownerActorId: 'owner-1',
+      goal: 'pred',
+      repository: 'sepehrraeisi/TitanGold',
+      baseSha: BASE,
+      fileAllowlist: ['docs/pred.md'],
+    });
+    await manager.create({
+      taskId: 'succ',
+      ownerActorId: 'owner-1',
+      goal: 'succ',
+      repository: 'sepehrraeisi/TitanGold',
+      baseSha: BASE,
+      fileAllowlist: ['docs/succ.md'],
+      dependsOnTaskIds: ['pred'],
+      priority: 9,
+    });
+    const next = await manager.next();
+    assert.equal(next.ok, true);
+    assert.equal(next.task.taskId, 'pred');
+  } finally {
+    await manager.close();
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});

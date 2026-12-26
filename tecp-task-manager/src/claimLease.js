@@ -97,6 +97,29 @@ export function validateWorkflowLease(lease, expectation = {}) {
   return { ok: true, code: 'OK', expired: false };
 }
 
+export function renewWorkflowLease(lease, { nowMs, ttlMs, maxExpiresAtMs } = {}) {
+  const ts = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const check = validateWorkflowLease(lease, { nowMs: ts });
+  if (!check.ok) return { ok: false, code: check.code, lease: null };
+  const ttl = Number.isFinite(ttlMs) ? ttlMs : DEFAULT_RUNNING_TTL_MS;
+  let nextExp = ts + ttl;
+  if (Number.isFinite(maxExpiresAtMs)) {
+    nextExp = Math.min(nextExp, maxExpiresAtMs);
+  }
+  if (nextExp <= ts) {
+    return { ok: false, code: 'LEASE_EXPIRED', lease: null };
+  }
+  return {
+    ok: true,
+    code: 'OK',
+    lease: Object.freeze({
+      ...lease,
+      expiresAtMs: nextExp,
+      heartbeatAtMs: ts,
+    }),
+  };
+}
+
 export function releaseWorkflowLease(lease) {
   const released = releaseLease({
     leaseKey: lease.leaseKey,

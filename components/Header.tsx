@@ -735,6 +735,7 @@ const Header: React.FC<HeaderProps> = ({ activeView, onNavigate, onLogout }) => 
         { text: t('ai'), view: 'ai' },
         { text: t('gold'), view: 'gold' },
         { text: t('settings'), view: 'settings' },
+        { text: t('tecp'), view: 'tecp' },
     ];
 
     // Fetch real status data from API

@@ -8,8 +8,9 @@
 
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createTaskManager, TASK_STATUSES, GOVERNANCE_REVISION } from './taskManager.js';
+import { createTaskManager, createS5ProductOrchestrator, TASK_STATUSES, GOVERNANCE_REVISION } from './taskManager.js';
 import { CURSOR_TRANSPORT } from './instructionPacket.js';
+import { rejectSameUidCliAsOwnerIdentity } from './ownerDecision.js';
 
 function printHelp() {
   const text = `
@@ -37,9 +38,21 @@ Commands:
            --implementation-merge-sha SHA --owner-ack TEXT
   accept   --task-id ID --actor ACTOR [--note TEXT]
   reject   --task-id ID --actor ACTOR [--reason TEXT]
+  complete-local --task-id ID --actor ACTOR --session-id ID --fencing-token TOKEN --evidence-json PATH
   status   [--task-id ID]
   recover  --task-id ID [--actor ACTOR] [--reason TEXT]
   next
+  priority --task-id ID --priority N [--actor ACTOR]
+  ops
+  mailbox-submit --request-id ID --author NAME --body JSON
+  correlate --task-id ID
+  observe
+  authorize-execution --request-id ID --task-id ID
+  dispatch --task-id ID [--hold-running]
+  deliver-result --request-id ID --task-id ID
+  owner-accept --task-id ID
+  owner-reject --task-id ID [--reason TEXT]
+  controlled-stop --task-id ID
 
 Reconciliation notes:
   - Preserves historical FAILED verification; never rewrites FAIL to PASS.
@@ -151,6 +164,50 @@ async function main(argv = process.argv.slice(2)) {
     return;
   }
 
+  const s5Commands = new Set([
+    'mailbox-submit',
+    'correlate',
+    'observe',
+    'authorize-execution',
+    'dispatch',
+    'deliver-result',
+    'owner-accept',
+    'owner-reject',
+    'controlled-stop',
+  ]);
+  if (s5Commands.has(command)) {
+    const orchestrator = createS5ProductOrchestrator({ dataDir });
+    let out;
+    if (command === 'mailbox-submit') {
+      out = await orchestrator.ingestMailboxRequest({
+        requestId: parsed.flags['request-id'],
+        author: parsed.flags.author,
+        body: parsed.flags.body,
+        confidentialityClass: parsed.flags.confidentiality || 'PUBLIC_NON_SENSITIVE',
+      });
+    } else if (command === 'correlate') {
+      out = await orchestrator.correlateExternalIssues({ taskId: parsed.flags['task-id'] });
+    } else if (command === 'observe') {
+      out = await orchestrator.observe();
+    } else if (command === 'deliver-result') {
+      out = await orchestrator.deliverMailboxResult({
+        requestId: parsed.flags['request-id'],
+        taskId: parsed.flags['task-id'],
+      });
+    } else {
+      out = rejectSameUidCliAsOwnerIdentity();
+    }
+    emit(
+      out && out.ok
+        ? `${command} ok code=${out.code || 'OK'}`
+        : `${command} failed`,
+      out,
+      parsed.flags.json,
+    );
+    if (!out || out.ok === false) process.exitCode = 1;
+    return;
+  }
+
   let manager;
   try {
     manager = await createTaskManager({ dataDir });
@@ -177,6 +234,8 @@ async function main(argv = process.argv.slice(2)) {
           fileAllowlist: parsed.multi.allow,
           dependsOnTaskIds: parsed.multi.depends,
           branchName: parsed.flags.branch || null,
+          priority: parsed.flags.priority ? Number(parsed.flags.priority) : 0,
+          confidentialityClass: parsed.flags.confidentiality || 'PUBLIC_NON_SENSITIVE',
         });
         emit(
           out.ok
@@ -307,6 +366,30 @@ async function main(argv = process.argv.slice(2)) {
         );
         break;
       }
+      case 'complete-local': {
+        const evidencePath = parsed.flags['evidence-json'];
+        let localEvidence = null;
+        if (evidencePath) {
+          const fs = await import('node:fs');
+          localEvidence = JSON.parse(fs.readFileSync(evidencePath, 'utf8'));
+        }
+        out = await manager.completeLocalUnpublished({
+          taskId: parsed.flags['task-id'],
+          actorId: parsed.flags.actor,
+          sessionId: parsed.flags['session-id'],
+          fencingToken: parsed.flags['fencing-token'],
+          leaseKey: parsed.flags['fencing-token'],
+          localEvidence,
+        });
+        emit(
+          out.ok
+            ? `LOCAL_UNPUBLISHED_VERIFIED ${out.task.taskId} (not Owner accepted; not remotely published)`
+            : 'COMPLETE_LOCAL failed',
+          out,
+          parsed.flags.json,
+        );
+        break;
+      }
       case 'reject': {
         out = await manager.reject({
           taskId: parsed.flags['task-id'],
@@ -370,6 +453,24 @@ async function main(argv = process.argv.slice(2)) {
           out,
           parsed.flags.json,
         );
+        break;
+      }
+      case 'priority': {
+        out = await manager.setPriority({
+          taskId: parsed.flags['task-id'],
+          priority: Number(parsed.flags.priority),
+          actorId: parsed.flags.actor || parsed.flags.owner,
+        });
+        emit(out.ok ? `PRIORITY ${out.task.taskId}=${out.task.priority}` : 'PRIORITY failed', out, parsed.flags.json);
+        break;
+      }
+      case 'ops': {
+        const { projectOpsState } = await import('./opsProjection.js');
+        const listed = await manager.status({});
+        out = listed.ok
+          ? { ok: true, code: 'OK', projection: projectOpsState({ tasks: listed.tasks }) }
+          : listed;
+        emit(out.ok ? 'OPS projection' : 'OPS failed', out, parsed.flags.json);
         break;
       }
       default:

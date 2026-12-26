@@ -16,7 +16,8 @@ export type ViewKey =
   | 'gold'
   | 'settings'
   | 'profile'
-  | 'wallet';
+  | 'wallet'
+  | 'tecp';
 
 export type ArbitrageAgentSection =
   | 'overview'

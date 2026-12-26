@@ -1,0 +1,362 @@
+/**
+ * Owner Control Center routes.
+ * Observation is read-only. Management requires authenticated session,
+ * role authorization, session validity, and immutable Owner identity binding.
+ * No arbitrary command execution, unrestricted filesystem access, runtime
+ * credentials, or direct privileged store mutation.
+ */
+
+import express from 'express';
+import path from 'node:path';
+import { authenticate } from '../middleware/auth.js';
+import { query } from '../database/db.js';
+import { createS5ProductOrchestrator } from '../../tecp-task-manager/src/taskManager.js';
+import { projectOpsState, projectRuntimeSlotState } from '../../tecp-task-manager/src/opsProjection.js';
+import {
+  authorizeOwnerDecision,
+  resolveOwnerIdentityBinding,
+} from '../../tecp-task-manager/src/ownerDecision.js';
+
+const router = express.Router();
+
+const FORBIDDEN_DATA_PREFIXES = Object.freeze([
+  '/var/lib/tecp-s4',
+  '/var/lib/tecp-s4-control',
+  '/etc/titangold-s4',
+  '/home/ubuntu/webapp/TitanGold',
+]);
+
+function configuredDataDir() {
+  const raw = process.env.TECP_S5_TASK_MANAGER_DATA_DIR || process.env.TECP_TASK_MANAGER_DATA_DIR || '';
+  if (!raw || !path.isAbsolute(raw) || raw.includes('\0') || raw.split(path.sep).includes('..')) {
+    return { ok: false, code: 'TECP_DATA_DIR_UNCONFIGURED' };
+  }
+  const resolved = path.resolve(raw);
+  for (const prefix of FORBIDDEN_DATA_PREFIXES) {
+    if (resolved === prefix || resolved.startsWith(`${prefix}/`)) {
+      return { ok: false, code: 'TECP_DATA_DIR_FORBIDDEN' };
+    }
+  }
+  return { ok: true, dataDir: resolved };
+}
+
+async function requireValidSession(req, res, next) {
+  try {
+    const token = req.token;
+    if (!token) {
+      return res.status(401).json({ error: 'No token provided', code: 'UNAUTHENTICATED' });
+    }
+    const sessionResult = await query(
+      'SELECT token FROM user_sessions WHERE token = $1 AND expires_at > NOW() LIMIT 1',
+      [token],
+    );
+    if (!sessionResult.rows.length) {
+      return res.status(401).json({ error: 'Session invalid', code: 'SESSION_INVALID' });
+    }
+    return next();
+  } catch {
+    return res.status(503).json({
+      error: 'Identity verification temporarily unavailable',
+      code: 'AUTH_DB_UNAVAILABLE',
+    });
+  }
+}
+
+function requireOwnerManagement(req, res, next) {
+  const binding = resolveOwnerIdentityBinding(process.env);
+  const decision = authorizeOwnerDecision({
+    authenticatedUser: req.user,
+    sessionValid: true,
+    requiredRole: 'Admin',
+    ownerBinding: binding,
+    decision: {
+      decisionId: req.body?.decisionId || `cc-${Date.now()}`,
+      action: req.body?.action || req.path,
+    },
+  });
+  if (!decision.ok) {
+    const status = decision.code === 'OWNER_IDENTITY_UNRESOLVED' ? 503 : 403;
+    return res.status(status).json({ error: decision.code, code: decision.code });
+  }
+  req.ownerDecision = decision;
+  return next();
+}
+
+function fiveUnavailableSlots() {
+  return [1, 2, 3, 4, 5].map((slot) => projectRuntimeSlotState({
+    slot,
+    principalId: `tecp-s5-${slot}`,
+    sessionId: `s5-session-${slot}`,
+    task: null,
+    runtimeObserved: false,
+  }));
+}
+
+function orchestratorFor(dataDir) {
+  return createS5ProductOrchestrator({ dataDir, env: process.env });
+}
+
+function rejectForbiddenFields(body, res) {
+  if (body && (body.command || body.shell || body.path || body.file || body.credential)) {
+    res.status(400).json({ ok: false, code: 'ARBITRARY_EXECUTION_OR_PATH_FORBIDDEN' });
+    return true;
+  }
+  return false;
+}
+
+router.use(authenticate);
+router.use(requireValidSession);
+
+router.get('/observation', async (req, res) => {
+  const configured = configuredDataDir();
+  if (!configured.ok) {
+    return res.json({
+      ok: true,
+      configured: false,
+      code: configured.code,
+      projection: projectOpsState({ tasks: [], slots: fiveUnavailableSlots() }),
+      managementAvailable: false,
+      ownerIdentity: resolveOwnerIdentityBinding(process.env).code,
+      liveBridgeEstablished: false,
+      runtimeAvailable: false,
+    });
+  }
+  try {
+    const observed = await orchestratorFor(configured.dataDir).observe();
+    return res.json({
+      ok: true,
+      configured: true,
+      projection: observed.projection,
+      managementAvailable: resolveOwnerIdentityBinding(process.env).ok === true,
+      liveBridgeEstablished: false,
+      runtimeAvailable: observed.runtimeAvailable === true,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, code: err.code || 'OBSERVATION_FAILED' });
+  }
+});
+
+router.post('/mailbox/ingest', async (req, res) => {
+  const body = req.body || {};
+  if (rejectForbiddenFields(body, res)) return;
+  const configured = configuredDataDir();
+  if (!configured.ok) {
+    return res.status(503).json({ ok: false, code: configured.code });
+  }
+  try {
+    const ingested = await orchestratorFor(configured.dataDir).ingestMailboxRequest({
+      requestId: body.requestId,
+      author: body.author,
+      body: typeof body.body === 'string' ? body.body : JSON.stringify(body.taskSpec || body.body || {}),
+      confidentialityClass: body.confidentialityClass || 'PUBLIC_NON_SENSITIVE',
+      edited: body.edited === true,
+      commentAuthor: body.commentAuthor || null,
+    });
+    return res.status(ingested.ok ? 200 : 400).json({
+      ...ingested,
+      mailboxReceiptIsExecutionAuthority: false,
+    });
+  } catch (err) {
+    return res.status(503).json({ ok: false, code: err.code || 'MAILBOX_INGEST_UNAVAILABLE' });
+  }
+});
+
+router.post('/manage/tasks', requireOwnerManagement, async (req, res) => {
+  const body = req.body || {};
+  if (rejectForbiddenFields(body, res)) return;
+  const configured = configuredDataDir();
+  if (!configured.ok) {
+    return res.status(503).json({ ok: false, code: configured.code });
+  }
+  try {
+    const created = await orchestratorFor(configured.dataDir).ingestMailboxRequest({
+      requestId: body.requestId || `cc-${body.taskId}`,
+      author: body.author
+        || process.env.TECP_MAILBOX_DEFAULT_AUTHOR
+        || String(process.env.TECP_MAILBOX_ALLOWLISTED_AUTHORS || '').split(',')[0].trim(),
+      body: JSON.stringify({
+        taskId: body.taskId,
+        ownerActorId: body.ownerActorId || 'owner-s5',
+        repository: body.repository || 'sepehrraeisi/TitanGold',
+        baseSha: body.baseSha,
+        goal: body.goal,
+        fileAllowlist: body.fileAllowlist,
+        dependsOnTaskIds: body.dependsOnTaskIds || [],
+        priority: Number.isInteger(body.priority) ? body.priority : 0,
+        confidentialityClass: body.confidentialityClass || 'PUBLIC_NON_SENSITIVE',
+      }),
+      confidentialityClass: body.confidentialityClass || 'PUBLIC_NON_SENSITIVE',
+    });
+    return res.status(created.ok ? 200 : 400).json(created);
+  } catch (err) {
+    return res.status(503).json({ ok: false, code: err.code || 'MANAGEMENT_UNAVAILABLE' });
+  }
+});
+
+router.post('/manage/priority', requireOwnerManagement, async (req, res) => {
+  const configured = configuredDataDir();
+  if (!configured.ok) {
+    return res.status(503).json({ ok: false, code: configured.code });
+  }
+  try {
+    const { createTaskManager } = await import('../../tecp-task-manager/src/taskManager.js');
+    const manager = await createTaskManager({ dataDir: configured.dataDir });
+    try {
+      const updated = await manager.setPriority({
+        taskId: req.body?.taskId,
+        priority: Number(req.body?.priority),
+        actorId: 'owner-s5',
+      });
+      return res.status(updated.ok ? 200 : 400).json(updated);
+    } finally {
+      await manager.close();
+    }
+  } catch (err) {
+    return res.status(503).json({ ok: false, code: err.code || 'MANAGEMENT_UNAVAILABLE' });
+  }
+});
+
+router.post('/manage/authorize', requireOwnerManagement, async (req, res) => {
+  const configured = configuredDataDir();
+  if (!configured.ok) {
+    return res.status(503).json({ ok: false, code: configured.code });
+  }
+  try {
+    const authorized = await orchestratorFor(configured.dataDir).authorizeOwnerExecution({
+      requestId: req.body?.requestId,
+      taskId: req.body?.taskId,
+      ownerDecision: req.ownerDecision,
+    });
+    return res.status(authorized.ok ? 200 : 400).json(authorized);
+  } catch (err) {
+    return res.status(503).json({ ok: false, code: err.code || 'MANAGEMENT_UNAVAILABLE' });
+  }
+});
+
+router.post('/manage/correlate', requireOwnerManagement, async (req, res) => {
+  const configured = configuredDataDir();
+  if (!configured.ok) {
+    return res.status(503).json({ ok: false, code: configured.code });
+  }
+  try {
+    const correlated = await orchestratorFor(configured.dataDir).correlateExternalIssues({
+      taskId: req.body?.taskId,
+    });
+    return res.status(correlated.ok ? 200 : 400).json(correlated);
+  } catch (err) {
+    return res.status(503).json({ ok: false, code: err.code || 'MANAGEMENT_UNAVAILABLE' });
+  }
+});
+
+router.post('/manage/dispatch', requireOwnerManagement, async (req, res) => {
+  const body = req.body || {};
+  if (rejectForbiddenFields(body, res)) return;
+  const configured = configuredDataDir();
+  if (!configured.ok) {
+    return res.status(503).json({ ok: false, code: configured.code });
+  }
+  try {
+    const dispatched = await orchestratorFor(configured.dataDir).dispatchRuntime({
+      taskId: body.taskId,
+      ownerDecision: req.ownerDecision,
+      holdRunning: body.holdRunning === true,
+    });
+    return res.status(dispatched.ok ? 200 : 400).json(dispatched);
+  } catch (err) {
+    return res.status(503).json({ ok: false, code: err.code || 'MANAGEMENT_UNAVAILABLE' });
+  }
+});
+
+router.post('/manage/accept', requireOwnerManagement, async (req, res) => {
+  const configured = configuredDataDir();
+  if (!configured.ok) {
+    return res.status(503).json({ ok: false, code: configured.code });
+  }
+  try {
+    const accepted = await orchestratorFor(configured.dataDir).acceptOwnerResult({
+      taskId: req.body?.taskId,
+      ownerDecision: req.ownerDecision,
+      acknowledgement: req.body?.note || null,
+    });
+    return res.status(accepted.ok ? 200 : 400).json(accepted);
+  } catch (err) {
+    return res.status(503).json({ ok: false, code: err.code || 'MANAGEMENT_UNAVAILABLE' });
+  }
+});
+
+router.post('/manage/reject', requireOwnerManagement, async (req, res) => {
+  const configured = configuredDataDir();
+  if (!configured.ok) {
+    return res.status(503).json({ ok: false, code: configured.code });
+  }
+  try {
+    const rejected = await orchestratorFor(configured.dataDir).rejectOwnerResult({
+      taskId: req.body?.taskId,
+      ownerDecision: req.ownerDecision,
+      reason: req.body?.reason || null,
+    });
+    return res.status(rejected.ok ? 200 : 400).json(rejected);
+  } catch (err) {
+    return res.status(503).json({ ok: false, code: err.code || 'MANAGEMENT_UNAVAILABLE' });
+  }
+});
+
+router.post('/manage/deliver', requireOwnerManagement, async (req, res) => {
+  const configured = configuredDataDir();
+  if (!configured.ok) {
+    return res.status(503).json({ ok: false, code: configured.code });
+  }
+  try {
+    const delivered = await orchestratorFor(configured.dataDir).deliverMailboxResult({
+      requestId: req.body?.requestId,
+      taskId: req.body?.taskId,
+      deliveryId: req.body?.deliveryId || null,
+    });
+    return res.status(delivered.ok ? 200 : 400).json(delivered);
+  } catch (err) {
+    return res.status(503).json({ ok: false, code: err.code || 'MANAGEMENT_UNAVAILABLE' });
+  }
+});
+
+router.post('/manage/stop', requireOwnerManagement, async (req, res) => {
+  const configured = configuredDataDir();
+  if (!configured.ok) {
+    return res.status(503).json({ ok: false, code: configured.code });
+  }
+  try {
+    const stopped = await orchestratorFor(configured.dataDir).controlledStop({
+      taskId: req.body?.taskId,
+      ownerDecision: req.ownerDecision,
+    });
+    return res.status(stopped.ok ? 200 : 400).json(stopped);
+  } catch (err) {
+    return res.status(503).json({ ok: false, code: err.code || 'MANAGEMENT_UNAVAILABLE' });
+  }
+});
+
+router.post('/manage/recover', requireOwnerManagement, async (req, res) => {
+  const configured = configuredDataDir();
+  if (!configured.ok) {
+    return res.status(503).json({ ok: false, code: configured.code });
+  }
+  try {
+    const recovered = await orchestratorFor(configured.dataDir).recoverTask({
+      taskId: req.body?.taskId,
+      ownerDecision: req.ownerDecision,
+      reason: req.body?.reason || 'OWNER_AUTHORIZED_RECOVERY',
+    });
+    return res.status(recovered.ok ? 200 : 400).json(recovered);
+  } catch (err) {
+    return res.status(503).json({ ok: false, code: err.code || 'MANAGEMENT_UNAVAILABLE' });
+  }
+});
+
+router.all('*', (req, res) => {
+  res.status(404).json({ ok: false, code: 'UNKNOWN_CONTROL_CENTER_ROUTE' });
+});
+
+export {
+  configuredDataDir,
+  resolveOwnerIdentityBinding,
+};
+export default router;

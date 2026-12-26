@@ -1,0 +1,226 @@
+#!/bin/bash
+# Root-owned S4 execution wrapper. Isolates one session slot, then drops to
+# the bound unprivileged principal. Does not grant sudo to session principals.
+# Nonsecret verification metadata and the credential are validated here and
+# delivered only through inherited file descriptors.
+set -euo pipefail
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "TECP_S4_EXEC_REQUIRES_ROOT_WRAPPER" >&2
+  exit 2
+fi
+
+SLOT="${1:-}"
+shift || true
+if [[ ! "$SLOT" =~ ^[1-5]$ ]]; then
+  echo "TECP_S4_SLOT_REQUIRED" >&2
+  exit 2
+fi
+
+PRINCIPAL="tecp-s4-${SLOT}"
+WORKTREE="/home/ubuntu/worktrees/titangold-tecp-s4-w${SLOT}"
+CREDENTIAL="/etc/titangold-s4/cursor-api.key"
+GRANT="/var/lib/tecp-s4/authority/mission-grant.json"
+TRUST_PUB="/etc/titangold-s4/owner-ed25519.pub.pem"
+TRUST_KID="/etc/titangold-s4/kid.txt"
+PRINCIPALS="/etc/titangold-s4/principals.json"
+REVOKED="/var/lib/tecp-s4-control/revoked.jti.log"
+CONSUMED="/var/lib/tecp-s4-control/consumed.jti.log"
+EMPTY_JTI="/usr/local/lib/tecp-s4/session-meta/empty.jti.log"
+FREEZE="/var/lib/tecp-s4-control/frozen-prestart-manifest.json"
+PREFLIGHT_MODE="/var/lib/tecp-s4/authority/preflight-mode.json"
+INTERCEPT_FLAG=0
+SOCKET_PATH="/var/lib/tecp-s4/broker.sock"
+BASELINE="9aa8b2f01cf715cac8de9189c87e98b634a03329"
+NODE_BIN="/usr/local/lib/tecp-s4/node/bin/node"
+GROUP_ID="${TECP_S4_GROUP_ID:-}"
+GROUP_WAIT_MS="${TECP_S4_GROUP_WAIT_MS:-120000}"
+TASK_OUTPUT="${TECP_S4_TASK_OUTPUT:-}"
+CHECKSUM_ROUNDS="${TECP_S4_CHECKSUM_ROUNDS:-800000}"
+CREATE_WORK_ROUNDS="${TECP_S4_INTERCEPT_CREATE_WORK_ROUNDS:-0}"
+
+if ! id "$PRINCIPAL" >/dev/null 2>&1; then
+  echo "TECP_S4_PRINCIPAL_MISSING" >&2
+  exit 2
+fi
+
+require_root_file() {
+  local path="$1"
+  local label="$2"
+  if [[ ! -f "$path" ]]; then
+    echo "TECP_S4_${label}_MISSING" >&2
+    exit 2
+  fi
+  local owner mode
+  owner="$(stat -c '%U' "$path")"
+  mode="$(stat -c '%a' "$path")"
+  if [[ "$owner" != "root" ]]; then
+    echo "TECP_S4_${label}_NOT_ROOT_OWNED" >&2
+    exit 2
+  fi
+  if (( (8#$mode) & 022 )); then
+    echo "TECP_S4_${label}_WRITABLE" >&2
+    exit 2
+  fi
+}
+
+if [[ -f "$PREFLIGHT_MODE" ]]; then
+  eval "$(python3 - "$PREFLIGHT_MODE" "$SLOT" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+slot = int(sys.argv[2])
+if doc.get("kind") != "TECP_S4_NONOPERATIONAL_PREFLIGHT":
+    raise SystemExit("TECP_S4_PREFLIGHT_MODE_INVALID")
+mapping = {
+    "GRANT": doc.get("grantPath"),
+    "TRUST_PUB": doc.get("trustPub"),
+    "TRUST_KID": doc.get("trustKid"),
+    "REVOKED": doc.get("revokedLog"),
+    "CONSUMED": doc.get("consumedLog"),
+    "FREEZE": doc.get("frozenManifestPath"),
+    "PRINCIPALS": doc.get("principalsPath"),
+    "SOCKET_PATH": doc.get("socketPath"),
+    "CREDENTIAL": doc.get("credentialPath"),
+}
+for key, value in mapping.items():
+    if value:
+        print(f'{key}="{value}"')
+slots = doc.get("slots") or []
+match = next((entry for entry in slots if int(entry.get("slot", 0)) == slot), None)
+if match and match.get("worktreePath"):
+    print(f'WORKTREE="{match["worktreePath"]}"')
+if doc.get("interceptProviderCreation") is True:
+    print("INTERCEPT_FLAG=1")
+PY
+)"
+fi
+
+if [[ ! -d "$WORKTREE" ]]; then
+  echo "TECP_S4_WORKTREE_MISSING" >&2
+  exit 2
+fi
+
+WT_OWNER="$(stat -c '%U:%G' "$WORKTREE")"
+WT_MODE="$(stat -c '%a' "$WORKTREE")"
+if [[ "$WT_OWNER" != "${PRINCIPAL}:tecp-s4" ]]; then
+  echo "TECP_S4_WORKTREE_OWNER_MISMATCH" >&2
+  exit 2
+fi
+if [[ "$WT_MODE" != "700" ]]; then
+  echo "TECP_S4_WORKTREE_MODE_INVALID" >&2
+  exit 2
+fi
+HEAD="$(git -c "safe.directory=${WORKTREE}" -C "$WORKTREE" rev-parse HEAD)"
+if [[ "$HEAD" != "$BASELINE" ]]; then
+  echo "TECP_S4_WORKTREE_HEAD_MISMATCH" >&2
+  exit 2
+fi
+if [[ ! -x "$NODE_BIN" ]]; then
+  echo "TECP_S4_NODE_MISSING" >&2
+  exit 2
+fi
+
+require_root_file "$GRANT" GRANT
+require_root_file "$TRUST_PUB" TRUST_PUB
+require_root_file "$TRUST_KID" TRUST_KID
+require_root_file "$PRINCIPALS" PRINCIPALS
+if [[ -f "$CREDENTIAL" ]]; then
+  require_root_file "$CREDENTIAL" CREDENTIAL
+  exec 3<"$CREDENTIAL"
+else
+  echo "TECP_S4_CREDENTIAL_MISSING" >&2
+  exit 2
+fi
+if [[ ! -f "$REVOKED" ]]; then
+  REVOKED="$EMPTY_JTI"
+fi
+if [[ ! -f "$CONSUMED" ]]; then
+  CONSUMED="$EMPTY_JTI"
+fi
+require_root_file "$REVOKED" REVOKED
+require_root_file "$CONSUMED" CONSUMED
+require_root_file "$FREEZE" FREEZE
+
+exec 4<"$GRANT"
+exec 5<"$TRUST_PUB"
+exec 6<"$TRUST_KID"
+exec 7<"$PRINCIPALS"
+exec 8<"$REVOKED"
+exec 9<"$CONSUMED"
+exec 10<"$FREEZE"
+
+ulimit -u 512 || true
+ulimit -n 1024 || true
+
+exec unshare --mount --propagation private /bin/bash -c '
+  set -euo pipefail
+  PRINCIPAL="$1"
+  WORKTREE="$2"
+  SLOT="$3"
+  INTERCEPT_FLAG="$4"
+  SOCKET_PATH="$5"
+  GROUP_ID="$6"
+  GROUP_WAIT_MS="$7"
+  TASK_OUTPUT="$8"
+  CHECKSUM_ROUNDS="$9"
+  CREATE_WORK_ROUNDS="${10}"
+  shift 10
+  EXTRA_VARS=(TECP_S4_SOCKET="$SOCKET_PATH" TECP_S4_CHECKSUM_ROUNDS="$CHECKSUM_ROUNDS")
+  if [[ "$INTERCEPT_FLAG" == "1" ]]; then
+    EXTRA_VARS+=(TECP_S4_INTERCEPT_PROVIDER=1 TECP_S4_PREFLIGHT_INTERCEPT=1 TECP_S4_INTERCEPT_CREATE_WORK_ROUNDS="$CREATE_WORK_ROUNDS")
+  fi
+  if [[ -n "$GROUP_ID" ]]; then
+    EXTRA_VARS+=(TECP_S4_GROUP_ID="$GROUP_ID" TECP_S4_GROUP_WAIT_MS="$GROUP_WAIT_MS")
+  fi
+  if [[ -n "$TASK_OUTPUT" ]]; then
+    EXTRA_VARS+=(TECP_S4_TASK_OUTPUT="$TASK_OUTPUT")
+  fi
+  hide_tmpfs() {
+    local target="$1"
+    if [[ -e "$target" ]]; then
+      mount -t tmpfs -o mode=000,uid=0,gid=0 tmpfs "$target"
+    fi
+  }
+  hide_tmpfs /home/ubuntu/webapp
+  hide_tmpfs /home/ubuntu/.ssh
+  hide_tmpfs /home/ubuntu/.config/gh
+  hide_tmpfs /home/ubuntu/worktrees/titangold-tecp-s3
+  hide_tmpfs /home/ubuntu/worktrees/titangold-tecp-s4
+  hide_tmpfs /var/lib/tecp-s3
+  hide_tmpfs /var/lib/tecp-s3-control
+  hide_tmpfs /var/lib/tecp-s4/task-manager
+  hide_tmpfs /var/lib/tecp-s4/authority
+  hide_tmpfs /var/lib/tecp-s4-control
+  hide_tmpfs /etc/titangold-s4
+  for n in 1 2 3 4 5; do
+    other="/home/ubuntu/worktrees/titangold-tecp-s4-w${n}"
+    if [[ "$other" != "$WORKTREE" ]]; then
+      hide_tmpfs "$other"
+      hide_tmpfs "/var/lib/tecp-s4/home-${n}"
+    fi
+  done
+  DENY=/usr/local/lib/tecp-s4/deny-placeholder
+  if [[ -e /home/ubuntu/.env.production ]]; then
+    mount --bind "$DENY" /home/ubuntu/.env.production
+  fi
+  if [[ -e /home/ubuntu/.git-credentials ]]; then
+    mount --bind "$DENY" /home/ubuntu/.git-credentials
+  fi
+  cd "$WORKTREE"
+  HOME_DIR="/var/lib/tecp-s4/home-${SLOT}"
+  exec runuser -u "$PRINCIPAL" -- /usr/bin/env -i \
+    PATH="/usr/local/lib/tecp-s4/node/bin:/usr/bin:/bin" \
+    HOME="$HOME_DIR" \
+    USER="$PRINCIPAL" \
+    LOGNAME="$PRINCIPAL" \
+    TECP_S4_CREDENTIAL_FD=3 \
+    TECP_S4_GRANT_FD=4 \
+    TECP_S4_TRUST_PUB_FD=5 \
+    TECP_S4_TRUST_KID_FD=6 \
+    TECP_S4_PRINCIPALS_FD=7 \
+    TECP_S4_REVOKED_FD=8 \
+    TECP_S4_CONSUMED_FD=9 \
+    TECP_S4_FREEZE_FD=10 \
+    "${EXTRA_VARS[@]}" \
+    "$@"
+' tecp-s4-exec "$PRINCIPAL" "$WORKTREE" "$SLOT" "$INTERCEPT_FLAG" "$SOCKET_PATH" "$GROUP_ID" "$GROUP_WAIT_MS" "$TASK_OUTPUT" "$CHECKSUM_ROUNDS" "$CREATE_WORK_ROUNDS" "$@"

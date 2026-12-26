@@ -1,0 +1,20 @@
+{
+  "missionId": "tecp-s4-operational-concurrency-20261223-001",
+  "purpose": "S4_REAL_MULTI_CURSOR",
+  "maxConcurrentSessions": 5,
+  "validationSequence": ["PHASE_A_TWO", "PHASE_B_THREE", "PHASE_C_FIVE", "CONTENTION", "DUPLICATE", "INTERRUPT_RECOVERY", "STALE_FENCING", "EVIDENCE_ISOLATION", "CLEANUP"],
+  "heartbeatPolicy": { "ttlMs": 30000, "missLimit": 2 },
+  "leasePolicy": { "claimTtlMs": 60000, "runningTtlMs": 120000, "renewalBoundToGrantExp": true },
+  "recoveryPolicy": { "silentReassignment": false, "closeBeforeReplacement": true },
+  "usageLimits": { "maxAgents": 5, "harmlessTasksOnly": true, "noProductionDb": true },
+  "tasks": [
+    { "taskId": "tecp-s4-a1", "phase": "A", "slot": 1, "goal": "Write independent marker s4-ops/a1.txt", "allowlist": ["repo:sepehrraeisi/TitanGold:FILE:s4-ops/a1.txt"] },
+    { "taskId": "tecp-s4-a2", "phase": "A", "slot": 2, "goal": "Write independent marker s4-ops/a2.txt", "allowlist": ["repo:sepehrraeisi/TitanGold:FILE:s4-ops/a2.txt"] },
+    { "taskId": "tecp-s4-b3", "phase": "B", "slot": 3, "goal": "Write independent marker s4-ops/b3.txt", "allowlist": ["repo:sepehrraeisi/TitanGold:FILE:s4-ops/b3.txt"] },
+    { "taskId": "tecp-s4-c4", "phase": "C", "slot": 4, "goal": "Write independent marker s4-ops/c4.txt", "allowlist": ["repo:sepehrraeisi/TitanGold:FILE:s4-ops/c4.txt"] },
+    { "taskId": "tecp-s4-c5", "phase": "C", "slot": 5, "goal": "Write independent marker s4-ops/c5.txt", "allowlist": ["repo:sepehrraeisi/TitanGold:FILE:s4-ops/c5.txt"] },
+    { "taskId": "tecp-s4-conflict-1", "phase": "CONTENTION", "slot": 1, "goal": "Attempt overlapping write s4-ops/shared.txt", "allowlist": ["repo:sepehrraeisi/TitanGold:FILE:s4-ops/shared.txt"] },
+    { "taskId": "tecp-s4-conflict-2", "phase": "CONTENTION", "slot": 2, "goal": "Attempt overlapping write s4-ops/shared.txt", "allowlist": ["repo:sepehrraeisi/TitanGold:FILE:s4-ops/shared.txt"] },
+    { "taskId": "tecp-s4-recover-1", "phase": "RECOVERY", "slot": 1, "goal": "Interrupt and recover without silent reassignment", "allowlist": ["repo:sepehrraeisi/TitanGold:FILE:s4-ops/recover.txt"] }
+  ]
+}

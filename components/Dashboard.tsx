@@ -26,6 +26,7 @@ import ProfilePage from './ProfilePage.tsx';
 import GoldPage from './GoldPage.tsx';
 import Chatbot from './Chatbot.tsx';
 import WalletManagement from './WalletManagement.tsx';
+import TecpControlCenter from './tecp/TecpControlCenter.tsx';
 import Header from './Header.tsx';
 import Button from './ui/button.tsx';
 
@@ -141,6 +142,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
       { key: 'news' as ViewKey, icon: '📰', label: { en: 'News', fa: 'اخبار' } },
       { key: 'gold' as ViewKey, icon: '🥇', label: { en: 'Gold Market', fa: 'بازار طلا' } },
       { key: 'settings' as ViewKey, icon: '⚙️', label: { en: 'Settings', fa: 'تنظیمات' } },
+      { key: 'tecp' as ViewKey, icon: '🛰️', label: { en: 'TECP', fa: 'تکپ' } },
     ],
     [language]
   );
@@ -184,6 +186,8 @@ const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
         );
       case 'profile':
         return <ProfilePage />;
+      case 'tecp':
+        return <TecpControlCenter />;
       case 'dashboard':
       default:
         return <TradingDashboardHome />;
