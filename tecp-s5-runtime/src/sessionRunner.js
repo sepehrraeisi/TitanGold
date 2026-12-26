@@ -9,6 +9,7 @@ import path from 'node:path';
 import { brokerRequest } from './brokerClient.js';
 import { launchGovernedLocalAgent } from './launcher.js';
 import { s5RuntimePaths } from './osPrincipal.js';
+import { loadSessionInstruction } from './sessionInstruction.js';
 
 function walkFiles(root, acc = []) {
   if (!statSync(root, { throwIfNoEntry: false })) return acc;
@@ -76,23 +77,32 @@ async function waitForGroupStart(groupId, sessionId) {
 export async function runPreparedSession({
   slot,
   taskId,
-  prompt,
+  prompt = null,
   allowOperationalLaunch = false,
 } = {}) {
   if (allowOperationalLaunch !== true) {
     return { ok: false, code: 'DENY_OPERATIONAL_LAUNCH_BEFORE_OWNER_GRANT' };
   }
+  if (prompt) {
+    return { ok: false, code: 'CALLER_PROMPT_SUBSTITUTION_FORBIDDEN' };
+  }
   const paths = s5RuntimePaths();
   const bound = paths.slots.find((entry) => entry.slot === slot);
   if (!bound) return { ok: false, code: 'UNKNOWN_SLOT' };
 
+  const instruction = loadSessionInstruction({ taskId });
+  if (!instruction.ok) return instruction;
+
   const launched = await launchGovernedLocalAgent({
     slot,
-    prompt,
+    prompt: instruction.prompt,
     taskId,
     allowOperationalLaunch: true,
   });
   if (!launched.ok) return launched;
+  if (launched.intercepted !== true && launched.invokedProvider !== true) {
+    return { ok: false, code: 'PROVIDER_CREATION_EVIDENCE_REQUIRED', launched };
+  }
 
   const bind = await brokerRequest({
     op: 'bindAgentId',
@@ -197,13 +207,15 @@ export async function runPreparedSession({
 
   try {
     let execution = null;
-    if (launched.intercepted === true) {
-      const relativeOut = process.env.TECP_S5_TASK_OUTPUT || `s5-ops/${taskId}.json`;
+    if (launched.intercepted === true || launched.substituted === true) {
+      const relativeOut = process.env.TECP_S5_TASK_OUTPUT
+        || (instruction.instruction.expectedResult && instruction.instruction.expectedResult.path)
+        || `s5-ops/${taskId}.json`;
       const worktreePath = paths.isolated ? bound.worktreePath : process.cwd();
       execution = runBoundedChecksumTask(worktreePath, relativeOut.replace(/^.*FILE:/, ''));
     } else {
       const sendStartedAtMs = Date.now();
-      const run = await launched.agent.send(prompt || `Complete bounded task ${taskId} in this workspace only.`);
+      const run = await launched.agent.send(instruction.prompt);
       const waited = await run.wait();
       execution = sdkExecutionInterval({
         sendStartedAtMs,
@@ -216,7 +228,7 @@ export async function runPreparedSession({
       await reconcileIfNeeded('SESSION_CANCELLED');
       return { ok: false, code: 'SESSION_CANCELLED', agentId: launched.agentId };
     }
-    const verifiedTerminal = launched.intercepted === true
+    const verifiedTerminal = launched.intercepted === true || launched.substituted === true
       ? Boolean(execution && execution.sha256)
       : Boolean(execution && execution.providerStatus && execution.endedAtMs);
     if (!verifiedTerminal) {
@@ -239,6 +251,16 @@ export async function runPreparedSession({
         sessionId: bound.sessionId,
         intercepted: launched.intercepted === true,
         invokedProvider: launched.invokedProvider === true,
+        instructionDigest: instruction.instruction.digest,
+        lifecycle: {
+          processStarted: true,
+          providerAttempted: true,
+          providerCreated: launched.invokedProvider === true,
+          running: true,
+          terminal: launched.intercepted === true
+            ? 'INTERCEPTED'
+            : (launched.substituted === true ? 'SUBSTITUTED_CREATED' : ((execution && execution.providerStatus) || 'UNKNOWN')),
+        },
         execution,
       };
     }
@@ -249,6 +271,16 @@ export async function runPreparedSession({
       sessionId: bound.sessionId,
       intercepted: launched.intercepted === true,
       invokedProvider: launched.invokedProvider === true,
+      instructionDigest: instruction.instruction.digest,
+      lifecycle: {
+        processStarted: true,
+        providerAttempted: true,
+        providerCreated: launched.invokedProvider === true,
+        running: true,
+        terminal: launched.intercepted === true
+          ? 'INTERCEPTED'
+          : (launched.substituted === true ? 'SUBSTITUTED_CREATED' : ((execution && execution.providerStatus) || 'UNKNOWN')),
+      },
       execution,
     };
   } finally {

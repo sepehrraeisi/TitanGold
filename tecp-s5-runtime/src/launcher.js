@@ -18,6 +18,7 @@ import {
   closeInheritedSessionFds,
   isLiveRestrictedSession,
   loadSessionFrozenManifest,
+  loadSessionGrantEnvelope,
   loadSessionPrincipalRegistry,
   readSessionCredential,
   S5_SESSION_FD_ENV,
@@ -34,7 +35,8 @@ import { loadPrincipalRegistry } from './osPrincipal.js';
 
 function requireLiveSessionFds() {
   if (!isLiveRestrictedSession()) return { ok: true, code: 'OK' };
-  for (const envName of Object.values(S5_SESSION_FD_ENV)) {
+  for (const [key, envName] of Object.entries(S5_SESSION_FD_ENV)) {
+    if (key === 'instruction') continue;
     if (fdNumber(envName) === null) {
       return { ok: false, code: 'DENY_INHERITED_FD_MISSING', envName };
     }
@@ -140,16 +142,26 @@ async function prepareLaunch({ slot }) {
   const resolved = resolveBoundSlot(slot, paths);
   if (!resolved.ok) return resolved;
   const bound = resolved.bound;
-  const loaded = loadMissionGrantEnvelope();
+  const loaded = fdNumber(S5_SESSION_FD_ENV.grant) !== null
+    ? loadSessionGrantEnvelope()
+    : loadMissionGrantEnvelope();
   if (!loaded.ok) return loaded;
+  let consumedJtis;
+  let revokedJtis;
+  try {
+    consumedJtis = loadConsumedJtis();
+    revokedJtis = loadRevokedJtis();
+  } catch (err) {
+    return { ok: false, code: err.code || 'JTI_LOG_UNREADABLE' };
+  }
   const verified = verifyS5MissionGrant(loaded.envelope, {
     principalId: bound.principalId,
     sessionId: bound.sessionId,
     worktreePath: bound.worktreePath,
     allowReplay: true,
   }, {
-    consumedJtis: loadConsumedJtis(),
-    revokedJtis: loadRevokedJtis(),
+    consumedJtis,
+    revokedJtis,
   });
   if (!verified.ok) return verified;
   if (isLiveRestrictedSession()) {
@@ -356,6 +368,35 @@ export async function launchGovernedLocalAgent({
       reservation: authorized,
     };
   }
+  if (prepared.paths.isolated
+    && process.env.TECP_S5_ISOLATED_TEST === '1'
+    && process.env.TECP_S5_PROVIDER_SUBSTITUTE === '1') {
+    const agent = createInterceptedAgent({ bound: prepared.bound, slot });
+    await authorityRequest({
+      op: 'recordProviderCreationOutcome',
+      taskId,
+      sessionId: prepared.bound.sessionId,
+      outcome: 'CREATED',
+      agentId: agent.agentId,
+    }, prepared.bound, prepared.paths);
+    return {
+      ok: true,
+      code: 'OK',
+      invokedProvider: true,
+      intercepted: false,
+      substituted: true,
+      agentId: agent.agentId,
+      sessionId: prepared.bound.sessionId,
+      principalId: prepared.bound.principalId,
+      worktreePath: prepared.bound.worktreePath,
+      grantJti: prepared.verified.grant && prepared.verified.grant.jti,
+      taskId: taskId || null,
+      slot,
+      attempt: authorized.attempt || authorized.reservationAttempt || 1,
+      agent,
+      prompt: prompt || null,
+    };
+  }
   try {
     const { Agent } = await import('@cursor/sdk');
     const agent = await Agent.create(prepared.args);
@@ -369,10 +410,16 @@ export async function launchGovernedLocalAgent({
     return {
       ok: true,
       code: 'OK',
+      invokedProvider: true,
+      intercepted: false,
       agentId: agent.agentId,
       sessionId: prepared.bound.sessionId,
       principalId: prepared.bound.principalId,
       worktreePath: prepared.bound.worktreePath,
+      grantJti: prepared.verified.grant && prepared.verified.grant.jti,
+      taskId: taskId || null,
+      slot,
+      attempt: authorized.attempt || authorized.reservationAttempt || 1,
       agent,
       prompt: prompt || null,
     };

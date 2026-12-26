@@ -100,7 +100,7 @@ export function collectLocalMutationEvidence({
   };
 }
 
-export function verifyLocalMutationEvidence(evidence) {
+export function verifyLocalMutationEvidence(evidence, expected = {}) {
   if (!evidence || evidence.kind !== 'S5_LOCAL_UNPUBLISHED_EVIDENCE') {
     return { ok: false, code: 'EVIDENCE_MISMATCH' };
   }
@@ -109,6 +109,34 @@ export function verifyLocalMutationEvidence(evidence) {
   }
   if (evidence.scopeOk !== true || (evidence.outOfScope || []).length > 0) {
     return { ok: false, code: 'SCOPE_VIOLATION', outOfScope: evidence.outOfScope };
+  }
+  const changed = Array.isArray(evidence.changedFiles) ? evidence.changedFiles : [];
+  if (changed.length === 0) {
+    return { ok: false, code: 'EMPTY_MUTATION_EVIDENCE' };
+  }
+  const files = Array.isArray(evidence.files) ? evidence.files : [];
+  const nonempty = files.filter((file) => file && file.sha256 && file.path);
+  if (nonempty.length === 0) {
+    return { ok: false, code: 'EMPTY_MUTATION_EVIDENCE' };
+  }
+  const taskId = expected.taskId || evidence.taskId;
+  const expectedPath = expected.path
+    || (expected.expectedResult && expected.expectedResult.path)
+    || (taskId === 'tecp-s5-e2e-001' ? 's5-ops/e2e-001.txt' : null);
+  if (expectedPath) {
+    const logical = String(expectedPath).replace(/^.*FILE:/, '');
+    const match = files.find((file) => file && file.path === logical);
+    if (!match || !match.sha256) {
+      return { ok: false, code: 'EXPECTED_MUTATION_MISSING', path: logical };
+    }
+    try {
+      const abs = path.join(evidence.worktreePath, logical);
+      if (!existsSync(abs) || readFileSync(abs).length === 0) {
+        return { ok: false, code: 'EXPECTED_MUTATION_EMPTY', path: logical };
+      }
+    } catch {
+      return { ok: false, code: 'EXPECTED_MUTATION_MISSING', path: logical };
+    }
   }
   return { ok: true, code: 'OK' };
 }

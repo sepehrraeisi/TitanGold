@@ -160,6 +160,31 @@ test('local unpublished completion isolates evidence per task', async () => {
   assert.equal(done.evidence.kind, 'S5_LOCAL_UNPUBLISHED_EVIDENCE');
 });
 
+test('empty mutation evidence cannot complete a task', async () => {
+  const fixture = await setup();
+  assert.equal((await armLaunch(coordinatorHandle, 1, 't-a1')).ok, true);
+  await coordinatorHandle({ op: 'claim', taskId: 't-a1', sessionId: 's5-session-1', idempotencyKey: 'empty' }, peer(1));
+  await coordinatorHandle({ op: 'prepare', taskId: 't-a1', sessionId: 's5-session-1' }, peer(1));
+  await coordinatorHandle({ op: 'start', taskId: 't-a1', sessionId: 's5-session-1' }, peer(1));
+  const denied = await coordinatorHandle({ op: 'complete', taskId: 't-a1', sessionId: 's5-session-1' }, peer(1));
+  assert.equal(denied.ok, false);
+  assert.equal(denied.code, 'EMPTY_MUTATION_EVIDENCE');
+  void fixture;
+});
+
+test('complete requires durable provider creation evidence', async () => {
+  const fixture = await setup();
+  const denied = await coordinatorHandle({
+    op: 'recordProviderCreationOutcome',
+    taskId: 't-a1',
+    sessionId: 's5-session-1',
+    outcome: 'CREATED',
+    agentId: 'agent-missingxx',
+  }, peer(1));
+  assert.equal(denied.ok, false);
+  void fixture;
+});
+
 test('grant signature and unknown fields fail closed', async () => {
   const fixture = makeIsolatedRoot();
   const tasks = tasksIndependent();

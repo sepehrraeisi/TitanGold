@@ -26,8 +26,10 @@ TRUST_KID="/etc/titangold-s5/kid.txt"
 PRINCIPALS="/etc/titangold-s5/principals.json"
 REVOKED="/var/lib/tecp-s5-control/revoked.jti.log"
 CONSUMED="/var/lib/tecp-s5-control/consumed.jti.log"
-EMPTY_JTI="/usr/local/lib/tecp-s5/session-meta/empty.jti.log"
 FREEZE="/var/lib/tecp-s5-control/frozen-prestart-manifest.json"
+INSTRUCTION_DIR="/var/lib/tecp-s5-control/session-instructions"
+INSTRUCTION=""
+TASK_ID=""
 PREFLIGHT_MODE="/var/lib/tecp-s5/authority/preflight-mode.json"
 INTERCEPT_FLAG=0
 SOCKET_PATH="/var/lib/tecp-s5/broker.sock"
@@ -79,6 +81,8 @@ mapping = {
     "REVOKED": doc.get("revokedLog"),
     "CONSUMED": doc.get("consumedLog"),
     "FREEZE": doc.get("frozenManifestPath"),
+    "INSTRUCTION_DIR": doc.get("sessionInstructionDir"),
+    "NODE_BIN": doc.get("nodeBin"),
     "PRINCIPALS": doc.get("principalsPath"),
     "SOCKET_PATH": doc.get("socketPath"),
     "CREDENTIAL": doc.get("credentialPath"),
@@ -160,15 +164,30 @@ else
   echo "TECP_S5_CREDENTIAL_MISSING" >&2
   exit 2
 fi
-if [[ ! -f "$REVOKED" ]]; then
-  REVOKED="$EMPTY_JTI"
-fi
-if [[ ! -f "$CONSUMED" ]]; then
-  CONSUMED="$EMPTY_JTI"
-fi
 require_root_file "$REVOKED" REVOKED
 require_root_file "$CONSUMED" CONSUMED
 require_root_file "$FREEZE" FREEZE
+python3 - "$REVOKED" "$CONSUMED" <<'PY'
+import sys
+for path in sys.argv[1:]:
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            jti = line.strip()
+            if not jti:
+                continue
+            if any(ch not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-" for ch in jti) or len(jti) > 256:
+                raise SystemExit("TECP_S5_JTI_LOG_MALFORMED")
+PY
+ARGS=("$@")
+for ((i=0; i<${#ARGS[@]}; i+=1)); do
+  if [[ "${ARGS[$i]}" == "--task-id" && -n "${ARGS[$i+1]:-}" ]]; then
+    TASK_ID="${ARGS[$i+1]}"
+  fi
+done
+if [[ -n "$TASK_ID" ]]; then
+  INSTRUCTION="${INSTRUCTION_DIR}/${TASK_ID}.json"
+  require_root_file "$INSTRUCTION" INSTRUCTION
+fi
 FREEZE_BASELINE="$(python3 - "$FREEZE" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -190,6 +209,9 @@ exec 7<"$PRINCIPALS"
 exec 8<"$REVOKED"
 exec 9<"$CONSUMED"
 exec 10<"$FREEZE"
+if [[ -n "$INSTRUCTION" ]]; then
+  exec 11<"$INSTRUCTION"
+fi
 
 ulimit -u 512 || true
 ulimit -n 1024 || true
@@ -206,8 +228,12 @@ exec unshare --mount --propagation private /bin/bash -c '
   TASK_OUTPUT="$8"
   CHECKSUM_ROUNDS="$9"
   CREATE_WORK_ROUNDS="${10}"
-  shift 10
+  INSTRUCTION_FLAG="${11}"
+  shift 11
   EXTRA_VARS=(TECP_S5_SOCKET="$SOCKET_PATH" TECP_S5_CHECKSUM_ROUNDS="$CHECKSUM_ROUNDS")
+  if [[ "$INSTRUCTION_FLAG" == "1" ]]; then
+    EXTRA_VARS+=(TECP_S5_INSTRUCTION_FD=11)
+  fi
   if [[ "$INTERCEPT_FLAG" == "1" ]]; then
     EXTRA_VARS+=(TECP_S5_INTERCEPT_PROVIDER=1 TECP_S5_PREFLIGHT_INTERCEPT=1 TECP_S5_INTERCEPT_CREATE_WORK_ROUNDS="$CREATE_WORK_ROUNDS")
   fi
@@ -233,6 +259,7 @@ exec unshare --mount --propagation private /bin/bash -c '
   hide_tmpfs /var/lib/tecp-s5/task-manager
   hide_tmpfs /var/lib/tecp-s5/authority
   hide_tmpfs /var/lib/tecp-s5-control
+  hide_tmpfs /var/lib/tecp-s5-control/session-instructions
   hide_tmpfs /etc/titangold-s5
   for n in 1 2 3 4 5; do
     other="/home/ubuntu/worktrees/titangold-tecp-s5-w${n}"
@@ -265,4 +292,4 @@ exec unshare --mount --propagation private /bin/bash -c '
     TECP_S5_FREEZE_FD=10 \
     "${EXTRA_VARS[@]}" \
     "$@"
-' tecp-s5-exec "$PRINCIPAL" "$WORKTREE" "$SLOT" "$INTERCEPT_FLAG" "$SOCKET_PATH" "$GROUP_ID" "$GROUP_WAIT_MS" "$TASK_OUTPUT" "$CHECKSUM_ROUNDS" "$CREATE_WORK_ROUNDS" "$@"
+' tecp-s5-exec "$PRINCIPAL" "$WORKTREE" "$SLOT" "$INTERCEPT_FLAG" "$SOCKET_PATH" "$GROUP_ID" "$GROUP_WAIT_MS" "$TASK_OUTPUT" "$CHECKSUM_ROUNDS" "$CREATE_WORK_ROUNDS" "${INSTRUCTION:+1}" "$@"

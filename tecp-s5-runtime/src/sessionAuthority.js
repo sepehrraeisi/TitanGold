@@ -18,6 +18,7 @@ export const S5_SESSION_FD_ENV = Object.freeze({
   revoked: 'TECP_S5_REVOKED_FD',
   consumed: 'TECP_S5_CONSUMED_FD',
   freeze: 'TECP_S5_FREEZE_FD',
+  instruction: 'TECP_S5_INSTRUCTION_FD',
 });
 
 const S4_LIVE_SESSION_UIDS = Object.freeze(new Set([992, 993, 994, 995, 996]));
@@ -115,7 +116,13 @@ export function loadSessionPrincipalRegistry() {
 
 export function loadSessionJtiText(kind) {
   const envName = kind === 'revoked' ? S5_SESSION_FD_ENV.revoked : S5_SESSION_FD_ENV.consumed;
-  return readInheritedRootFd(envName, { allowEmpty: true });
+  const loaded = readInheritedRootFd(envName, { allowEmpty: true });
+  if (!loaded.ok) return loaded;
+  return loaded;
+}
+
+export function loadSessionInstructionText() {
+  return readInheritedRootFd(S5_SESSION_FD_ENV.instruction);
 }
 
 export function loadSessionFrozenManifest() {

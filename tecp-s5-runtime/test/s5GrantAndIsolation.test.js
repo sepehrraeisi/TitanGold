@@ -6,6 +6,8 @@ import { makeIsolatedRoot, freezeAndSign, logical, peer, armLaunch } from './fix
 import { coordinatorHandle } from '../src/coordinator.js';
 import { verifyS5MissionGrant, canonicalS5GrantPayload } from '../src/missionGrant.js';
 import { launchGovernedLocalAgent } from '../src/launcher.js';
+import { loadConsumedJtis, loadRevokedJtis } from '../src/jtiLog.js';
+import { chmodSync, mkdirSync } from 'node:fs';
 import { toLogicalAllowlist } from '../src/canonicalResources.js';
 
 test('canonical resource identity ignores worktree absolute prefixes', () => {
@@ -91,4 +93,36 @@ test('canonical payload is stable', () => {
   const b = canonicalS5GrantPayload({ ...claims });
   assert.equal(a, b);
   assert.match(a, /^TECP-S5-MISSION-GRANT-V1\n/);
+});
+
+test('unreadable JTI logs fail closed and are not treated as an empty set', async () => {
+  const fixture = makeIsolatedRoot();
+  freezeAndSign(fixture, [{ taskId: 't-a1', goal: 'a1', fileAllowlist: [logical('s5-ops/a1.txt')] }]);
+  mkdirSync(path.join(fixture.root, 'control'), { recursive: true });
+  writeFileSync(path.join(fixture.root, 'control', 'consumed.jti.log'), 's5-jti-test-001\n');
+  chmodSync(path.join(fixture.root, 'control', 'consumed.jti.log'), 0o000);
+  let denied = null;
+  try {
+    loadConsumedJtis();
+  } catch (err) {
+    denied = err;
+  }
+  chmodSync(path.join(fixture.root, 'control', 'consumed.jti.log'), 0o600);
+  // Same-UID chmod 000 is still readable by the owner on this host if the process is the owner.
+  // Force unreadability by replacing the log with a directory, which cannot be parsed as a JTI set.
+  const consumed = path.join(fixture.root, 'control', 'consumed.jti.log');
+  chmodSync(consumed, 0o600);
+  const { unlinkSync } = await import('node:fs');
+  unlinkSync(consumed);
+  mkdirSync(consumed);
+  let unreadable = null;
+  try {
+    loadConsumedJtis();
+  } catch (err) {
+    unreadable = err;
+  }
+  assert.equal(Boolean(unreadable), true);
+  assert.equal(['JTI_LOG_UNREADABLE', 'JTI_LOG_MALFORMED', 'EISDIR'].includes(unreadable.code) || unreadable.code === 'JTI_LOG_UNREADABLE', true);
+  void denied;
+  void loadRevokedJtis;
 });

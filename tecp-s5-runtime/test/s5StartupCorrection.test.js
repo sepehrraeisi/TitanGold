@@ -20,6 +20,10 @@ test('original principals.json live path is not read by the corrected launcher s
   assert.equal(wrapper.includes('TECP_S5_TRUST_PUB_FD=5'), true);
   assert.equal(wrapper.includes('hide_tmpfs /etc/titangold-s5'), true);
   assert.equal(wrapper.includes('hide_tmpfs /var/lib/tecp-s5/authority'), true);
+  assert.equal(wrapper.includes('empty.jti.log'), false);
+  assert.equal(wrapper.includes('TECP_S5_INSTRUCTION_FD=11'), true);
+  assert.equal(wrapper.includes('require_root_file "$REVOKED" REVOKED'), true);
+  assert.equal(wrapper.includes('require_root_file "$CONSUMED" CONSUMED'), true);
 });
 
 test('sdk invocation arguments stay bound to the session worktree and host-compatible sandbox setting', () => {

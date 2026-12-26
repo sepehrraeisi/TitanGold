@@ -19,7 +19,7 @@ export function resolveOwnerIdentityBinding(env = process.env) {
 export function authorizeOwnerDecision({
   authenticatedUser,
   sessionValid,
-  requiredRole = 'Admin',
+  requiredRole = 'admin',
   ownerBinding,
   decision,
 } = {}) {

@@ -9,6 +9,8 @@ import { brokerRequest } from '../src/brokerClient.js';
 import { makeIsolatedRoot, freezeAndSign, logical, peer, armLaunch } from './fixture.mjs';
 import { usefulOverlapSeconds } from '../src/phaseController.js';
 import { sdkExecutionInterval } from '../src/sessionRunner.js';
+import { buildSessionInstruction, verifySessionInstruction, instructionPrompt } from '../src/sessionInstruction.js';
+import { launchGovernedLocalAgent } from '../src/launcher.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -267,4 +269,33 @@ test('broker preserves coordinator exception diagnostics', async () => {
   assert.equal(denied.ok, false);
   void existsSync;
   void readFileSync;
+});
+
+test('immutable session instruction rejects substitution and expansion', () => {
+  const built = buildSessionInstruction({
+    taskId: 'tecp-s5-e2e-001',
+    goal: 'Write independent marker s5-ops/e2e-001.txt',
+    repository: 'sepehrraeisi/TitanGold',
+    baseSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    fileAllowlist: ['s5-ops/e2e-001.txt'],
+    expectedResult: { kind: 'NON_EMPTY_FILE_MUTATION', path: 's5-ops/e2e-001.txt' },
+    mailboxBodySha256: 'b'.repeat(64),
+    grantJti: 's5-jti-test-001',
+  });
+  assert.equal(built.ok, true);
+  const prompt = instructionPrompt(built.instruction);
+  assert.equal(prompt.includes('Write independent marker s5-ops/e2e-001.txt'), true);
+  const substituted = verifySessionInstruction({ ...built.instruction, goal: 'substituted goal' }, { taskId: 'tecp-s5-e2e-001' });
+  assert.equal(substituted.ok, false);
+  const expanded = buildSessionInstruction({
+    ...built.instruction,
+    fileAllowlist: ['s5-ops/e2e-001.txt', 's5-ops/extra.txt'],
+  });
+  assert.equal(expanded.ok, true);
+  assert.notEqual(expanded.instruction.digest, built.instruction.digest);
+});
+
+test('intercepted launcher remains invokedProvider false', async () => {
+  const result = await launchGovernedLocalAgent({ slot: 1, allowOperationalLaunch: false });
+  assert.equal(result.invokedProvider === true, false);
 });
