@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Root-owned S5 external bridge. PEERCRED identifies callers. Not setuid."""
+import json
+import os
+import pwd
+import socket
+import struct
+import subprocess
+import sys
+
+SO_PEERCRED = 17
+MAX_REQUEST = 64 * 1024
+LIVE_PROVISIONING_UIDS = {0, 1000}
+
+
+def peercred(conn):
+    raw = conn.getsockopt(socket.SOL_SOCKET, SO_PEERCRED, struct.calcsize("3i"))
+    pid, uid, gid = struct.unpack("3i", raw)
+    return {"pid": pid, "uid": uid, "gid": gid}
+
+
+def node_bin():
+    configured = os.environ.get("TECP_S5_NODE")
+    if configured:
+        return configured
+    installed = "/usr/local/lib/tecp-s5/node/bin/node"
+    if os.path.exists(installed):
+        return installed
+    return "node"
+
+
+def handler_path():
+    configured = os.environ.get("TECP_S5_BRIDGE_HANDLER")
+    if configured:
+        return configured
+    installed = "/usr/local/lib/tecp-s5/srcroot/tecp-s5-runtime/src/externalBridgeBroker.js"
+    if os.path.exists(installed):
+        return installed
+    here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(here, "..", "src", "externalBridgeBroker.js")
+
+
+def allowed_uid(uid):
+    if uid in LIVE_PROVISIONING_UIDS:
+        return True
+    isolated = os.environ.get("TECP_S5_ISOLATED_TEST") == "1"
+    root = os.environ.get("TECP_S5_TEST_ROOT", "")
+    if isolated and root.startswith("/tmp") and uid == os.geteuid():
+        return True
+    return False
+
+
+def handle(request, peer):
+    proc = subprocess.run(
+        [node_bin(), handler_path()],
+        input=json.dumps({"request": request, "peer": peer}).encode("utf-8"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+        env=os.environ.copy(),
+    )
+    stdout = proc.stdout.decode("utf-8", errors="replace").strip()
+    if stdout:
+        try:
+            return json.loads(stdout.splitlines()[-1])
+        except json.JSONDecodeError:
+            pass
+    return {"ok": False, "code": "BRIDGE_HANDLER_FAILED"}
+
+
+def main():
+    if os.geteuid() != 0 and os.environ.get("TECP_S5_ISOLATED_TEST") != "1":
+        print("TECP_S5_BRIDGE_REQUIRES_ROOT", file=sys.stderr)
+        return 2
+    socket_path = os.environ.get("TECP_S5_BRIDGE_SOCKET", "/var/lib/tecp-s5/bridge.sock")
+    if os.path.exists(socket_path):
+        os.unlink(socket_path)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(socket_path)
+    os.chmod(socket_path, 0o660)
+    if os.geteuid() == 0:
+        try:
+            provisioning = pwd.getpwuid(1000)
+            os.chown(socket_path, 0, provisioning.pw_gid)
+        except KeyError:
+            print("TECP_S5_BRIDGE_PROVISIONING_GROUP_MISSING", file=sys.stderr)
+            return 2
+    server.listen(16)
+    while True:
+        conn, _ = server.accept()
+        try:
+            creds = peercred(conn)
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+                if len(data) > MAX_REQUEST:
+                    conn.sendall(b'{"ok":false,"code":"BRIDGE_REQUEST_TOO_LARGE"}\n')
+                    data = b""
+                    break
+            if not data:
+                continue
+            if not allowed_uid(creds["uid"]):
+                conn.sendall(b'{"ok":false,"code":"BRIDGE_CALLER_UNAUTHORIZED"}\n')
+                continue
+            request = json.loads(data.decode("utf-8") or "{}")
+            payload = handle(request, creds)
+            conn.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        except Exception:
+            try:
+                conn.sendall(b'{"ok":false,"code":"BRIDGE_FAIL_CLOSED"}\n')
+            except Exception:
+                pass
+        finally:
+            conn.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
