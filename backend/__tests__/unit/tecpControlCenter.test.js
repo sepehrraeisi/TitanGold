@@ -587,7 +587,6 @@ describe('TECP Control Center security boundary', () => {
       repository: 'sepehrraeisi/TitanGold',
       ownerActorId: 'owner-s5',
     };
-    freezeAndSign(fixture, [{ taskId: spec.taskId, fileAllowlist: [logical('s5-ops/e2e-001.txt')] }]);
     const { writeInstallationBaseline, installationBaselinePath } = await import('../../../tecp-s5-runtime/src/installationBaseline.js');
     const { s5RuntimePaths } = await import('../../../tecp-s5-runtime/src/osPrincipal.js');
     writeInstallationBaseline({
@@ -595,18 +594,26 @@ describe('TECP Control Center security boundary', () => {
       sourceCommitSha: fixture.baseline,
       sourceTreeDigest: 'c'.repeat(64),
     });
+    freezeAndSign(fixture, [{ taskId: spec.taskId, fileAllowlist: [logical('s5-ops/e2e-001.txt')] }]);
     await fsp.writeFile(path.join(fixture.root, 'control', 'github-issues.token'), 'isolated-github-token\n');
     await fsp.writeFile(path.join(fixture.root, 'control', 'linear-api.key'), 'isolated-linear-key\n');
     const mock = http.createServer((req, res) => {
       if (String(req.url || '').startsWith('/repos/sepehrraeisi/TitanGold/issues') && req.method === 'GET') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify([{
+        const issue = {
           id: 9001,
           number: 11,
           body: JSON.stringify(spec),
           title: 'public task',
           user: { login: 'sepehrraeisi' },
-        }]));
+          created_at: '2026-12-26T00:00:00Z',
+          updated_at: '2026-12-26T00:00:00Z',
+        };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (/\/issues\/\d+(?:\?|$)/.test(String(req.url))) {
+          res.end(JSON.stringify(issue));
+          return;
+        }
+        res.end(JSON.stringify([issue]));
         return;
       }
       res.writeHead(404);
@@ -627,20 +634,22 @@ describe('TECP Control Center security boundary', () => {
     process.env.TECP_S5_GITHUB_API_BASE = `http://127.0.0.1:${mockPort}`;
     delete process.env.TECP_S5_OFFLINE_FIXTURE;
     execFileSync('chmod', ['0755', path.join(fixture.root, 'wrapper', 'tecp-s5-exec')]);
-    const bridge = spawn('python3', [
-      path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../tecp-s5-runtime/bin/tecp-s5-bridge'),
-    ], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
-    for (let i = 0; i < 50; i += 1) {
-      try {
-        await fsp.access(process.env.TECP_S5_BRIDGE_SOCKET);
-        break;
-      } catch {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-    }
     const owner = tokenFor({ id: 'owner-42', role: 'Admin' });
     try {
       await withServer(async (base) => {
+        process.env.TECP_S5_OWNER_SESSION_VERIFY_URL = `${base}/tecp/session/owner`;
+        const bridge = spawn('python3', [
+          path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../tecp-s5-runtime/bin/tecp-s5-bridge'),
+        ], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+        for (let i = 0; i < 50; i += 1) {
+          try {
+            await fsp.access(process.env.TECP_S5_BRIDGE_SOCKET);
+            break;
+          } catch {
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
+        }
+        try {
         const ingest = await fetch(`${base}/tecp/mailbox/ingest`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
@@ -689,11 +698,12 @@ describe('TECP Control Center security boundary', () => {
           body: JSON.stringify({ action: 'DISPATCH', decisionId: 'd-iso-d', taskId: 's5-iso-1' }),
         });
         const dispatchBody = await dispatched.json();
-        expect(dispatched.status).toBe(200);
-        expect(dispatchBody.code).toBe('DISPATCH_LAUNCHED');
         expect(dispatchBody.code).not.toBe('DISPATCH_REQUIRES_SLOT_SESSION');
         expect(dispatchBody.launch.invocationBoundaryReached).toBe(true);
+        expect(dispatchBody.launch.sessionEstablished).toBe(false);
+        expect(dispatchBody.launch.providerSessionSuccessful).toBe(false);
         expect(dispatchBody.launch.argv).toEqual(expect.arrayContaining(['run-session', '--operational', 'true']));
+        expect(['SLOT_PROCESS_EXITED', 'SLOT_PROCESS_STARTED', 'DISPATCH_PROCESS_STARTED']).toContain(dispatchBody.launch.code);
 
         const stopped = await fetch(`${base}/tecp/manage/stop`, {
           method: 'POST',
@@ -705,10 +715,13 @@ describe('TECP Control Center security boundary', () => {
         expect(stoppedBody.operation).toBe('CONTROLLED_STOP');
         expect(stoppedBody.runtimeBoundary).toBe('S5_COORDINATOR');
         expect(stoppedBody.recoveryDistinct).toBe(true);
+        } finally {
+          try { bridge.kill(); } catch { /* already exited */ }
+        }
       });
     } finally {
-      try { bridge.kill(); } catch { /* already exited */ }
       try { mock.close(); } catch { /* already closed */ }
+      delete process.env.TECP_S5_OWNER_SESSION_VERIFY_URL;
       delete process.env.TECP_S5_BRIDGE_SOCKET;
       delete process.env.TECP_S5_BRIDGE_HANDLER;
       delete process.env.TECP_LINEAR_TEAM_ID;

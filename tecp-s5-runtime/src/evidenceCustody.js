@@ -47,6 +47,10 @@ export function acceptedEvidenceStores(paths = s5RuntimePaths()) {
     paths.dataDir,
     path.join(paths.dataDir, 'mailbox'),
     path.join(paths.dataDir, 'outbound-mutations.jsonl'),
+    path.join(paths.controlDir, 'outbound-mutations.jsonl'),
+    path.join(paths.controlDir, 'bridge-mutation-locks'),
+    path.join(paths.controlDir, 'slot-locks'),
+    path.join(paths.controlDir, 'slot-launches'),
     paths.evidenceDir,
     paths.decisionsLog,
   ];

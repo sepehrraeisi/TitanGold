@@ -92,6 +92,26 @@ function fiveUnavailableSlots() {
   }));
 }
 
+function requireOwnerSession(req, res, next) {
+  const binding = resolveOwnerIdentityBinding(process.env);
+  const decision = authorizeOwnerDecision({
+    authenticatedUser: req.user,
+    sessionValid: true,
+    requiredRole: 'Admin',
+    ownerBinding: binding,
+    decision: {
+      decisionId: 'session-owner',
+      action: 'SESSION_VERIFY',
+    },
+  });
+  if (!decision.ok) {
+    const status = decision.code === 'OWNER_IDENTITY_UNRESOLVED' ? 503 : 403;
+    return res.status(status).json({ error: decision.code, code: decision.code });
+  }
+  req.ownerDecision = decision;
+  return next();
+}
+
 function orchestratorFor(dataDir) {
   return createS5ProductOrchestrator({ dataDir, env: process.env });
 }
@@ -106,6 +126,16 @@ function rejectForbiddenFields(body, res) {
 
 router.use(authenticate);
 router.use(requireValidSession);
+
+router.get('/session/owner', requireOwnerSession, async (req, res) => {
+  return res.json({
+    ok: true,
+    ownerUserId: req.ownerDecision.ownerUserId,
+    role: req.user && req.user.role,
+    sessionValid: true,
+    authorityClass: 'AUTHENTICATED_OWNER_DECISION',
+  });
+});
 
 router.get('/observation', async (req, res) => {
   const configured = configuredDataDir();
@@ -258,6 +288,7 @@ router.post('/manage/authorize', requireOwnerManagement, async (req, res) => {
       requestId: req.body?.requestId,
       taskId: req.body?.taskId,
       ownerDecision: req.ownerDecision,
+      sessionToken: req.token,
     });
     return res.status(authorized.ok ? 200 : 400).json(authorized);
   } catch (err) {
@@ -310,6 +341,7 @@ router.post('/manage/accept', requireOwnerManagement, async (req, res) => {
       taskId: req.body?.taskId,
       ownerDecision: req.ownerDecision,
       acknowledgement: req.body?.note || null,
+      sessionToken: req.token,
     });
     return res.status(accepted.ok ? 200 : 400).json(accepted);
   } catch (err) {
@@ -327,6 +359,7 @@ router.post('/manage/reject', requireOwnerManagement, async (req, res) => {
       taskId: req.body?.taskId,
       ownerDecision: req.ownerDecision,
       reason: req.body?.reason || null,
+      sessionToken: req.token,
     });
     return res.status(rejected.ok ? 200 : 400).json(rejected);
   } catch (err) {
@@ -377,6 +410,7 @@ router.post('/manage/recover', requireOwnerManagement, async (req, res) => {
       taskId: req.body?.taskId,
       ownerDecision: req.ownerDecision,
       reason: req.body?.reason || 'OWNER_AUTHORIZED_RECOVERY',
+      sessionToken: req.token,
     });
     return res.status(recovered.ok ? 200 : 400).json(recovered);
   } catch (err) {

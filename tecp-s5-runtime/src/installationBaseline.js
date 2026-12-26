@@ -5,7 +5,7 @@
 
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 
 export const S5_INSTALLATION_BASELINE_KIND = 'TECP_S5_INSTALLATION_BASELINE_V1';
@@ -61,11 +61,59 @@ export function writeInstallationBaseline({
 }
 
 function ownerModeOk(filePath, isolated) {
+  const link = lstatSync(filePath);
+  if (link.isSymbolicLink()) return { ok: false, code: 'INSTALLATION_BASELINE_SYMLINK' };
   const st = statSync(filePath);
+  if (!st.isFile()) return { ok: false, code: 'INSTALLATION_BASELINE_NOT_REGULAR_FILE' };
   if (isolated) return { ok: true };
   if (st.uid !== 0) return { ok: false, code: 'INSTALLATION_BASELINE_NOT_ROOT_OWNED' };
   if ((st.mode & 0o022) !== 0) return { ok: false, code: 'INSTALLATION_BASELINE_WRITABLE' };
   return { ok: true };
+}
+
+function git(root, args) {
+  return execFileSync('git', ['-c', `safe.directory=${root}`, '-C', root, ...args], {
+    encoding: 'utf8',
+    timeout: 30_000,
+  }).trim();
+}
+
+export function verifyInstalledBaselineIntegrity(paths, baseline) {
+  if (!paths || !baseline || !baseline.ok) {
+    return { ok: false, code: 'INSTALLATION_BASELINE_REQUIRED' };
+  }
+  if (paths.isolated) {
+    for (const slot of paths.slots || []) {
+      const gitDir = path.join(slot.worktreePath, '.git');
+      if (!existsSync(gitDir)) continue;
+      const head = git(slot.worktreePath, ['rev-parse', 'HEAD']);
+      if (head !== baseline.sourceCommitSha) {
+        return { ok: false, code: 'STALE_INSTALLATION_BASELINE', slot: slot.slot, head };
+      }
+    }
+    return { ok: true, code: 'OK' };
+  }
+  const sourceRoot = paths.implementationClone;
+  if (existsSync(path.join(sourceRoot, '.git'))) {
+    const dirty = git(sourceRoot, ['status', '--porcelain']);
+    if (dirty) return { ok: false, code: 'INSTALLATION_SOURCE_DIRTY' };
+    const observed = observeSourceIdentity(sourceRoot);
+    if (observed.sourceCommitSha !== baseline.sourceCommitSha) {
+      return { ok: false, code: 'STALE_INSTALLATION_BASELINE' };
+    }
+    if (observed.sourceTreeDigest !== baseline.sourceTreeDigest) {
+      return { ok: false, code: 'INSTALLATION_SOURCE_TREE_MISMATCH' };
+    }
+  }
+  for (const slot of paths.slots || []) {
+    const gitDir = path.join(slot.worktreePath, '.git');
+    if (!existsSync(gitDir)) continue;
+    const head = git(slot.worktreePath, ['rev-parse', 'HEAD']);
+    if (head !== baseline.sourceCommitSha) {
+      return { ok: false, code: 'STALE_INSTALLATION_BASELINE', slot: slot.slot, head };
+    }
+  }
+  return { ok: true, code: 'OK' };
 }
 
 export function readInstallationBaseline(paths) {
@@ -102,7 +150,11 @@ export function readInstallationBaseline(paths) {
 export function requireLiveInstallationBaseline(paths) {
   if (paths && paths.isolated) {
     const isolated = readInstallationBaseline(paths);
-    if (isolated.ok) return isolated;
+    if (isolated.ok) {
+      const integrity = verifyInstalledBaselineIntegrity(paths, isolated);
+      if (!integrity.ok) return integrity;
+      return isolated;
+    }
     if (process.env.TECP_S5_TEST_BASELINE_SHA) {
       return {
         ok: true,
@@ -114,5 +166,9 @@ export function requireLiveInstallationBaseline(paths) {
     }
     return isolated;
   }
-  return readInstallationBaseline(paths);
+  const live = readInstallationBaseline(paths);
+  if (!live.ok) return live;
+  const integrity = verifyInstalledBaselineIntegrity(paths, live);
+  if (!integrity.ok) return integrity;
+  return live;
 }

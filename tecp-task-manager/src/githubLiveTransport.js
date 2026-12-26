@@ -7,11 +7,16 @@ import net from 'node:net';
 import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 
+function isolatedTestBoundary(env = process.env) {
+  return env.TECP_S5_ISOLATED_TEST === '1'
+    && String(env.TECP_S5_TEST_ROOT || '').startsWith('/tmp');
+}
+
 function bridgeSocketPath(env = process.env) {
-  if (typeof env.TECP_S5_BRIDGE_SOCKET === 'string' && env.TECP_S5_BRIDGE_SOCKET.trim()) {
+  if (isolatedTestBoundary(env) && typeof env.TECP_S5_BRIDGE_SOCKET === 'string' && env.TECP_S5_BRIDGE_SOCKET.trim()) {
     return env.TECP_S5_BRIDGE_SOCKET.trim();
   }
-  if (env.TECP_S5_ISOLATED_TEST === '1' && env.TECP_S5_TEST_ROOT) {
+  if (isolatedTestBoundary(env) && env.TECP_S5_TEST_ROOT) {
     return `${env.TECP_S5_TEST_ROOT.replace(/\/$/, '')}/bridge.sock`;
   }
   return '/var/lib/tecp-s5/bridge.sock';

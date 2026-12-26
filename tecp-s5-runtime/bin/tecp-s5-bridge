@@ -19,9 +19,18 @@ def peercred(conn):
     return {"pid": pid, "uid": uid, "gid": gid}
 
 
+def isolated_test_boundary():
+    return (
+        os.environ.get("TECP_S5_ISOLATED_TEST") == "1"
+        and str(os.environ.get("TECP_S5_TEST_ROOT", "")).startswith("/tmp")
+    )
+
+
 def node_bin():
     configured = os.environ.get("TECP_S5_NODE")
     if configured:
+        if not isolated_test_boundary():
+            raise SystemExit("TECP_S5_NODE_OVERRIDE_FORBIDDEN")
         return configured
     installed = "/usr/local/lib/tecp-s5/node/bin/node"
     if os.path.exists(installed):
@@ -32,6 +41,8 @@ def node_bin():
 def handler_path():
     configured = os.environ.get("TECP_S5_BRIDGE_HANDLER")
     if configured:
+        if not isolated_test_boundary():
+            raise SystemExit("TECP_S5_BRIDGE_HANDLER_OVERRIDE_FORBIDDEN")
         return configured
     installed = "/usr/local/lib/tecp-s5/srcroot/tecp-s5-runtime/src/externalBridgeBroker.js"
     if os.path.exists(installed):

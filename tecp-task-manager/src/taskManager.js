@@ -2155,13 +2155,9 @@ export function createS5ProductOrchestrator({
       const { s5RuntimePaths } = await import('../../tecp-s5-runtime/src/osPrincipal.js');
       const paths = s5RuntimePaths();
       if (!paths.isolated) {
-        // Live control custody is root-owned. The non-root Control Center
-        // persists Owner authorization on the task and mailbox receipt; the
-        // root bridge independently records the verified decision log.
         return;
       }
-      await fsp.mkdir(path.dirname(paths.decisionsLog), { recursive: true, mode: 0o700 });
-      await fsp.appendFile(paths.decisionsLog, record);
+      // Isolated authority log is written only by the bridge RECORD path.
     } catch (err) {
       const error = new Error(err && err.message ? err.message : 'OWNER_DECISION_LOG_WRITE_FAILED');
       error.code = 'OWNER_DECISION_LOG_WRITE_FAILED';
@@ -2281,7 +2277,7 @@ export function createS5ProductOrchestrator({
     });
   }
 
-  async function archiveBeforeCleanup(taskId, ownerDecision) {
+  async function archiveBeforeCleanup(taskId, ownerDecision, sessionToken) {
     if (env.TECP_S5_OFFLINE_FIXTURE === '1') {
       return { ok: true, code: 'OFFLINE_FIXTURE_NO_LIVE_CUSTODY' };
     }
@@ -2299,6 +2295,7 @@ export function createS5ProductOrchestrator({
       taskId,
       ownerDecisionId: boundDecisionId,
       grantJti: grant.grantId,
+      sessionToken: isolatedOwnerSessionToken(sessionToken),
     });
   }
 
@@ -2309,7 +2306,14 @@ export function createS5ProductOrchestrator({
       return { ok: false, code: (polled && polled.code) || 'BRIDGE_HELPER_ABSENT' };
     }
     const ingested = [];
+    const { s5RuntimePaths } = await import('../../tecp-s5-runtime/src/osPrincipal.js');
+    const runtimePaths = s5RuntimePaths();
     for (const issue of polled.issues || []) {
+      if (!runtimePaths.isolated && env.TECP_S5_OFFLINE_FIXTURE !== '1') {
+        const result = await bridge.ingestMailbox(issue);
+        ingested.push(result);
+        continue;
+      }
       const result = await ingestMailboxRequest({
         requestId: issue.requestId,
         author: issue.author,
@@ -2383,10 +2387,19 @@ export function createS5ProductOrchestrator({
     });
   }
 
+  function isolatedOwnerSessionToken(explicit) {
+    if (explicit) return explicit;
+    if (env.TECP_S5_ISOLATED_TEST === '1' && String(env.TECP_S5_TEST_ROOT || '').startsWith('/tmp')) {
+      return env.TECP_S5_OWNER_SESSION_TOKEN || null;
+    }
+    return null;
+  }
+
   async function authorizeOwnerExecution({
     requestId,
     taskId,
     ownerDecision,
+    sessionToken,
     nowMs,
   } = {}) {
     if (!ownerDecision || ownerDecision.ok !== true) {
@@ -2402,6 +2415,54 @@ export function createS5ProductOrchestrator({
       }
       if (status.task.mailboxRequestId && requestId && status.task.mailboxRequestId !== requestId) {
         return { ok: false, code: 'MAILBOX_TASK_CORRELATION_MISMATCH' };
+      }
+      if (env.TECP_S5_OFFLINE_FIXTURE !== '1') {
+        if (ownerDecision.authorityClass !== 'AUTHENTICATED_OWNER_DECISION' || !ownerDecision.ownerUserId) {
+          return { ok: false, code: 'AUTHENTICATED_OWNER_DECISION_REQUIRED' };
+        }
+        await writeJsonFile(path.join(dataDir, 'owner-authorization-intents', `${taskId}.json`), {
+          kind: 'S5_OWNER_AUTHORIZATION_INTENT',
+          taskId,
+          decisionId: ownerDecision.decisionId,
+          ownerUserId: ownerDecision.ownerUserId,
+          authorityClass: ownerDecision.authorityClass,
+          action: ownerDecision.action || 'AUTHORIZE',
+          requestedAtMs: Number.isFinite(nowMs) ? nowMs : Date.now(),
+        });
+        const bridge = createGithubMailboxBridge({ env });
+        const ownerSessionToken = isolatedOwnerSessionToken(sessionToken);
+        let recorded = await bridge.recordOwnerDecision({
+          taskId,
+          ownerDecisionId: ownerDecision.decisionId,
+          ownerDecision,
+          grantJti: grant.grantId,
+          mailboxRequestId: requestId || status.task.mailboxRequestId,
+          sessionToken: ownerSessionToken,
+        });
+        if ((!recorded || recorded.code === 'BRIDGE_HELPER_ABSENT')
+          && env.TECP_S5_ISOLATED_TEST === '1') {
+          const { handleBridgeRequest } = await import('../../tecp-s5-runtime/src/externalBridgeBroker.js');
+          recorded = await handleBridgeRequest({
+            peer: { uid: typeof process.getuid === 'function' ? process.getuid() : null },
+            request: {
+              op: 'RECORD_OWNER_DECISION',
+              taskId,
+              ownerDecisionId: ownerDecision.decisionId,
+              ownerDecision,
+              grantJti: grant.grantId,
+              mailboxRequestId: requestId || status.task.mailboxRequestId,
+              sessionToken: ownerSessionToken,
+              requestId: randomUUID(),
+            },
+          });
+        }
+        if (!recorded || recorded.ok !== true) {
+          return {
+            ok: false,
+            code: (recorded && recorded.code) || 'OWNER_DECISION_LOG_REQUIRED',
+            recorded,
+          };
+        }
       }
       const bound = await manager.bindOwnerAuthorization({
         taskId,
@@ -2484,6 +2545,22 @@ export function createS5ProductOrchestrator({
         nowMs,
         grant,
       });
+      const claimed = await withManager((manager) => manager.status({ taskId }));
+      const fencingToken = claimed && claimed.ok && claimed.task && claimed.task.lease
+        ? claimed.task.lease.leaseKey
+        : null;
+      if (fencingToken) {
+        await writeJsonFile(path.join(dataDir, 'dispatch-intents', `${taskId}.json`), {
+          kind: 'S5_DISPATCH_INTENT',
+          taskId,
+          grantId: grant.grantId,
+          requestedAtMs: Number.isFinite(nowMs) ? nowMs : Date.now(),
+          awaitingSlotSession: true,
+          slotPeerRequired: true,
+          controlCenterDoesNotImpersonateSlot: true,
+          fencingToken,
+        });
+      }
       const coordinatorOk = requested && (
         requested.ok === true
         || requested.code === 'DISPATCH_REQUIRES_SLOT_SESSION'
@@ -2509,14 +2586,30 @@ export function createS5ProductOrchestrator({
           launch: launched,
           intentPreserved: true,
           taskMarkedSuccessful: false,
+          sessionEstablished: false,
+          providerSessionSuccessful: false,
+        };
+      }
+      if (launched.code !== 'SLOT_PROCESS_STARTED') {
+        return {
+          ok: false,
+          code: launched.code || 'SLOT_PROCESS_NOT_STARTED',
+          coordinatorDispatch: requested.coordinatorDispatch || requested,
+          launch: launched,
+          intentPreserved: true,
+          taskMarkedSuccessful: false,
+          sessionEstablished: false,
+          providerSessionSuccessful: false,
         };
       }
       return {
         ok: true,
-        code: 'DISPATCH_LAUNCHED',
+        code: 'DISPATCH_PROCESS_STARTED',
         coordinatorDispatch: requested.coordinatorDispatch || requested,
         launch: launched,
         controlCenterDoesNotImpersonateSlot: true,
+        sessionEstablished: false,
+        providerSessionSuccessful: false,
       };
     }
     return withManager((manager) => resolved.runtime.dispatch({
@@ -2575,10 +2668,69 @@ export function createS5ProductOrchestrator({
     });
   }
 
-  async function acceptOwnerResult({ taskId, ownerDecision, acknowledgement, nowMs } = {}) {
+  async function recordOwnerResultOnBridge({ taskId, ownerDecision, authorizeDecisionId, sessionToken }) {
+    if (env.TECP_S5_OFFLINE_FIXTURE === '1') return { ok: true, code: 'OFFLINE_FIXTURE_NO_LIVE_RESULT_LOG' };
+    if (!ownerDecision || ownerDecision.authorityClass !== 'AUTHENTICATED_OWNER_DECISION' || !ownerDecision.ownerUserId) {
+      return { ok: false, code: 'AUTHENTICATED_OWNER_DECISION_REQUIRED' };
+    }
+    const grant = await loadMissionGrant(dataDir, env);
+    if (!grant.ok) return grant;
+    await writeJsonFile(path.join(dataDir, 'owner-result-intents', `${taskId}.json`), {
+      kind: 'S5_OWNER_RESULT_INTENT',
+      taskId,
+      decisionId: ownerDecision.decisionId,
+      ownerUserId: ownerDecision.ownerUserId,
+      authorityClass: ownerDecision.authorityClass,
+      action: ownerDecision.action || 'ACCEPT',
+      authorizeDecisionId: authorizeDecisionId || null,
+      requestedAtMs: Date.now(),
+    });
+    const bridge = createGithubMailboxBridge({ env });
+    const ownerSessionToken = isolatedOwnerSessionToken(sessionToken);
+    let recorded = await bridge.recordOwnerResult({
+      taskId,
+      ownerDecisionId: ownerDecision.decisionId,
+      authorizeDecisionId,
+      ownerDecision,
+      grantJti: grant.grantId,
+      sessionToken: ownerSessionToken,
+    });
+    if ((!recorded || recorded.code === 'BRIDGE_HELPER_ABSENT')
+      && env.TECP_S5_ISOLATED_TEST === '1') {
+      const { handleBridgeRequest } = await import('../../tecp-s5-runtime/src/externalBridgeBroker.js');
+      recorded = await handleBridgeRequest({
+        peer: { uid: typeof process.getuid === 'function' ? process.getuid() : null },
+        request: {
+          op: 'RECORD_OWNER_RESULT',
+          taskId,
+          ownerDecisionId: ownerDecision.decisionId,
+          authorizeDecisionId,
+          ownerDecision,
+          grantJti: grant.grantId,
+          sessionToken: ownerSessionToken,
+          requestId: randomUUID(),
+        },
+      });
+    }
+    if (!recorded || recorded.ok !== true) {
+      return { ok: false, code: (recorded && recorded.code) || 'OWNER_RESULT_LOG_REQUIRED', recorded };
+    }
+    return recorded;
+  }
+
+  async function acceptOwnerResult({ taskId, ownerDecision, acknowledgement, sessionToken, nowMs } = {}) {
     if (!ownerDecision || ownerDecision.ok !== true) {
       return { ok: false, code: 'OWNER_DECISION_REQUIRED' };
     }
+    const status = await withManager((manager) => manager.status({ taskId }));
+    if (!status.ok) return status;
+    const recorded = await recordOwnerResultOnBridge({
+      taskId,
+      ownerDecision: { ...ownerDecision, action: ownerDecision.action || 'ACCEPT' },
+      authorizeDecisionId: status.task.ownerAuthorization && status.task.ownerAuthorization.decisionId,
+      sessionToken,
+    });
+    if (!recorded.ok) return recorded;
     return withManager((manager) => manager.acceptLocalUnpublishedVerified({
       taskId,
       actorId: 'owner-s5',
@@ -2588,10 +2740,19 @@ export function createS5ProductOrchestrator({
     }));
   }
 
-  async function rejectOwnerResult({ taskId, ownerDecision, reason, nowMs } = {}) {
+  async function rejectOwnerResult({ taskId, ownerDecision, reason, sessionToken, nowMs } = {}) {
     if (!ownerDecision || ownerDecision.ok !== true) {
       return { ok: false, code: 'OWNER_DECISION_REQUIRED' };
     }
+    const status = await withManager((manager) => manager.status({ taskId }));
+    if (!status.ok) return status;
+    const recorded = await recordOwnerResultOnBridge({
+      taskId,
+      ownerDecision: { ...ownerDecision, action: 'REJECT' },
+      authorizeDecisionId: status.task.ownerAuthorization && status.task.ownerAuthorization.decisionId,
+      sessionToken,
+    });
+    if (!recorded.ok) return recorded;
     return withManager((manager) => manager.rejectLocalUnpublishedVerified({
       taskId,
       actorId: 'owner-s5',
@@ -2615,9 +2776,15 @@ export function createS5ProductOrchestrator({
       }
       const completed = task.status === 'OWNER_ACCEPTED';
       const rejected = task.status === 'OWNER_REJECTED';
-      const failed = task.status === 'FAILED' || task.status === 'UNCERTAIN_RUNNING'
-        || task.status === 'RECOVERY_REQUIRED';
-      if (!completed && !rejected && !failed && task.status !== 'LOCAL_UNPUBLISHED_VERIFIED') {
+      if (!completed && !rejected && task.status !== 'LOCAL_UNPUBLISHED_VERIFIED') {
+        if (task.status === 'FAILED' || task.status === 'UNCERTAIN_RUNNING'
+          || task.status === 'RECOVERY_REQUIRED') {
+          return {
+            ok: false,
+            code: 'OWNER_DECISION_REQUIRED_BEFORE_COMPLETION_DELIVERY',
+            status: task.status,
+          };
+        }
         return { ok: false, code: 'RESULT_NOT_READY', status: task.status };
       }
       if (task.status === 'LOCAL_UNPUBLISHED_VERIFIED') {
@@ -2632,10 +2799,10 @@ export function createS5ProductOrchestrator({
         taskId: task.taskId,
         status: task.status,
         completed,
-        failed: failed || rejected,
+        failed: rejected,
         summary: completed
           ? 'Owner accepted verified local unpublished evidence'
-          : (rejected ? 'Owner rejected the task' : 'Task ended without successful completion'),
+          : 'Owner rejected the task',
         githubCorrelation: task.githubCorrelation,
         linearCorrelation: task.linearCorrelation,
         evidencePresent: Boolean(task.localUnpublished || task.evidence),
@@ -2735,13 +2902,19 @@ export function createS5ProductOrchestrator({
     deliverMailboxResult,
     controlledStop,
     recoverTask: async (args) => {
-      const archived = await archiveBeforeCleanup(args && args.taskId, args && args.ownerDecision);
+      const archived = await archiveBeforeCleanup(
+        args && args.taskId,
+        args && args.ownerDecision,
+        args && args.sessionToken,
+      );
       if (!archived.ok && env.TECP_S5_OFFLINE_FIXTURE !== '1') {
         return archived;
       }
       return recoverTask(args);
     },
-    archiveEvidence: async ({ taskId, ownerDecision } = {}) => archiveBeforeCleanup(taskId, ownerDecision),
+    archiveEvidence: async ({ taskId, ownerDecision, sessionToken } = {}) => (
+      archiveBeforeCleanup(taskId, ownerDecision, sessionToken)
+    ),
     rejectSameUidCliAsOwnerIdentity,
   };
 }

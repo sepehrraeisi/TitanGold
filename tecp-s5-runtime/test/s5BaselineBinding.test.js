@@ -83,6 +83,19 @@ test('tampered isolated baseline content fail-closes', () => {
   assert.equal(raw.sourceCommitSha, fixture.baseline);
 });
 
+test('isolated baseline rejects a stale worktree HEAD', () => {
+  const fixture = makeIsolatedRoot();
+  const paths = s5RuntimePaths();
+  writeInstallationBaseline({
+    filePath: installationBaselinePath(paths),
+    sourceCommitSha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    sourceTreeDigest: 'a'.repeat(64),
+  });
+  const loaded = requireLiveInstallationBaseline(paths);
+  assert.equal(loaded.ok, false);
+  assert.equal(loaded.code, 'STALE_INSTALLATION_BASELINE');
+});
+
 test('live wrapper consumes installation baseline before the worktree HEAD check', () => {
   const wrapper = readSource(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'tecp-s5-exec'), 'utf8');
   const baselineRead = wrapper.indexOf('require_root_file "$BASELINE_FILE" BASELINE');
@@ -98,4 +111,14 @@ test('live bridge socket is bound to the provisioning UID group', () => {
   assert.equal(bridge.includes('pwd.getpwuid(1000)'), true);
   assert.equal(bridge.includes('os.chown(socket_path, 0, provisioning.pw_gid)'), true);
   assert.equal(bridge.includes('os.chmod(socket_path, 0o660)'), true);
+  assert.equal(bridge.includes('TECP_S5_BRIDGE_HANDLER_OVERRIDE_FORBIDDEN'), true);
+});
+
+test('installer rejects dirty source and starts the committed bridge path', () => {
+  const installer = readSource(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'install-s5-isolation.sh'), 'utf8');
+  assert.equal(installer.includes('S5_INSTALL_DIRTY_SOURCE'), true);
+  assert.equal(installer.includes('/usr/local/sbin/tecp-s5-bridge'), true);
+  assert.equal(installer.includes('nohup /usr/local/sbin/tecp-s5-bridge'), true);
+  assert.equal(installer.includes('/var/lib/tecp-s5-control/slot-locks'), true);
+  assert.equal(installer.includes('/var/lib/tecp-s5-control/slot-launches'), true);
 });

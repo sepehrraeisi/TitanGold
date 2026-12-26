@@ -136,7 +136,19 @@ if [[ "$HEAD" != "$BASELINE" ]]; then
   echo "TECP_S5_WORKTREE_HEAD_MISMATCH" >&2
   exit 2
 fi
-
+TREE_DIGEST="$(python3 - "$BASELINE_FILE" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+digest = doc.get("sourceTreeDigest")
+if not isinstance(digest, str) or len(digest) != 64:
+    raise SystemExit("TECP_S5_BASELINE_TREE_DIGEST_INVALID")
+print(digest)
+PY
+)"
+if [[ -z "$TREE_DIGEST" ]]; then
+  echo "TECP_S5_BASELINE_TREE_DIGEST_MISSING" >&2
+  exit 2
+fi
 require_root_file "$GRANT" GRANT
 require_root_file "$TRUST_PUB" TRUST_PUB
 require_root_file "$TRUST_KID" TRUST_KID
@@ -157,6 +169,19 @@ fi
 require_root_file "$REVOKED" REVOKED
 require_root_file "$CONSUMED" CONSUMED
 require_root_file "$FREEZE" FREEZE
+FREEZE_BASELINE="$(python3 - "$FREEZE" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+print(doc.get("baselineSha") or "")
+print(doc.get("sourceTreeDigest") or "")
+PY
+)"
+FREEZE_SHA="$(printf '%s\n' "$FREEZE_BASELINE" | sed -n '1p')"
+FREEZE_TREE="$(printf '%s\n' "$FREEZE_BASELINE" | sed -n '2p')"
+if [[ "$FREEZE_SHA" != "$BASELINE" || "$FREEZE_TREE" != "$TREE_DIGEST" ]]; then
+  echo "TECP_S5_FREEZE_BASELINE_MISMATCH" >&2
+  exit 2
+fi
 
 exec 4<"$GRANT"
 exec 5<"$TRUST_PUB"
