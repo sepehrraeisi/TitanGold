@@ -24,11 +24,13 @@ vi.mock('../../../../services/api.ts', () => ({
         githubCorrelation: null,
         linearCorrelation: null,
       }],
-      slots: [1, 2, 3, 4, 5].map((slot) => ({ slot, projection: 'IDLE', taskId: null, resources: { measurable: false } })),
+      slots: [1, 2, 3, 4, 5].map((slot) => ({ slot, projection: 'UNAVAILABLE', taskId: null, resources: { measurable: false } })),
     },
   })),
   createTecpControlCenterTask: vi.fn(),
   stopTecpControlCenterTask: vi.fn(),
+  acceptTecpControlCenterTask: vi.fn(),
+  rejectTecpControlCenterTask: vi.fn(),
 }));
 
 describe('TecpControlCenter', () => {

@@ -31,6 +31,17 @@ test('expired heartbeat or missing process is uncertain, never success', () => {
   assert.equal(gone.inferredSuccessFromProcessDisappearance, false);
 });
 
+test('absent runtime observation is unavailable, never synthesized idle', () => {
+  const missing = projectRuntimeSlotState({
+    slot: 1,
+    principalId: 'tecp-s5-1',
+    sessionId: 's5-session-1',
+    task: null,
+    runtimeObserved: false,
+  });
+  assert.equal(missing.projection, 'UNAVAILABLE');
+});
+
 test('queue projection preserves priority and five-slot capacity', () => {
   const projected = projectOpsState({
     nowMs: 50,

@@ -18,7 +18,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 
 function compatibilityTasks() {
   return [{
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     goal: 'compat',
     fileAllowlist: [S5_COMPATIBILITY_RESOURCE],
   }];
@@ -43,7 +43,7 @@ function signCompatibility(fixture, overrides = {}) {
         maxProviderCreationAttemptsTotal: 1,
         maxExperimentRuntimeSeconds: 900,
         authorizedSlot: 5,
-        authorizedTaskId: 'tecp-s5-compat-1',
+        authorizedTaskId: 's5c1',
         authorizedResource: S5_COMPATIBILITY_RESOURCE,
         noReplacement: true,
         noProviderCreationRetry: true,
@@ -105,7 +105,7 @@ test('A valid compatibility authorization reaches the provider creation boundary
   process.env.TECP_S5_INTERCEPT_PROVIDER = '1';
   const launched = await launchGovernedLocalAgent({
     slot: 5,
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     phase: 'COMPATIBILITY',
     allowOperationalLaunch: true,
   });
@@ -122,7 +122,7 @@ test('B/C second simultaneous and sequential compatibility creation are denied b
   const env = { TECP_S5_TEST_ROOT: fixture.root, TECP_S5_TEST_BASELINE_SHA: fixture.baseline };
   const request = {
     op: 'reserveProviderCreation',
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     sessionId: 's5-session-5',
     phase: 'COMPATIBILITY',
   };
@@ -137,7 +137,7 @@ test('B/C second simultaneous and sequential compatibility creation are denied b
   assert.equal(losers[0].code, 'DENY_COMPATIBILITY_ATTEMPT_CONSUMED');
   const begun = await coordinatorHandle({
     op: 'beginProviderCreation',
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     sessionId: 's5-session-5',
   }, peer(5));
   assert.equal(begun.ok, true, JSON.stringify(begun));
@@ -153,7 +153,7 @@ test('D a different slot cannot create another compatibility agent', async () =>
   await setupCompatibility({ jti: 's5-jti-compat-test-d' });
   const denied = await coordinatorHandle({
     op: 'reserveProviderCreation',
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     sessionId: 's5-session-4',
     phase: 'COMPATIBILITY',
   }, peer(4));
@@ -165,21 +165,21 @@ test('E/F/G failed, uncertain, broker-equivalent and process restart do not rest
   const { fixture } = await setupCompatibility({ jti: 's5-jti-compat-test-efg' });
   const reserved = await coordinatorHandle({
     op: 'reserveProviderCreation',
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     sessionId: 's5-session-5',
   }, peer(5));
   assert.equal(reserved.ok, true, JSON.stringify(reserved));
-  await coordinatorHandle({ op: 'beginProviderCreation', taskId: 'tecp-s5-compat-1', sessionId: 's5-session-5' }, peer(5));
+  await coordinatorHandle({ op: 'beginProviderCreation', taskId: 's5c1', sessionId: 's5-session-5' }, peer(5));
   const failed = await coordinatorHandle({
     op: 'recordProviderCreationOutcome',
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     sessionId: 's5-session-5',
     outcome: 'FAILED',
   }, peer(5));
   assert.equal(failed.ok, true);
   const afterFail = await coordinatorHandle({
     op: 'reserveProviderCreation',
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     sessionId: 's5-session-5',
   }, peer(5));
   assert.equal(afterFail.ok, false);
@@ -188,13 +188,13 @@ test('E/F/G failed, uncertain, broker-equivalent and process restart do not rest
   const { fixture: uncertainFixture } = await setupCompatibility({ jti: 's5-jti-compat-test-uncertain' });
   await coordinatorHandle({
     op: 'reserveProviderCreation',
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     sessionId: 's5-session-5',
   }, peer(5));
-  await coordinatorHandle({ op: 'beginProviderCreation', taskId: 'tecp-s5-compat-1', sessionId: 's5-session-5' }, peer(5));
+  await coordinatorHandle({ op: 'beginProviderCreation', taskId: 's5c1', sessionId: 's5-session-5' }, peer(5));
   const afterUncertain = await coordinatorHandle({
     op: 'reserveProviderCreation',
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     sessionId: 's5-session-5',
   }, peer(5));
   assert.equal(afterUncertain.ok, false);
@@ -202,7 +202,7 @@ test('E/F/G failed, uncertain, broker-equivalent and process restart do not rest
 
   const restarted = await coordinatorCli({
     op: 'reserveProviderCreation',
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     sessionId: 's5-session-5',
   }, peer(5), { TECP_S5_TEST_ROOT: fixture.root, TECP_S5_TEST_BASELINE_SHA: fixture.baseline });
   assert.equal(restarted.ok, false);
@@ -228,7 +228,7 @@ test('I operational phase requests under compatibility authority are denied', as
   await setupCompatibility({ jti: 's5-jti-compat-test-i' });
   const denied = await coordinatorHandle({
     op: 'reserveProviderCreation',
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     sessionId: 's5-session-5',
     phase: 'PHASE_A_TWO',
   }, peer(5));
@@ -242,7 +242,7 @@ test('J missing, invalid, expired, revoked, or mismatched authority is denied be
   writeFileSync(path.join(fixture.root, 'authority', 'mission-grant.json'), `${JSON.stringify(signed.envelope)}\n`);
   const invalid = await coordinatorHandle({
     op: 'reserveProviderCreation',
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     sessionId: 's5-session-5',
   }, peer(5));
   assert.equal(invalid.ok, false);
@@ -253,7 +253,7 @@ test('J missing, invalid, expired, revoked, or mismatched authority is denied be
   });
   const expired = await coordinatorHandle({
     op: 'reserveProviderCreation',
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     sessionId: 's5-session-5',
   }, peer(5));
   assert.equal(expired.ok, false);
@@ -262,7 +262,7 @@ test('J missing, invalid, expired, revoked, or mismatched authority is denied be
   writeFileSync(path.join(revokedFixture.root, 'control', 'revoked.jti.log'), 's5-jti-compat-test-revoked\n');
   const revoked = await coordinatorHandle({
     op: 'reserveProviderCreation',
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     sessionId: 's5-session-5',
   }, peer(5));
   assert.equal(revoked.ok, false);
@@ -270,7 +270,7 @@ test('J missing, invalid, expired, revoked, or mismatched authority is denied be
 
   const mismatch = await coordinatorHandle({
     op: 'reserveProviderCreation',
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     sessionId: 's5-session-4',
   }, peer(1));
   assert.equal(mismatch.ok, false);
@@ -282,7 +282,7 @@ test('K/L/M trusted 900s deadline cannot be extended by heartbeat and timeout co
   const t0 = Date.now();
   const reserved = await coordinatorHandle({
     op: 'reserveProviderCreation',
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     sessionId: 's5-session-5',
   }, peer(5), { nowMs: t0 });
   assert.equal(reserved.ok, true, JSON.stringify(reserved));
@@ -290,10 +290,10 @@ test('K/L/M trusted 900s deadline cannot be extended by heartbeat and timeout co
     reservationDir: path.join(fixture.root, 'control', 'provider-reservations'),
   }), 'utf8'));
   assert.equal(clock.deadlineAtMs, Math.min(t0 + 900_000, signed.claims.exp));
-  await coordinatorHandle({ op: 'beginProviderCreation', taskId: 'tecp-s5-compat-1', sessionId: 's5-session-5' }, peer(5), { nowMs: t0 });
+  await coordinatorHandle({ op: 'beginProviderCreation', taskId: 's5c1', sessionId: 's5-session-5' }, peer(5), { nowMs: t0 });
   await coordinatorHandle({
     op: 'recordProviderCreationOutcome',
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     sessionId: 's5-session-5',
     outcome: 'CREATED',
     agentId: 'agent-compat0001',
@@ -301,16 +301,16 @@ test('K/L/M trusted 900s deadline cannot be extended by heartbeat and timeout co
   await coordinatorHandle({ op: 'bindAgentId', agentId: 'agent-compat0001', sessionId: 's5-session-5' }, peer(5), { nowMs: t0 });
   const claimed = await coordinatorHandle({
     op: 'claim',
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     sessionId: 's5-session-5',
     idempotencyKey: 'compat-k',
   }, peer(5), { nowMs: t0 + 1000 });
   assert.equal(claimed.ok, true, JSON.stringify(claimed));
-  await coordinatorHandle({ op: 'prepare', taskId: 'tecp-s5-compat-1', sessionId: 's5-session-5' }, peer(5), { nowMs: t0 + 2000 });
-  await coordinatorHandle({ op: 'start', taskId: 'tecp-s5-compat-1', sessionId: 's5-session-5' }, peer(5), { nowMs: t0 + 3000 });
+  await coordinatorHandle({ op: 'prepare', taskId: 's5c1', sessionId: 's5-session-5' }, peer(5), { nowMs: t0 + 2000 });
+  await coordinatorHandle({ op: 'start', taskId: 's5c1', sessionId: 's5-session-5' }, peer(5), { nowMs: t0 + 3000 });
   const beat = await coordinatorHandle({
     op: 'heartbeat',
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     sessionId: 's5-session-5',
     fencingToken: claimed.fencingToken,
   }, peer(5), { nowMs: t0 + 900_001 });
@@ -320,7 +320,7 @@ test('K/L/M trusted 900s deadline cannot be extended by heartbeat and timeout co
   assert.equal(swept.ok, true);
   const mutate = await coordinatorHandle({
     op: 'assertMutation',
-    taskId: 'tecp-s5-compat-1',
+    taskId: 's5c1',
     sessionId: 's5-session-5',
     fencingToken: claimed.fencingToken,
   }, peer(5), { nowMs: t0 + 900_002 });

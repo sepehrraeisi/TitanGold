@@ -25136,6 +25136,26 @@ export const stopTecpControlCenterTask = async (payload: Record<string, unknown>
     return response.json();
 };
 
+export const acceptTecpControlCenterTask = async (payload: Record<string, unknown>): Promise<any> => {
+    const response = await fetch('/api/v1/tecp/manage/accept', {
+        method: 'POST',
+        headers: tecpAuthHeaders(),
+        body: JSON.stringify(payload),
+    });
+    if (!response.ok) throw new Error('Failed to accept TECP task');
+    return response.json();
+};
+
+export const rejectTecpControlCenterTask = async (payload: Record<string, unknown>): Promise<any> => {
+    const response = await fetch('/api/v1/tecp/manage/reject', {
+        method: 'POST',
+        headers: tecpAuthHeaders(),
+        body: JSON.stringify(payload),
+    });
+    if (!response.ok) throw new Error('Failed to reject TECP task');
+    return response.json();
+};
+
 export const resetDemoWallet = async (): Promise<void> => {
     const token = localStorage.getItem('titan_token') || sessionStorage.getItem('titan_token');
     if (!token) throw new Error('Authentication required');

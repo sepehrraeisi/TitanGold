@@ -146,21 +146,79 @@ export function createChatgptGithubMailbox({
     return { ok: true, code: 'EXECUTION_AUTHORIZED', request: next };
   }
 
-  async function deliverResult({ requestId, result } = {}) {
+  async function deliverResult({ requestId, result, deliveryId = null } = {}) {
     const existing = await load(requestId);
     if (!existing) return { ok: false, code: 'REQUEST_NOT_FOUND' };
     if (existing.executionAuthorized !== true) {
       return { ok: false, code: 'RESULT_DELIVERY_REQUIRES_EXECUTION_AUTHORIZATION' };
     }
+    const resolvedDeliveryId = deliveryId || `delivery:${requestId}`;
+    if (existing.status === 'RESULT_DELIVERED_SANITIZED') {
+      if (!existing.deliveryId || existing.deliveryId === resolvedDeliveryId) {
+        return { ok: true, code: 'IDEMPOTENT_DELIVERY_REPLAY', request: existing };
+      }
+      return { ok: false, code: 'DELIVERY_REPLAY_REJECTED', request: existing };
+    }
+    if (existing.deliveryAttempt && existing.deliveryAttempt.state === 'UNKNOWN_OUTCOME') {
+      if (existing.result) {
+        const reconciled = {
+          ...existing,
+          status: 'RESULT_DELIVERED_SANITIZED',
+          deliveryId: existing.deliveryId || resolvedDeliveryId,
+          deliveryAttempt: {
+            ...existing.deliveryAttempt,
+            state: 'RECONCILED',
+            reconciledAtMs: Date.now(),
+          },
+        };
+        await save(reconciled);
+        return { ok: true, code: 'DELIVERY_RECONCILED', request: reconciled };
+      }
+      return {
+        ok: false,
+        code: 'DELIVERY_UNKNOWN_OUTCOME_UNRESOLVED',
+        request: existing,
+        note: 'blind mailbox result retry is forbidden until the prior delivery is reconciled',
+      };
+    }
     const sanitized = sanitizeMailboxResult(result);
     if (!sanitized.ok) return sanitized;
-    const next = {
+    const pending = {
       ...existing,
-      status: 'RESULT_DELIVERED_SANITIZED',
-      result: sanitized.result,
+      deliveryId: resolvedDeliveryId,
+      deliveryAttempt: {
+        deliveryId: resolvedDeliveryId,
+        state: 'ATTEMPTED',
+        atMs: Date.now(),
+      },
     };
-    await save(next);
-    return { ok: true, code: 'RESULT_DELIVERED_SANITIZED', request: next };
+    await save(pending);
+    try {
+      const next = {
+        ...pending,
+        status: 'RESULT_DELIVERED_SANITIZED',
+        result: sanitized.result,
+        deliveryAttempt: {
+          deliveryId: resolvedDeliveryId,
+          state: 'DELIVERED',
+          atMs: Date.now(),
+        },
+      };
+      await save(next);
+      return { ok: true, code: 'RESULT_DELIVERED_SANITIZED', request: next };
+    } catch (err) {
+      const unknown = {
+        ...pending,
+        deliveryAttempt: {
+          deliveryId: resolvedDeliveryId,
+          state: 'UNKNOWN_OUTCOME',
+          atMs: Date.now(),
+          note: err && err.message ? err.message : 'mailbox delivery outcome unknown',
+        },
+      };
+      try { await save(unknown); } catch { /* durable unknown remains best-effort */ }
+      return { ok: false, code: 'DELIVERY_UNKNOWN_OUTCOME', request: unknown };
+    }
   }
 
   return {

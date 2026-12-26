@@ -150,6 +150,12 @@ export function createTaskRecord(input, opts = {}) {
       : null,
     stopReason: null,
     lastActivityAtMs: nowMs,
+    mailboxRequestId: isNonEmptyString(input.mailboxRequestId) ? input.mailboxRequestId.trim() : null,
+    pendingOwnerAuthorization: input.mailboxRequestId ? true : false,
+    ownerAuthorization: input.ownerAuthorization && typeof input.ownerAuthorization === 'object'
+      ? Object.freeze({ ...input.ownerAuthorization })
+      : null,
+    mailboxDelivery: null,
   };
   return { ok: true, code: 'OK', task: freezeTask(task) };
 }
@@ -171,6 +177,8 @@ export function freezeTask(task) {
     localUnpublished: task.localUnpublished ? Object.freeze({ ...task.localUnpublished }) : null,
     githubCorrelation: task.githubCorrelation ? Object.freeze({ ...task.githubCorrelation }) : null,
     linearCorrelation: task.linearCorrelation ? Object.freeze({ ...task.linearCorrelation }) : null,
+    ownerAuthorization: task.ownerAuthorization ? Object.freeze({ ...task.ownerAuthorization }) : null,
+    mailboxDelivery: task.mailboxDelivery ? Object.freeze({ ...task.mailboxDelivery }) : null,
   });
 }
 
@@ -189,6 +197,8 @@ export function cloneMutable(task) {
     localUnpublished: task.localUnpublished ? { ...task.localUnpublished } : null,
     githubCorrelation: task.githubCorrelation ? { ...task.githubCorrelation } : null,
     linearCorrelation: task.linearCorrelation ? { ...task.linearCorrelation } : null,
+    ownerAuthorization: task.ownerAuthorization ? { ...task.ownerAuthorization } : null,
+    mailboxDelivery: task.mailboxDelivery ? { ...task.mailboxDelivery } : null,
   };
 }
 

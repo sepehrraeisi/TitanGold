@@ -71,6 +71,39 @@ function heartbeatPath(slot, paths = s5RuntimePaths()) {
   return path.join(paths.heartbeatDir, `slot-${slot}.json`);
 }
 
+function grantAllowlistForTask(grant, task) {
+  const logical = toLogicalAllowlist(task && task.fileAllowlist);
+  return grantAllowsTask(
+    grant,
+    task.taskId,
+    logical.ok ? logical.allowlist : (task.fileAllowlist || []),
+  );
+}
+
+function mailboxExecutionGate(task, paths = s5RuntimePaths()) {
+  if (!task || !task.mailboxRequestId) return { ok: true, code: 'OK' };
+  if (task.pendingOwnerAuthorization === true || !task.ownerAuthorization) {
+    return { ok: false, code: 'PENDING_OWNER_AUTHORIZATION' };
+  }
+  const intentPath = path.join(paths.dataDir, 'dispatch-intents', `${task.taskId}.json`);
+  if (!existsSync(intentPath)) {
+    return { ok: false, code: 'DISPATCH_INTENT_REQUIRED' };
+  }
+  return { ok: true, code: 'OK' };
+}
+
+function bindCoordinatorSlotTask(tasks, principalId, heartbeat) {
+  const owned = (tasks || []).filter((task) => task.actorId === principalId);
+  const active = owned.find((task) => ACTIVE.has(task.status));
+  if (active) return active;
+  if (heartbeat && heartbeat.taskId) {
+    const matched = owned.find((task) => task.taskId === heartbeat.taskId)
+      || (tasks || []).find((task) => task.taskId === heartbeat.taskId);
+    if (matched) return matched;
+  }
+  return owned.sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0))[0] || null;
+}
+
 function bindingPath(slot, paths = s5RuntimePaths()) {
   return path.join(paths.bindingDir, `slot-${slot}.json`);
 }
@@ -572,8 +605,10 @@ async function assertTaskClaimableUnlocked(manager, grant, request, principal, p
   }
   const status = await manager.status({ taskId: request.taskId });
   if (!status.ok) return status;
-  const allowed = grantAllowsTask(grant, request.taskId, status.task.fileAllowlist);
+  const allowed = grantAllowlistForTask(grant, status.task);
   if (!allowed.ok) return allowed;
+  const gated = mailboxExecutionGate(status.task, paths);
+  if (!gated.ok) return gated;
   if (ACTIVE.has(status.task.status)) {
     if (status.task.actorId === principal.principalId) {
       return { ok: true, code: 'OK', task: status.task, replay: true };
@@ -741,13 +776,18 @@ async function coordinatorHandleUnlocked(request, peer, options = {}) {
 
   if (op === 'prepareTasks' || op === 'closeRecovery' || op === 'sweepExpired'
     || op === 'groupDeclare' || op === 'groupRelease' || op === 'groupAbort' || op === 'groupStatus'
+    || op === 'projectSlots' || op === 'controlledStop' || op === 'requestDispatch'
     || (op === 'recoverExpired' && peer && peer.role === 'PROVISIONING')) {
     if (!peer || peer.role !== 'PROVISIONING') {
       const code = op === 'closeRecovery'
         ? 'DENY_RECOVERY_CLOSURE_REQUIRES_PROVISIONING'
         : op === 'recoverExpired'
           ? 'DENY_CROSS_SESSION_RECOVERY'
-          : 'DENY_UNAUTHORIZED_TASK_CREATION';
+          : op === 'controlledStop'
+            ? 'DENY_CONTROLLED_STOP_REQUIRES_PROVISIONING'
+            : op === 'projectSlots' || op === 'requestDispatch'
+              ? 'DENY_PROVISIONING_REQUIRED'
+              : 'DENY_UNAUTHORIZED_TASK_CREATION';
       return { ok: false, code };
     }
     if (op === 'sweepExpired') {
@@ -755,6 +795,109 @@ async function coordinatorHandleUnlocked(request, peer, options = {}) {
     }
     if (op === 'recoverExpired') {
       return recoverTaskUnlocked(request, peer, options, nowMs, paths, null);
+    }
+    if (op === 'projectSlots') {
+      return withManager(async (manager) => {
+        const listed = await manager.status({});
+        const tasks = listed.ok ? listed.tasks : [];
+        const slots = [];
+        for (const slot of paths.slots) {
+          const heartbeatFile = heartbeatPath(slot.slot, paths);
+          let heartbeat = null;
+          if (existsSync(heartbeatFile)) {
+            try {
+              heartbeat = JSON.parse(readFileSync(heartbeatFile, 'utf8'));
+            } catch {
+              heartbeat = null;
+            }
+          }
+          const boundTask = bindCoordinatorSlotTask(tasks, slot.principalId, heartbeat);
+          slots.push(projectRuntimeSlotState({
+            slot: slot.slot,
+            principalId: slot.principalId,
+            sessionId: slot.sessionId,
+            task: boundTask,
+            heartbeat,
+            nowMs,
+            resources: measureSlotResources({ slot: slot.slot, pid: executorPid(null, slot.slot) }),
+            processAlive: executorPid(null, slot.slot) ? true : null,
+            runtimeObserved: true,
+          }));
+        }
+        return {
+          ok: true,
+          code: 'OK',
+          slots,
+          runtimeObserved: true,
+          inferredSuccessFromProcessDisappearance: false,
+        };
+      }, options);
+    }
+    if (op === 'controlledStop') {
+      const stopped = await recoverTaskUnlocked({
+        ...request,
+        reason: request.reason || 'S5_CONTROLLED_STOP',
+      }, peer, options, nowMs, paths, null);
+      return {
+        ...stopped,
+        operation: 'CONTROLLED_STOP',
+        recoveryDistinct: true,
+        runtimeTerminated: true,
+        runtimeBoundary: 'S5_COORDINATOR',
+      };
+    }
+    if (op === 'requestDispatch') {
+      const loaded = loadMissionGrantEnvelope(paths.grantPath);
+      if (!loaded.ok) return loaded;
+      const verified = verifyS5MissionGrant(loaded.envelope, { allowReplay: true }, {
+        nowMs,
+        consumedJtis: loadConsumedJtis(),
+        revokedJtis: loadRevokedJtis(),
+      });
+      if (!verified.ok) return verified;
+      return withManager(async (manager) => {
+        const status = await manager.status({ taskId: request.taskId });
+        if (!status.ok) return status;
+        if (status.task.pendingOwnerAuthorization === true || !status.task.ownerAuthorization) {
+          return { ok: false, code: 'PENDING_OWNER_AUTHORIZATION' };
+        }
+        const logicalAllowlist = toLogicalAllowlist(status.task.fileAllowlist);
+        const allowed = grantAllowsTask(
+          verified.grant,
+          status.task.taskId,
+          logicalAllowlist.ok ? logicalAllowlist.allowlist : status.task.fileAllowlist,
+        );
+        if (!allowed.ok) return allowed;
+        if (status.task.status !== 'PENDING') {
+          return { ok: false, code: 'INVALID_TRANSITION', status: status.task.status };
+        }
+        const listed = await manager.status({});
+        if (countActiveSessions(listed.tasks || []) >= (verified.grant.maxConcurrentSessions || 5)) {
+          return { ok: false, code: 'CAPACITY_EXCEEDED' };
+        }
+        const intentDir = path.join(paths.dataDir, 'dispatch-intents');
+        mkdirSync(intentDir, { recursive: true, mode: 0o700 });
+        const intent = {
+          kind: 'S5_DISPATCH_INTENT',
+          taskId: request.taskId,
+          grantJti: verified.grant.jti,
+          requestedAtMs: nowMs,
+          awaitingSlotSession: true,
+          slotPeerRequired: true,
+          controlCenterDoesNotImpersonateSlot: true,
+        };
+        writeFileSync(
+          path.join(intentDir, `${request.taskId}.json`),
+          `${JSON.stringify(intent, null, 2)}\n`,
+          { mode: 0o600 },
+        );
+        return {
+          ok: true,
+          code: 'DISPATCH_REQUESTED_AWAITING_SLOT_SESSION',
+          intent,
+          task: status.task,
+        };
+      }, options);
     }
     if (op === 'groupDeclare' || op === 'groupRelease' || op === 'groupAbort' || op === 'groupStatus') {
       return handleGroupOp(op, request, null, paths, nowMs);
@@ -961,8 +1104,10 @@ async function coordinatorHandleUnlocked(request, peer, options = {}) {
     return withManager(async (manager) => {
       const status = await manager.status({ taskId: request.taskId });
       if (!status.ok) return status;
-      const allowed = grantAllowsTask(grantAuth.grant, request.taskId, status.task.fileAllowlist);
+      const allowed = grantAllowlistForTask(grantAuth.grant, status.task);
       if (!allowed.ok) return allowed;
+      const gated = mailboxExecutionGate(status.task, paths);
+      if (!gated.ok) return gated;
       if (ACTIVE.has(status.task.status)) {
         if (status.task.actorId === principal.principalId
           && request.idempotencyKey
@@ -1229,46 +1374,6 @@ async function coordinatorHandleUnlocked(request, peer, options = {}) {
 
   if (op === 'status') {
     return withManager((manager) => manager.status({ taskId: request.taskId }), options);
-  }
-
-  if (op === 'projectSlots') {
-    return withManager(async (manager) => {
-      const listed = await manager.status({});
-      const tasks = listed.ok ? listed.tasks : [];
-      const slots = [];
-      for (const slot of paths.slots) {
-        const heartbeatFile = heartbeatPath(slot.slot, paths);
-        let heartbeat = null;
-        if (existsSync(heartbeatFile)) {
-          try {
-            heartbeat = JSON.parse(readFileSync(heartbeatFile, 'utf8'));
-          } catch {
-            heartbeat = null;
-          }
-        }
-        const boundTask = tasks.find((task) => task.actorId === slot.principalId) || null;
-        slots.push(projectRuntimeSlotState({
-          slot: slot.slot,
-          principalId: slot.principalId,
-          sessionId: slot.sessionId,
-          task: boundTask,
-          heartbeat,
-          nowMs,
-          resources: measureSlotResources({ slot: slot.slot, pid: executorPid(null, slot.slot) }),
-        }));
-      }
-      return { ok: true, code: 'OK', slots, inferredSuccessFromProcessDisappearance: false };
-    }, options);
-  }
-
-  if (op === 'controlledStop') {
-    if (!peer || peer.role !== 'PROVISIONING') {
-      return { ok: false, code: 'DENY_CONTROLLED_STOP_REQUIRES_PROVISIONING' };
-    }
-    return recoverTaskUnlocked({
-      ...request,
-      reason: request.reason || 'S5_CONTROLLED_STOP',
-    }, peer, options, nowMs, paths, null);
   }
 
   return { ok: false, code: 'UNKNOWN_OP', op };

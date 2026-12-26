@@ -11,6 +11,9 @@ export const SLOT_PROJECTION_STATES = Object.freeze({
   FAILED: 'FAILED',
   UNCERTAIN: 'UNCERTAIN',
   COMPLETED: 'COMPLETED',
+  UNAVAILABLE: 'UNAVAILABLE',
+  UNKNOWN: 'UNKNOWN',
+  STALE: 'STALE',
 });
 
 export function projectRuntimeSlotState({
@@ -22,6 +25,7 @@ export function projectRuntimeSlotState({
   nowMs = Date.now(),
   resources = null,
   processAlive = null,
+  runtimeObserved = null,
 } = {}) {
   const base = {
     slot: slot ?? null,
@@ -39,7 +43,28 @@ export function projectRuntimeSlotState({
     inferredSuccessFromProcessDisappearance: false,
   };
 
+  if (runtimeObserved === false) {
+    return {
+      ...base,
+      projection: SLOT_PROJECTION_STATES.UNAVAILABLE,
+      note: 'Runtime information is absent; idle or successful state is not synthesized',
+    };
+  }
   if (!task) {
+    if (heartbeat && Number.isFinite(heartbeat.expiresAtMs) && heartbeat.expiresAtMs <= nowMs) {
+      return {
+        ...base,
+        projection: SLOT_PROJECTION_STATES.STALE,
+        note: 'Stale heartbeat without a bound task is historical, not idle success',
+      };
+    }
+    if (runtimeObserved !== true && !heartbeat) {
+      return {
+        ...base,
+        projection: SLOT_PROJECTION_STATES.UNAVAILABLE,
+        note: 'No runtime observation is available for this slot',
+      };
+    }
     return { ...base, projection: SLOT_PROJECTION_STATES.IDLE };
   }
   if (task.status === 'FAILED' || task.status === 'OWNER_REJECTED') {

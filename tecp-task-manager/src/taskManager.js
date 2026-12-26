@@ -67,6 +67,18 @@ import {
   RECONCILIATION_DECISIONS,
   GOVERNANCE_ONLY_RULE02_PATH,
 } from './evidenceVerifier.js';
+import { existsSync } from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { createChatgptGithubMailbox } from './chatgptGithubMailbox.js';
+import {
+  createGithubIssueAdapter,
+} from './githubIssueAdapter.js';
+import {
+  createLinearIssueAdapter,
+} from './linearIssueAdapter.js';
+import { rejectSameUidCliAsOwnerIdentity } from './ownerDecision.js';
+import { projectOpsState, projectRuntimeSlotState } from './opsProjection.js';
 
 const OWNER_ACK_MIN_LEN = 8;
 
@@ -464,6 +476,15 @@ export async function createTaskManager(options) {
 
       const task = await store.readTask(taskId);
       if (!task) return result(false, 'TASK_NOT_FOUND');
+      if (task.mailboxRequestId && (task.pendingOwnerAuthorization === true || !task.ownerAuthorization)) {
+        return result(false, 'PENDING_OWNER_AUTHORIZATION');
+      }
+      if (task.mailboxRequestId) {
+        const intentPath = path.join(options.dataDir, 'dispatch-intents', `${task.taskId}.json`);
+        if (!existsSync(intentPath)) {
+          return result(false, 'DISPATCH_INTENT_REQUIRED');
+        }
+      }
       if (task.status !== TASK_STATUSES.PENDING) {
         return result(false, 'INVALID_TRANSITION', { status: task.status });
       }
@@ -1075,6 +1096,11 @@ export async function createTaskManager(options) {
       if (!verified || verified.ok !== true || verified.code !== 'OK') {
         return result(false, 'LOCAL_EVIDENCE_NOT_VERIFIED');
       }
+      if (evidence.kind === 'S5_LOCAL_UNPUBLISHED_EVIDENCE') {
+        const { verifyLocalMutationEvidence } = await import('../../tecp-s5-runtime/src/localEvidence.js');
+        const reverified = verifyLocalMutationEvidence(evidence);
+        if (!reverified.ok) return result(false, reverified.code || 'LOCAL_EVIDENCE_NOT_VERIFIED');
+      }
       if (evidence.scopeOk !== true) {
         return result(false, 'SCOPE_VIOLATION');
       }
@@ -1138,6 +1164,7 @@ export async function createTaskManager(options) {
       if (!renewed.ok) return result(false, renewed.code);
       const next = cloneMutable(task);
       next.lease = renewed.lease;
+      next.lastActivityAtMs = ts;
       next.updatedAtMs = ts;
       return save(freezeTask(next), {
         eventId: randomUUID(),
@@ -1206,6 +1233,7 @@ export async function createTaskManager(options) {
           ? 'Expired/uncertain RUNNING must not be silently reassigned; Owner review required'
           : 'Claim/prepare recovery requires Owner review before re-claim',
       };
+      if (reason) next.stopReason = reason;
       // Clear active lease binding without granting a new assignment
       if (next.lease && next.lease.status === 'ACTIVE') {
         const released = releaseWorkflowLease(next.lease);
@@ -1349,6 +1377,152 @@ export async function createTaskManager(options) {
       });
     },
 
+    async bindOwnerAuthorization({
+      taskId,
+      ownerDecision,
+      executionGrant,
+      nowMs,
+    } = {}) {
+      const ts = Number.isFinite(nowMs) ? nowMs : Date.now();
+      const task = await store.readTask(taskId);
+      if (!task) return result(false, 'TASK_NOT_FOUND');
+      if (!ownerDecision || ownerDecision.ok !== true || !ownerDecision.decisionId) {
+        return result(false, 'OWNER_DECISION_REQUIRED');
+      }
+      if (!executionGrant || executionGrant.valid !== true || !executionGrant.grantId) {
+        return result(false, 'EXECUTION_GRANT_REQUIRED');
+      }
+      if (task.ownerAuthorization && task.ownerAuthorization.decisionId
+        && task.ownerAuthorization.decisionId !== ownerDecision.decisionId) {
+        return result(false, 'OWNER_AUTHORIZATION_IMMUTABLE');
+      }
+      const next = cloneMutable(task);
+      next.pendingOwnerAuthorization = false;
+      next.ownerAuthorization = {
+        decisionId: ownerDecision.decisionId,
+        grantId: executionGrant.grantId,
+        ownerUserId: ownerDecision.ownerUserId || null,
+        action: ownerDecision.action || 'AUTHORIZE_EXECUTION',
+        boundAtMs: ts,
+        mailboxReceiptIsNotExecutionAuthority: true,
+      };
+      next.lastActivityAtMs = ts;
+      next.updatedAtMs = ts;
+      return save(freezeTask(next), {
+        eventId: randomUUID(),
+        eventType: 'OWNER_EXECUTION_AUTHORIZED',
+        actorId: task.ownerActorId,
+        atMs: ts,
+        note: 'Owner decision and grant bound; mailbox receipt alone is not execution authority',
+      });
+    },
+
+    async acceptLocalUnpublishedVerified({
+      taskId,
+      actorId,
+      ownerDecision,
+      nowMs,
+      acknowledgement,
+    } = {}) {
+      const ts = Number.isFinite(nowMs) ? nowMs : Date.now();
+      if (!ownerDecision || ownerDecision.ok !== true) {
+        return result(false, 'AUTHENTICATED_OWNER_DECISION_REQUIRED');
+      }
+      const task = await store.readTask(taskId);
+      if (!task) return result(false, 'TASK_NOT_FOUND');
+      if (task.status !== TASK_STATUSES.LOCAL_UNPUBLISHED_VERIFIED) {
+        return result(false, 'INVALID_TRANSITION', { status: task.status });
+      }
+      if (!task.localUnpublished || task.localUnpublished.verificationCode !== 'OK') {
+        return result(false, 'EVIDENCE_VERIFICATION_REQUIRED');
+      }
+      const next = cloneMutable(task);
+      next.status = TASK_STATUSES.OWNER_ACCEPTED;
+      next.ownerReview = {
+        decision: 'ACCEPT',
+        actorId: actorId || task.ownerActorId,
+        atMs: ts,
+        acknowledgement: acknowledgement || null,
+        decisionId: ownerDecision.decisionId,
+        ownerUserId: ownerDecision.ownerUserId || null,
+        authorityClass: 'AUTHENTICATED_OWNER_DECISION',
+        acceptancePath: 'AFTER_S5_LOCAL_UNPUBLISHED_VERIFIED',
+        githubReviewIsNotOwnerAcceptance: true,
+        mailboxCommentIsNotOwnerAcceptance: true,
+      };
+      next.lastActivityAtMs = ts;
+      next.updatedAtMs = ts;
+      return save(freezeTask(next), {
+        eventId: randomUUID(),
+        eventType: 'OWNER_ACCEPTED',
+        actorId: actorId || task.ownerActorId,
+        atMs: ts,
+        note: 'Authenticated Owner acceptance after verified local unpublished evidence',
+      });
+    },
+
+    async rejectLocalUnpublishedVerified({
+      taskId,
+      actorId,
+      ownerDecision,
+      nowMs,
+      reason,
+    } = {}) {
+      const ts = Number.isFinite(nowMs) ? nowMs : Date.now();
+      if (!ownerDecision || ownerDecision.ok !== true) {
+        return result(false, 'AUTHENTICATED_OWNER_DECISION_REQUIRED');
+      }
+      const task = await store.readTask(taskId);
+      if (!task) return result(false, 'TASK_NOT_FOUND');
+      if (![
+        TASK_STATUSES.LOCAL_UNPUBLISHED_VERIFIED,
+        TASK_STATUSES.EVIDENCE_VERIFIED,
+        TASK_STATUSES.FAILED,
+        TASK_STATUSES.RECOVERY_REQUIRED,
+        TASK_STATUSES.UNCERTAIN_RUNNING,
+      ].includes(task.status)) {
+        return result(false, 'INVALID_TRANSITION', { status: task.status });
+      }
+      const next = cloneMutable(task);
+      next.status = TASK_STATUSES.OWNER_REJECTED;
+      next.ownerReview = {
+        decision: 'REJECT',
+        actorId: actorId || task.ownerActorId,
+        atMs: ts,
+        reason: reason || null,
+        decisionId: ownerDecision.decisionId,
+        ownerUserId: ownerDecision.ownerUserId || null,
+        authorityClass: 'AUTHENTICATED_OWNER_DECISION',
+        githubReviewIsNotOwnerAcceptance: true,
+        mailboxCommentIsNotOwnerAcceptance: true,
+      };
+      next.lastActivityAtMs = ts;
+      next.updatedAtMs = ts;
+      return save(freezeTask(next), {
+        eventId: randomUUID(),
+        eventType: 'OWNER_REJECTED',
+        actorId: actorId || task.ownerActorId,
+        atMs: ts,
+        note: reason || null,
+      });
+    },
+
+    async bindMailboxDelivery({ taskId, delivery, nowMs } = {}) {
+      const ts = Number.isFinite(nowMs) ? nowMs : Date.now();
+      const task = await store.readTask(taskId);
+      if (!task) return result(false, 'TASK_NOT_FOUND');
+      const next = cloneMutable(task);
+      next.mailboxDelivery = delivery || null;
+      next.lastActivityAtMs = ts;
+      next.updatedAtMs = ts;
+      return save(freezeTask(next), {
+        eventId: randomUUID(),
+        eventType: 'MAILBOX_RESULT_BOUND',
+        actorId: task.ownerActorId,
+        atMs: ts,
+      });
+    },
+
     async close() {
       await store.close();
     },
@@ -1358,6 +1532,971 @@ export async function createTaskManager(options) {
   void CLAIM_ACCESS_MODES;
 
   return api;
+}
+
+const S5_SLOT_PRINCIPALS = Object.freeze([
+  'tecp-s5-1',
+  'tecp-s5-2',
+  'tecp-s5-3',
+  'tecp-s5-4',
+  'tecp-s5-5',
+]);
+
+function allowlistedMailboxAuthors(env = process.env) {
+  const raw = typeof env.TECP_MAILBOX_ALLOWLISTED_AUTHORS === 'string'
+    ? env.TECP_MAILBOX_ALLOWLISTED_AUTHORS
+    : '';
+  return raw.split(',').map((item) => item.trim()).filter(Boolean);
+}
+
+async function readJsonFile(file, fallback) {
+  try {
+    return JSON.parse(await fsp.readFile(file, 'utf8'));
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return fallback;
+    throw err;
+  }
+}
+
+async function writeJsonFile(file, value) {
+  await fsp.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.tmp`;
+  await fsp.writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  await fsp.rename(tmp, file);
+}
+
+function createDurableFixtureGithubTransport(dataDir) {
+  const file = path.join(dataDir, 'fixture-github-issues.json');
+  const flagsFile = path.join(dataDir, 'fixture-github-flags.json');
+  return {
+    kind: 'GITHUB_FIXTURE_TRANSPORT',
+    async searchByMarker({ marker }) {
+      const issues = await readJsonFile(file, []);
+      const found = issues.find((issue) => issue.marker === marker);
+      return found
+        ? { found: true, externalId: found.externalId, url: found.url }
+        : { found: false };
+    },
+    async createIssue({ marker, title }) {
+      const flags = await readJsonFile(flagsFile, {});
+      const issues = await readJsonFile(file, []);
+      if (flags.failUnknownOnce) {
+        flags.failUnknownOnce = false;
+        issues.push({
+          marker,
+          title,
+          externalId: `gh-unknown-${issues.length + 1}`,
+          url: null,
+        });
+        await writeJsonFile(file, issues);
+        await writeJsonFile(flagsFile, flags);
+        return { outcome: 'UNKNOWN' };
+      }
+      const issue = {
+        marker,
+        title,
+        externalId: `gh-${issues.length + 1}`,
+        url: `https://github.example/issues/${issues.length + 1}`,
+      };
+      issues.push(issue);
+      await writeJsonFile(file, issues);
+      return issue;
+    },
+  };
+}
+
+function createDurableFixtureLinearTransport(dataDir) {
+  const file = path.join(dataDir, 'fixture-linear-issues.json');
+  const flagsFile = path.join(dataDir, 'fixture-linear-flags.json');
+  return {
+    kind: 'LINEAR_FIXTURE_TRANSPORT',
+    async searchByMarker({ marker }) {
+      const issues = await readJsonFile(file, []);
+      const found = issues.find((issue) => issue.marker === marker);
+      return found
+        ? { found: true, externalId: found.externalId, url: found.url }
+        : { found: false };
+    },
+    async createIssue({ marker, title }) {
+      const flags = await readJsonFile(flagsFile, {});
+      if (flags.failUnknownOnce) {
+        flags.failUnknownOnce = false;
+        await writeJsonFile(flagsFile, flags);
+        return { outcome: 'UNKNOWN' };
+      }
+      const issues = await readJsonFile(file, []);
+      const issue = {
+        marker,
+        title,
+        externalId: `lin-${issues.length + 1}`,
+        url: `https://linear.example/issue/${issues.length + 1}`,
+      };
+      issues.push(issue);
+      await writeJsonFile(file, issues);
+      return issue;
+    },
+  };
+}
+
+function heartbeatFile(dataDir, slot) {
+  return path.join(dataDir, 'heartbeats', `slot-${slot}.json`);
+}
+
+function runtimeStateFile(dataDir, slot) {
+  return path.join(dataDir, 'runtime', `slot-${slot}.json`);
+}
+
+async function resolveS5RuntimePaths(env = process.env) {
+  if (env.TECP_S5_ISOLATED_TEST === '1') {
+    const { s5RuntimePaths } = await import('../../tecp-s5-runtime/src/osPrincipal.js');
+    return s5RuntimePaths();
+  }
+  try {
+    const { s5RuntimePaths } = await import('../../tecp-s5-runtime/src/osPrincipal.js');
+    return s5RuntimePaths();
+  } catch {
+    return null;
+  }
+}
+
+async function loadMissionGrant(dataDir, env = process.env) {
+  const candidates = [];
+  const configured = typeof env.TECP_S5_MISSION_GRANT_PATH === 'string'
+    ? env.TECP_S5_MISSION_GRANT_PATH.trim()
+    : '';
+  if (configured) candidates.push(configured);
+  try {
+    const paths = await resolveS5RuntimePaths(env);
+    if (paths && paths.grantPath) candidates.push(paths.grantPath);
+  } catch (err) {
+    if (env.TECP_S5_ISOLATED_TEST === '1') {
+      return { ok: false, code: 'MISSING_RUNTIME_CONFIGURATION', message: err.message };
+    }
+  }
+  candidates.push(path.join(dataDir, 'authority', 'mission-grant.json'));
+
+  let loaded = null;
+  let grantPath = null;
+  for (const candidate of [...new Set(candidates)]) {
+    if (!path.isAbsolute(candidate)) {
+      return { ok: false, code: 'MISSING_OPERATIONAL_CONFIGURATION', note: 'grant path must be absolute' };
+    }
+    const value = await readJsonFile(candidate, null);
+    if (value) {
+      loaded = value;
+      grantPath = candidate;
+      break;
+    }
+  }
+  if (!loaded) return { ok: false, code: 'EXECUTION_GRANT_REQUIRED' };
+
+  if (loaded.claims && typeof loaded.signature === 'string' && loaded.signature.length > 0) {
+    const { verifyS5MissionGrant } = await import('../../tecp-s5-runtime/src/missionGrant.js');
+    const { loadConsumedJtis, loadRevokedJtis } = await import('../../tecp-s5-runtime/src/jtiLog.js');
+    const verified = verifyS5MissionGrant(loaded, { allowReplay: true }, {
+      consumedJtis: loadConsumedJtis(),
+      revokedJtis: loadRevokedJtis(),
+    });
+    if (!verified.ok) {
+      return {
+        ok: false,
+        code: verified.decision || verified.code || 'GRANT_VERIFICATION_FAILED',
+        reasons: verified.reasons || [],
+      };
+    }
+    return {
+      ok: true,
+      valid: true,
+      grantId: verified.grant.jti,
+      tasks: Array.isArray(verified.grant.tasks) ? verified.grant.tasks : [],
+      maxConcurrentSessions: verified.grant.maxConcurrentSessions,
+      path: grantPath,
+      signed: true,
+    };
+  }
+
+  if (env.TECP_S5_OFFLINE_FIXTURE === '1'
+    && loaded.kind === 'TECP_S5_OFFLINE_FIXTURE_GRANT'
+    && typeof loaded.grantId === 'string'
+    && loaded.grantId.length > 0) {
+    return {
+      ok: true,
+      valid: true,
+      grantId: loaded.grantId,
+      tasks: Array.isArray(loaded.tasks) ? loaded.tasks : [],
+      maxConcurrentSessions: Number.isInteger(loaded.maxConcurrentSessions)
+        ? loaded.maxConcurrentSessions
+        : 5,
+      path: grantPath,
+      signed: false,
+      offlineFixture: true,
+    };
+  }
+
+  return { ok: false, code: 'GRANT_VERIFICATION_FAILED' };
+}
+
+function bindSlotTask(tasks, principalId, heartbeat) {
+  const owned = (tasks || []).filter((task) => task.actorId === principalId);
+  const active = owned.find((task) => ['CLAIMED', 'PREPARED', 'RUNNING'].includes(task.status));
+  if (active) return active;
+  if (heartbeat && heartbeat.taskId) {
+    const matched = owned.find((task) => task.taskId === heartbeat.taskId)
+      || (tasks || []).find((task) => task.taskId === heartbeat.taskId);
+    if (matched) return matched;
+  }
+  return owned.sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0))[0] || null;
+}
+
+function grantCoversTask(grant, task) {
+  if (!grant || !task) return false;
+  if (!Array.isArray(grant.tasks) || grant.tasks.length === 0) return true;
+  return grant.tasks.some((row) => row && row.taskId === task.taskId);
+}
+
+function parseMailboxTaskSpec(body) {
+  try {
+    const parsed = JSON.parse(String(body || ''));
+    if (!parsed || typeof parsed !== 'object') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function createFixtureRuntime({ dataDir }) {
+  return {
+    kind: 'S5_OFFLINE_FIXTURE_RUNTIME',
+    async dispatch({ manager, task, holdRunning = false, nowMs } = {}) {
+      const listed = await manager.status({});
+      const active = (listed.tasks || []).filter((row) => (
+        ['CLAIMED', 'PREPARED', 'RUNNING'].includes(row.status)
+      ));
+      if (active.length >= 5) {
+        return { ok: false, code: 'CAPACITY_EXCEEDED' };
+      }
+      const used = new Set(active.map((row) => row.actorId));
+      const slotIndex = S5_SLOT_PRINCIPALS.findIndex((principal) => !used.has(principal));
+      if (slotIndex < 0) return { ok: false, code: 'CAPACITY_EXCEEDED' };
+      const actorId = S5_SLOT_PRINCIPALS[slotIndex];
+      const slot = slotIndex + 1;
+      const claimed = await manager.claim({ taskId: task.taskId, actorId, nowMs });
+      if (!claimed.ok) return claimed;
+      const prepared = await manager.prepare({ taskId: task.taskId, actorId, nowMs });
+      if (!prepared.ok) return prepared;
+      const started = await manager.ackRunning({ taskId: task.taskId, actorId, nowMs });
+      if (!started.ok) return started;
+      const ts = Number.isFinite(nowMs) ? nowMs : Date.now();
+      const heartbeat = {
+        taskId: task.taskId,
+        slot,
+        principalId: actorId,
+        sessionId: `s5-session-${slot}`,
+        atMs: ts,
+        expiresAtMs: ts + 30_000,
+        fencingToken: started.task.lease.leaseKey,
+      };
+      await writeJsonFile(heartbeatFile(dataDir, slot), heartbeat);
+      await writeJsonFile(runtimeStateFile(dataDir, slot), {
+        slot,
+        principalId: actorId,
+        taskId: task.taskId,
+        pid: process.pid,
+        processAlive: true,
+        startedAtMs: ts,
+        stopReason: null,
+        recoveryStatus: null,
+      });
+      const beat = await manager.heartbeat({
+        taskId: task.taskId,
+        actorId,
+        attempt: started.task.attempt,
+        fencingToken: started.task.lease.leaseKey,
+        leaseKey: started.task.lease.leaseKey,
+        nowMs: ts,
+      });
+      if (!beat.ok) return beat;
+      if (holdRunning) {
+        return {
+          ok: true,
+          code: 'DISPATCHED_RUNNING',
+          task: beat.task,
+          slot,
+          actorId,
+          heartbeat,
+        };
+      }
+      const { createHash } = await import('node:crypto');
+      const { verifyLocalMutationEvidence } = await import('../../tecp-s5-runtime/src/localEvidence.js');
+      const { logicalPathFromCanonical } = await import('../../tecp-s5-runtime/src/canonicalResources.js');
+      const worktreePath = path.join(dataDir, 'fixture-work', `slot-${slot}`);
+      await fsp.mkdir(worktreePath, { recursive: true, mode: 0o700 });
+      const files = [];
+      for (const entry of task.fileAllowlist || []) {
+        const relative = logicalPathFromCanonical(entry) || entry;
+        const abs = path.join(worktreePath, relative);
+        await fsp.mkdir(path.dirname(abs), { recursive: true, mode: 0o700 });
+        const body = `fixture-cursor ${task.taskId}\n`;
+        await fsp.writeFile(abs, body, { mode: 0o600 });
+        files.push({
+          path: relative,
+          sha256: createHash('sha256').update(body).digest('hex'),
+        });
+      }
+      const evidence = {
+        kind: 'S5_LOCAL_UNPUBLISHED_EVIDENCE',
+        remotePublication: false,
+        scopeOk: true,
+        changedFiles: files.map((file) => file.path),
+        outOfScope: [],
+        files,
+        sessionId: `s5-session-${slot}`,
+        principalId: actorId,
+        taskId: task.taskId,
+        attempt: started.task.attempt,
+        worktreePath,
+      };
+      const verified = verifyLocalMutationEvidence(evidence);
+      if (!verified.ok) return verified;
+      const completed = await manager.completeLocalUnpublished({
+        taskId: task.taskId,
+        actorId,
+        sessionId: `s5-session-${slot}`,
+        fencingToken: started.task.lease.leaseKey,
+        leaseKey: started.task.lease.leaseKey,
+        attempt: started.task.attempt,
+        localEvidence: { evidence, verified },
+        nowMs: ts,
+      });
+      if (!completed.ok) return completed;
+      await writeJsonFile(runtimeStateFile(dataDir, slot), {
+        slot,
+        principalId: actorId,
+        taskId: task.taskId,
+        pid: process.pid,
+        processAlive: false,
+        startedAtMs: ts,
+        endedAtMs: Date.now(),
+        stopReason: null,
+        recoveryStatus: null,
+        evidenceVerified: verified.ok === true,
+      });
+      return {
+        ok: true,
+        code: 'DISPATCHED_FIXTURE_CURSOR',
+        task: completed.task,
+        slot,
+        actorId,
+        heartbeat,
+        evidence: { evidence, verified },
+      };
+    },
+    async projectSlots({ manager, nowMs } = {}) {
+      const { measureSlotResources } = await import('../../tecp-s5-runtime/src/resourceMeter.js');
+      const listed = await manager.status({});
+      const tasks = listed.ok ? listed.tasks : [];
+      const ts = Number.isFinite(nowMs) ? nowMs : Date.now();
+      const slots = [];
+      for (let slot = 1; slot <= 5; slot += 1) {
+        const heartbeat = await readJsonFile(heartbeatFile(dataDir, slot), null);
+        const runtime = await readJsonFile(runtimeStateFile(dataDir, slot), null);
+        const principalId = S5_SLOT_PRINCIPALS[slot - 1];
+        const bound = bindSlotTask(tasks, principalId, heartbeat);
+        const observed = Boolean(heartbeat || runtime);
+        const pid = runtime && runtime.processAlive === true ? runtime.pid : null;
+        const resources = measureSlotResources({ slot, pid });
+        slots.push(projectRuntimeSlotState({
+          slot,
+          principalId,
+          sessionId: `s5-session-${slot}`,
+          task: bound,
+          heartbeat,
+          nowMs: ts,
+          resources,
+          processAlive: runtime ? runtime.processAlive === true : null,
+          runtimeObserved: observed,
+        }));
+      }
+      return { ok: true, code: 'OK', slots, runtimeObserved: slots.some((slot) => slot.projection !== 'UNAVAILABLE') };
+    },
+    async controlledStop({ manager, taskId, nowMs } = {}) {
+      const status = await manager.status({ taskId });
+      if (!status.ok) return status;
+      const runtimeEntries = [];
+      for (let slot = 1; slot <= 5; slot += 1) {
+        const runtime = await readJsonFile(runtimeStateFile(dataDir, slot), null);
+        if (runtime && runtime.taskId === taskId) runtimeEntries.push({ slot, runtime });
+      }
+      for (const entry of runtimeEntries) {
+        await writeJsonFile(runtimeStateFile(dataDir, entry.slot), {
+          ...entry.runtime,
+          processAlive: false,
+          stopReason: 'S5_CONTROLLED_STOP',
+          stoppedAtMs: Date.now(),
+        });
+        const heartbeat = await readJsonFile(heartbeatFile(dataDir, entry.slot), null);
+        if (heartbeat) {
+          await writeJsonFile(heartbeatFile(dataDir, entry.slot), {
+            ...heartbeat,
+            expiresAtMs: Date.now() - 1,
+            stopped: true,
+          });
+        }
+      }
+      if (status.task.status === 'LOCAL_UNPUBLISHED_VERIFIED'
+        || status.task.status === 'OWNER_ACCEPTED'
+        || status.task.status === 'OWNER_REJECTED') {
+        return {
+          ok: false,
+          code: 'CONTROLLED_STOP_NOT_APPLICABLE',
+          status: status.task.status,
+          note: 'Task is already terminal or locally complete; recover is a distinct operation',
+        };
+      }
+      const recovered = await manager.recover({
+        taskId,
+        actorId: status.task.ownerActorId,
+        reason: 'S5_CONTROLLED_STOP',
+        nowMs,
+      });
+      return {
+        ...recovered,
+        runtimeTerminated: runtimeEntries.length > 0,
+        operation: 'CONTROLLED_STOP',
+        recoveryDistinct: true,
+      };
+    },
+    async recover({ manager, taskId, reason, nowMs } = {}) {
+      return manager.recover({
+        taskId,
+        actorId: 'owner-s5',
+        reason: reason || 'OWNER_AUTHORIZED_RECOVERY',
+        nowMs,
+      });
+    },
+  };
+}
+
+async function invokeCoordinatorBoundary(request, env = process.env) {
+  if (env.TECP_S5_ISOLATED_TEST === '1') {
+    const { coordinatorHandle } = await import('../../tecp-s5-runtime/src/coordinator.js');
+    return coordinatorHandle(request, { role: 'PROVISIONING' });
+  }
+  const paths = await resolveS5RuntimePaths(env);
+  const socketPath = (typeof env.TECP_S5_SOCKET === 'string' && env.TECP_S5_SOCKET.trim())
+    || (paths && paths.socketPath)
+    || '';
+  if (!socketPath || !existsSync(socketPath)) {
+    return { ok: false, code: 'MISSING_RUNTIME_CONFIGURATION' };
+  }
+  try {
+    const { brokerRequest } = await import('../../tecp-s5-runtime/src/brokerClient.js');
+    return await brokerRequest(request, { socketPath });
+  } catch (err) {
+    return { ok: false, code: 'MISSING_RUNTIME_CONFIGURATION', message: err.message };
+  }
+}
+
+function createCoordinatorRuntime({ dataDir, env }) {
+  return {
+    kind: 'S5_COORDINATOR_RUNTIME',
+    async dispatch({ manager, task, holdRunning = false, nowMs, grant } = {}) {
+      const requested = await invokeCoordinatorBoundary({
+        op: 'requestDispatch',
+        taskId: task.taskId,
+      }, env);
+      if (!requested.ok) return requested;
+      return {
+        ok: false,
+        code: 'DISPATCH_REQUIRES_SLOT_SESSION',
+        coordinatorDispatch: requested,
+        note: 'Control Center records dispatch through the coordinator and does not impersonate a slot principal',
+      };
+    },
+    async projectSlots() {
+      return invokeCoordinatorBoundary({ op: 'projectSlots' }, env);
+    },
+    async controlledStop({ taskId }) {
+      const stopped = await invokeCoordinatorBoundary({
+        op: 'controlledStop',
+        taskId,
+        reason: 'S5_CONTROLLED_STOP',
+      }, env);
+      return {
+        ...stopped,
+        operation: stopped.operation || 'CONTROLLED_STOP',
+        recoveryDistinct: true,
+        runtimeBoundary: 'S5_COORDINATOR',
+      };
+    },
+    async recover({ taskId, reason }) {
+      return invokeCoordinatorBoundary({
+        op: 'recoverExpired',
+        taskId,
+        reason: reason || 'OWNER_AUTHORIZED_RECOVERY',
+      }, env);
+    },
+  };
+}
+
+async function resolveRuntime({ dataDir, env, injectedRuntime }) {
+  if (injectedRuntime) return { ok: true, runtime: injectedRuntime };
+  let paths = null;
+  try {
+    paths = await resolveS5RuntimePaths(env);
+  } catch (err) {
+    return { ok: false, code: 'MISSING_RUNTIME_CONFIGURATION', message: err.message };
+  }
+  const isolated = env.TECP_S5_ISOLATED_TEST === '1' && paths && paths.isolated === true;
+  const socketPath = (typeof env.TECP_S5_SOCKET === 'string' && env.TECP_S5_SOCKET.trim())
+    || (paths && paths.socketPath)
+    || '';
+  const brokerPresent = Boolean(socketPath && existsSync(socketPath));
+  if (isolated || brokerPresent) {
+    if (paths && path.resolve(dataDir) !== path.resolve(paths.dataDir)) {
+      return { ok: false, code: 'DATA_DIR_RUNTIME_MISMATCH' };
+    }
+    return { ok: true, runtime: createCoordinatorRuntime({ dataDir, env }) };
+  }
+  if (env.TECP_S5_OFFLINE_FIXTURE === '1') {
+    return { ok: true, runtime: createFixtureRuntime({ dataDir }) };
+  }
+  return { ok: false, code: 'MISSING_RUNTIME_CONFIGURATION' };
+}
+
+export function createS5ProductOrchestrator({
+  dataDir,
+  env = process.env,
+  githubTransport = null,
+  linearTransport = null,
+  runtime = null,
+} = {}) {
+  if (!dataDir) throw new Error('orchestrator requires dataDir');
+
+  async function withManager(fn) {
+    const manager = await createTaskManager({ dataDir });
+    try {
+      return await fn(manager);
+    } finally {
+      await manager.close();
+    }
+  }
+
+  function mailbox() {
+    const authors = allowlistedMailboxAuthors(env);
+    if (authors.length === 0) {
+      const err = new Error('MAILBOX_AUTHOR_ALLOWLIST_UNCONFIGURED');
+      err.code = 'MAILBOX_AUTHOR_ALLOWLIST_UNCONFIGURED';
+      throw err;
+    }
+    return createChatgptGithubMailbox({
+      dataDir,
+      allowlistedAuthors: authors,
+      publicTransport: env.TECP_MAILBOX_PRIVATE_TRANSPORT === '1' ? false : true,
+    });
+  }
+
+  function adapters() {
+    const offline = env.TECP_S5_OFFLINE_FIXTURE === '1';
+    const gh = githubTransport || (offline ? createDurableFixtureGithubTransport(dataDir) : null);
+    const ln = linearTransport || (offline ? createDurableFixtureLinearTransport(dataDir) : null);
+    if (!gh || !ln) {
+      const err = new Error('MISSING_ADAPTER_TRANSPORT');
+      err.code = 'MISSING_ADAPTER_TRANSPORT';
+      throw err;
+    }
+    return {
+      github: createGithubIssueAdapter({ dataDir, transport: gh, liveWriteEnabled: false }),
+      linear: createLinearIssueAdapter({ dataDir, transport: ln, liveWriteEnabled: false }),
+    };
+  }
+
+  async function ingestMailboxRequest(input = {}) {
+    let box;
+    try {
+      box = mailbox();
+    } catch (err) {
+      return { ok: false, code: err.code || 'MAILBOX_UNAVAILABLE' };
+    }
+    const submitted = await box.submit(input);
+    if (!submitted.ok && submitted.code !== 'REPLAY_REJECTED') return submitted;
+    const spec = parseMailboxTaskSpec(input.body);
+    if (!spec || !spec.taskId || !spec.goal || !spec.baseSha || !Array.isArray(spec.fileAllowlist)) {
+      return { ok: false, code: 'MAILBOX_TASK_SPEC_REQUIRED', request: submitted.request };
+    }
+    const { toLogicalAllowlist } = await import('../../tecp-s5-runtime/src/canonicalResources.js');
+    const canonicalAllowlist = toLogicalAllowlist(spec.fileAllowlist);
+    if (!canonicalAllowlist.ok) {
+      return { ok: false, code: canonicalAllowlist.code || 'INVALID_FILE_ALLOWLIST', request: submitted.request };
+    }
+    return withManager(async (manager) => {
+      const existing = await manager.status({ taskId: spec.taskId });
+      if (existing.ok) {
+        if (existing.task.mailboxRequestId && existing.task.mailboxRequestId !== input.requestId) {
+          return { ok: false, code: 'TASK_MAILBOX_BINDING_CONFLICT', task: existing.task };
+        }
+        return {
+          ok: submitted.ok,
+          code: submitted.code === 'REPLAY_REJECTED' ? 'REPLAY_REJECTED' : 'CORRELATED_EXISTING_TASK',
+          request: submitted.request,
+          task: existing.task,
+          executionAuthorized: false,
+        };
+      }
+      const created = await manager.create({
+        taskId: spec.taskId,
+        ownerActorId: spec.ownerActorId || 'owner-s5',
+        repository: spec.repository || 'sepehrraeisi/TitanGold',
+        baseSha: spec.baseSha,
+        goal: spec.goal,
+        fileAllowlist: canonicalAllowlist.allowlist,
+        dependsOnTaskIds: spec.dependsOnTaskIds || [],
+        priority: Number.isInteger(spec.priority) ? spec.priority : 0,
+        confidentialityClass: input.confidentialityClass || spec.confidentialityClass || 'PUBLIC_NON_SENSITIVE',
+        mailboxRequestId: input.requestId,
+      });
+      if (!created.ok) return created;
+      return {
+        ok: true,
+        code: 'SUBMITTED_NOT_EXECUTABLE',
+        request: submitted.request,
+        task: created.task,
+        executionAuthorized: false,
+        pendingOwnerAuthorization: true,
+      };
+    });
+  }
+
+  async function correlateExternalIssues({ taskId } = {}) {
+    return withManager(async (manager) => {
+      const status = await manager.status({ taskId });
+      if (!status.ok) return status;
+      let pair;
+      try {
+        pair = adapters();
+      } catch (err) {
+        return { ok: false, code: err.code || 'MISSING_ADAPTER_TRANSPORT' };
+      }
+      const github = await pair.github.syncTaskIssue({ task: status.task });
+      const linear = await pair.linear.syncTaskIssue({ task: status.task });
+      if (github.ok && github.correlation) {
+        await manager.bindExternalCorrelation({
+          taskId,
+          githubCorrelation: github.correlation,
+        });
+      }
+      if (linear.ok && linear.correlation) {
+        await manager.bindExternalCorrelation({
+          taskId,
+          linearCorrelation: linear.correlation,
+        });
+      }
+      const refreshed = await manager.status({ taskId });
+      return {
+        ok: github.ok && linear.ok,
+        code: github.ok && linear.ok ? 'CORRELATED' : (github.code || linear.code),
+        github,
+        linear,
+        task: refreshed.task,
+        externalStateOverridesTecp: false,
+      };
+    });
+  }
+
+  async function authorizeOwnerExecution({
+    requestId,
+    taskId,
+    ownerDecision,
+    nowMs,
+  } = {}) {
+    if (!ownerDecision || ownerDecision.ok !== true) {
+      return { ok: false, code: 'OWNER_DECISION_REQUIRED' };
+    }
+    const grant = await loadMissionGrant(dataDir, env);
+    if (!grant.ok) return grant;
+    return withManager(async (manager) => {
+      const status = await manager.status({ taskId });
+      if (!status.ok) return status;
+      if (!grantCoversTask(grant, status.task)) {
+        return { ok: false, code: 'GRANT_TASK_MISMATCH' };
+      }
+      if (status.task.mailboxRequestId && requestId && status.task.mailboxRequestId !== requestId) {
+        return { ok: false, code: 'MAILBOX_TASK_CORRELATION_MISMATCH' };
+      }
+      const bound = await manager.bindOwnerAuthorization({
+        taskId,
+        ownerDecision,
+        executionGrant: grant,
+        nowMs,
+      });
+      if (!bound.ok) return bound;
+      let box;
+      try {
+        box = mailbox();
+      } catch (err) {
+        return { ok: false, code: err.code || 'MAILBOX_UNAVAILABLE' };
+      }
+      const mailboxAuth = await box.authorizeExecution({
+        requestId: requestId || status.task.mailboxRequestId,
+        ownerDecision,
+        executionGrant: grant,
+      });
+      if (!mailboxAuth.ok) return mailboxAuth;
+      return {
+        ok: true,
+        code: 'EXECUTION_AUTHORIZED',
+        task: bound.task,
+        request: mailboxAuth.request,
+        grantId: grant.grantId,
+      };
+    });
+  }
+
+  async function dispatchRuntime({
+    taskId,
+    ownerDecision,
+    holdRunning = false,
+    nowMs,
+  } = {}) {
+    if (!ownerDecision || ownerDecision.ok !== true) {
+      return { ok: false, code: 'OWNER_DECISION_REQUIRED' };
+    }
+    const grant = await loadMissionGrant(dataDir, env);
+    if (!grant.ok) return grant;
+    const resolved = await resolveRuntime({ dataDir, env, injectedRuntime: runtime });
+    if (!resolved.ok) return resolved;
+    const prepared = await withManager(async (manager) => {
+      const status = await manager.status({ taskId });
+      if (!status.ok) return status;
+      if (status.task.pendingOwnerAuthorization === true || !status.task.ownerAuthorization) {
+        return { ok: false, code: 'PENDING_OWNER_AUTHORIZATION' };
+      }
+      if (!grantCoversTask(grant, status.task)) {
+        return { ok: false, code: 'GRANT_TASK_MISMATCH' };
+      }
+      if (status.task.status !== 'PENDING') {
+        return { ok: false, code: 'INVALID_TRANSITION', status: status.task.status };
+      }
+      const listed = await manager.status({});
+      const active = (listed.tasks || []).filter((row) => (
+        ['CLAIMED', 'PREPARED', 'RUNNING'].includes(row.status)
+      ));
+      if (active.length >= (grant.maxConcurrentSessions || 5)) {
+        return { ok: false, code: 'CAPACITY_EXCEEDED' };
+      }
+      return { ok: true, task: status.task };
+    });
+    if (!prepared.ok) return prepared;
+    await writeJsonFile(path.join(dataDir, 'dispatch-intents', `${taskId}.json`), {
+      kind: 'S5_DISPATCH_INTENT',
+      taskId,
+      grantId: grant.grantId,
+      requestedAtMs: Number.isFinite(nowMs) ? nowMs : Date.now(),
+      awaitingSlotSession: resolved.runtime.kind === 'S5_COORDINATOR_RUNTIME',
+      slotPeerRequired: resolved.runtime.kind === 'S5_COORDINATOR_RUNTIME',
+      controlCenterDoesNotImpersonateSlot: true,
+    });
+    if (resolved.runtime.kind === 'S5_COORDINATOR_RUNTIME') {
+      return resolved.runtime.dispatch({
+        task: prepared.task,
+        holdRunning,
+        nowMs,
+        grant,
+      });
+    }
+    return withManager((manager) => resolved.runtime.dispatch({
+      manager,
+      task: prepared.task,
+      holdRunning,
+      nowMs,
+      grant,
+    }));
+  }
+
+  async function observe({ nowMs } = {}) {
+    const resolved = await resolveRuntime({ dataDir, env, injectedRuntime: runtime });
+    let projected = null;
+    if (resolved.ok && resolved.runtime.kind === 'S5_COORDINATOR_RUNTIME') {
+      projected = await resolved.runtime.projectSlots({ nowMs });
+    }
+    return withManager(async (manager) => {
+      const listed = await manager.status({});
+      const tasks = listed.ok ? listed.tasks : [];
+      let slots;
+      if (!resolved.ok) {
+        slots = [1, 2, 3, 4, 5].map((slot) => projectRuntimeSlotState({
+          slot,
+          principalId: S5_SLOT_PRINCIPALS[slot - 1],
+          sessionId: `s5-session-${slot}`,
+          task: bindSlotTask(tasks, S5_SLOT_PRINCIPALS[slot - 1], null),
+          runtimeObserved: false,
+          nowMs,
+        }));
+      } else if (resolved.runtime.kind === 'S5_COORDINATOR_RUNTIME') {
+        if (!projected || projected.ok !== true || !Array.isArray(projected.slots) || projected.slots.length !== 5) {
+          slots = [1, 2, 3, 4, 5].map((slot) => projectRuntimeSlotState({
+            slot,
+            principalId: S5_SLOT_PRINCIPALS[slot - 1],
+            sessionId: `s5-session-${slot}`,
+            task: bindSlotTask(tasks, S5_SLOT_PRINCIPALS[slot - 1], null),
+            runtimeObserved: false,
+            nowMs,
+          }));
+        } else {
+          slots = projected.slots;
+        }
+      } else {
+        const fixtureProjected = await resolved.runtime.projectSlots({ manager, nowMs });
+        slots = fixtureProjected.slots || [];
+      }
+      return {
+        ok: true,
+        code: 'OK',
+        projection: projectOpsState({ tasks, slots, nowMs }),
+        runtimeAvailable: resolved.ok === true && Array.isArray(slots) && slots.length === 5
+          && slots.some((slot) => slot.projection !== 'UNAVAILABLE' || resolved.runtime?.kind === 'S5_COORDINATOR_RUNTIME'),
+        liveBridgeEstablished: false,
+      };
+    });
+  }
+
+  async function acceptOwnerResult({ taskId, ownerDecision, acknowledgement, nowMs } = {}) {
+    if (!ownerDecision || ownerDecision.ok !== true) {
+      return { ok: false, code: 'OWNER_DECISION_REQUIRED' };
+    }
+    return withManager((manager) => manager.acceptLocalUnpublishedVerified({
+      taskId,
+      actorId: 'owner-s5',
+      ownerDecision,
+      acknowledgement,
+      nowMs,
+    }));
+  }
+
+  async function rejectOwnerResult({ taskId, ownerDecision, reason, nowMs } = {}) {
+    if (!ownerDecision || ownerDecision.ok !== true) {
+      return { ok: false, code: 'OWNER_DECISION_REQUIRED' };
+    }
+    return withManager((manager) => manager.rejectLocalUnpublishedVerified({
+      taskId,
+      actorId: 'owner-s5',
+      ownerDecision,
+      reason,
+      nowMs,
+    }));
+  }
+
+  async function deliverMailboxResult({ requestId, taskId, deliveryId } = {}) {
+    return withManager(async (manager) => {
+      const status = await manager.status({ taskId });
+      if (!status.ok) return status;
+      const task = status.task;
+      if (task.status === 'PENDING' || task.status === 'RUNNING' || task.status === 'CLAIMED'
+        || task.status === 'PREPARED') {
+        return { ok: false, code: 'PENDING_TASK_NOT_REPRESENTABLE_AS_COMPLETED', status: task.status };
+      }
+      if (task.mailboxRequestId && requestId && task.mailboxRequestId !== requestId) {
+        return { ok: false, code: 'MAILBOX_TASK_CORRELATION_MISMATCH' };
+      }
+      const completed = task.status === 'OWNER_ACCEPTED';
+      const rejected = task.status === 'OWNER_REJECTED';
+      const failed = task.status === 'FAILED' || task.status === 'UNCERTAIN_RUNNING'
+        || task.status === 'RECOVERY_REQUIRED';
+      if (!completed && !rejected && !failed && task.status !== 'LOCAL_UNPUBLISHED_VERIFIED') {
+        return { ok: false, code: 'RESULT_NOT_READY', status: task.status };
+      }
+      if (task.status === 'LOCAL_UNPUBLISHED_VERIFIED') {
+        return {
+          ok: false,
+          code: 'OWNER_DECISION_REQUIRED_BEFORE_COMPLETION_DELIVERY',
+          status: task.status,
+        };
+      }
+      const payload = {
+        requestId: requestId || task.mailboxRequestId,
+        taskId: task.taskId,
+        status: task.status,
+        completed,
+        failed: failed || rejected,
+        summary: completed
+          ? 'Owner accepted verified local unpublished evidence'
+          : (rejected ? 'Owner rejected the task' : 'Task ended without successful completion'),
+        githubCorrelation: task.githubCorrelation,
+        linearCorrelation: task.linearCorrelation,
+        evidencePresent: Boolean(task.localUnpublished || task.evidence),
+        confidentialEvidencePublished: false,
+      };
+      let box;
+      try {
+        box = mailbox();
+      } catch (err) {
+        return { ok: false, code: err.code || 'MAILBOX_UNAVAILABLE' };
+      }
+      const delivered = await box.deliverResult({
+        requestId: requestId || task.mailboxRequestId,
+        result: payload,
+        deliveryId: deliveryId || `delivery:${task.taskId}`,
+      });
+      if (delivered.ok) {
+        await manager.bindMailboxDelivery({
+          taskId: task.taskId,
+          delivery: {
+            deliveryId: delivered.request.deliveryId,
+            status: delivered.request.status,
+            code: delivered.code,
+          },
+        });
+      }
+      return delivered;
+    });
+  }
+
+  async function controlledStop({ taskId, ownerDecision, nowMs } = {}) {
+    if (!ownerDecision || ownerDecision.ok !== true) {
+      return { ok: false, code: 'OWNER_DECISION_REQUIRED' };
+    }
+    const resolved = await resolveRuntime({ dataDir, env, injectedRuntime: runtime });
+    if (!resolved.ok) return resolved;
+    if (resolved.runtime.kind === 'S5_COORDINATOR_RUNTIME') {
+      return resolved.runtime.controlledStop({ taskId, nowMs });
+    }
+    return withManager((manager) => resolved.runtime.controlledStop({ manager, taskId, nowMs }));
+  }
+
+  async function recoverTask({ taskId, ownerDecision, reason, nowMs } = {}) {
+    if (!ownerDecision || ownerDecision.ok !== true) {
+      return { ok: false, code: 'OWNER_DECISION_REQUIRED' };
+    }
+    const resolved = await resolveRuntime({ dataDir, env, injectedRuntime: runtime });
+    if (!resolved.ok) return resolved;
+    if (resolved.runtime.kind === 'S5_COORDINATOR_RUNTIME') {
+      return resolved.runtime.recover({
+        taskId,
+        reason: reason || 'OWNER_AUTHORIZED_RECOVERY',
+        nowMs,
+      });
+    }
+    return withManager((manager) => resolved.runtime.recover({
+      manager,
+      taskId,
+      reason: reason || 'OWNER_AUTHORIZED_RECOVERY',
+      nowMs,
+    }));
+  }
+
+  return {
+    ingestMailboxRequest,
+    correlateExternalIssues,
+    authorizeOwnerExecution,
+    dispatchRuntime,
+    observe,
+    acceptOwnerResult,
+    rejectOwnerResult,
+    deliverMailboxResult,
+    controlledStop,
+    recoverTask,
+    rejectSameUidCliAsOwnerIdentity,
+  };
 }
 
 export {

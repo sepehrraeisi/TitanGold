@@ -4,6 +4,8 @@ import {
   fetchTecpControlCenterObservation,
   createTecpControlCenterTask,
   stopTecpControlCenterTask,
+  acceptTecpControlCenterTask,
+  rejectTecpControlCenterTask,
 } from '../../services/api.ts';
 
 type Observation = {
@@ -23,7 +25,15 @@ type Observation = {
       githubCorrelation: { externalId?: string } | null;
       linearCorrelation: { externalId?: string } | null;
     }>;
-    slots: Array<{ slot: number; projection: string; taskId: string | null; resources?: { measurable?: boolean; rssKb?: number | null } }>;
+    slots: Array<{
+      slot: number;
+      projection: string;
+      taskId: string | null;
+      lastActivityAtMs?: number | null;
+      durationMs?: number | null;
+      stopReason?: string | null;
+      resources?: { measurable?: boolean; rssKb?: number | null };
+    }>;
   };
 };
 
@@ -75,6 +85,24 @@ const TecpControlCenter: React.FC = () => {
     }
   };
 
+  const onAccept = async (id: string) => {
+    try {
+      await acceptTecpControlCenterTask({ taskId: id, action: 'ACCEPT', decisionId: `ui-accept-${Date.now()}` });
+      await reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'accept failed');
+    }
+  };
+
+  const onReject = async (id: string) => {
+    try {
+      await rejectTecpControlCenterTask({ taskId: id, action: 'REJECT', decisionId: `ui-reject-${Date.now()}`, reason: 'OWNER_REJECTED' });
+      await reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'reject failed');
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div>
@@ -95,7 +123,13 @@ const TecpControlCenter: React.FC = () => {
               <div>{slot.projection}</div>
               <div className="text-muted-foreground">{slot.taskId || '—'}</div>
               <div className="text-xs text-muted-foreground">
+                {fa ? 'آخرین فعالیت' : 'Last activity'}: {slot.lastActivityAtMs || '—'}
+              </div>
+              <div className="text-xs text-muted-foreground">
                 RSS: {slot.resources?.measurable ? `${slot.resources.rssKb} kB` : (fa ? 'اندازه‌گیری نشده' : 'unavailable')}
+              </div>
+              <div className="text-xs text-muted-foreground">
+                {fa ? 'توقف' : 'Stop'}: {slot.stopReason || '—'}
               </div>
             </div>
           ))}
@@ -128,9 +162,17 @@ const TecpControlCenter: React.FC = () => {
                 </div>
               </div>
               {data?.managementAvailable && (
-                <button className="rounded-md border border-border px-3 py-1" onClick={() => onStop(task.taskId)}>
-                  {fa ? 'توقف کنترل‌شده' : 'Controlled stop'}
-                </button>
+                <div className="flex gap-2">
+                  <button className="rounded-md border border-border px-3 py-1" onClick={() => onAccept(task.taskId)}>
+                    {fa ? 'پذیرش' : 'Accept'}
+                  </button>
+                  <button className="rounded-md border border-border px-3 py-1" onClick={() => onReject(task.taskId)}>
+                    {fa ? 'رد' : 'Reject'}
+                  </button>
+                  <button className="rounded-md border border-border px-3 py-1" onClick={() => onStop(task.taskId)}>
+                    {fa ? 'توقف کنترل‌شده' : 'Controlled stop'}
+                  </button>
+                </div>
               )}
             </div>
           ))}

@@ -8,8 +8,9 @@
 
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createTaskManager, TASK_STATUSES, GOVERNANCE_REVISION } from './taskManager.js';
+import { createTaskManager, createS5ProductOrchestrator, TASK_STATUSES, GOVERNANCE_REVISION } from './taskManager.js';
 import { CURSOR_TRANSPORT } from './instructionPacket.js';
+import { rejectSameUidCliAsOwnerIdentity } from './ownerDecision.js';
 
 function printHelp() {
   const text = `
@@ -43,6 +44,15 @@ Commands:
   next
   priority --task-id ID --priority N [--actor ACTOR]
   ops
+  mailbox-submit --request-id ID --author NAME --body JSON
+  correlate --task-id ID
+  observe
+  authorize-execution --request-id ID --task-id ID
+  dispatch --task-id ID [--hold-running]
+  deliver-result --request-id ID --task-id ID
+  owner-accept --task-id ID
+  owner-reject --task-id ID [--reason TEXT]
+  controlled-stop --task-id ID
 
 Reconciliation notes:
   - Preserves historical FAILED verification; never rewrites FAIL to PASS.
@@ -151,6 +161,50 @@ async function main(argv = process.argv.slice(2)) {
       parsed.flags.json,
     );
     process.exitCode = 2;
+    return;
+  }
+
+  const s5Commands = new Set([
+    'mailbox-submit',
+    'correlate',
+    'observe',
+    'authorize-execution',
+    'dispatch',
+    'deliver-result',
+    'owner-accept',
+    'owner-reject',
+    'controlled-stop',
+  ]);
+  if (s5Commands.has(command)) {
+    const orchestrator = createS5ProductOrchestrator({ dataDir });
+    let out;
+    if (command === 'mailbox-submit') {
+      out = await orchestrator.ingestMailboxRequest({
+        requestId: parsed.flags['request-id'],
+        author: parsed.flags.author,
+        body: parsed.flags.body,
+        confidentialityClass: parsed.flags.confidentiality || 'PUBLIC_NON_SENSITIVE',
+      });
+    } else if (command === 'correlate') {
+      out = await orchestrator.correlateExternalIssues({ taskId: parsed.flags['task-id'] });
+    } else if (command === 'observe') {
+      out = await orchestrator.observe();
+    } else if (command === 'deliver-result') {
+      out = await orchestrator.deliverMailboxResult({
+        requestId: parsed.flags['request-id'],
+        taskId: parsed.flags['task-id'],
+      });
+    } else {
+      out = rejectSameUidCliAsOwnerIdentity();
+    }
+    emit(
+      out && out.ok
+        ? `${command} ok code=${out.code || 'OK'}`
+        : `${command} failed`,
+      out,
+      parsed.flags.json,
+    );
+    if (!out || out.ok === false) process.exitCode = 1;
     return;
   }
 
