@@ -39,6 +39,7 @@ import dataCategoryRoutes from '../data-categories.js';
 import accessControlRoutes from '../access-control.js';
 import topicRoutingRoutes from '../topic-routing.js';
 import telegramRoutes from '../telegram.js';
+import tecpControlCenterRoutes from '../tecpControlCenter.js';
 import telegramPublishersRoutes from '../telegram-publishers.js';
 import dataHubAutomationRoutes from '../data-hub-automation.js';
 import dataHubFilterRulesRoutes from '../data-hub-filter-rules.js';
@@ -96,5 +97,6 @@ router.use('/data-hub/prioritization', dataHubPrioritizationRoutes);
 router.use('/data-hub/archiving', dataHubArchivingRoutes);
 router.use('/topic-routing', topicRoutingRoutes);
 router.use('/telegram', telegramRoutes);
+router.use('/tecp', tecpControlCenterRoutes);
 
 export default router;

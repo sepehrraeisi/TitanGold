@@ -1,0 +1,17 @@
+{
+  "name": "@titangold/tecp-s5-runtime",
+  "version": "0.1.0-s5",
+  "private": true,
+  "type": "module",
+  "description": "TECP S5 coordinator, mission grant verifier, isolation, and SDK launcher. Operational Cursor launch requires an Owner-signed Mission Grant.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "cli": "node src/cli.js"
+  },
+  "dependencies": {
+    "@cursor/sdk": "1.7.0"
+  }
+}

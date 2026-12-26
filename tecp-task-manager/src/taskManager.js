@@ -54,6 +54,7 @@ import {
 import {
   issueWorkflowLease,
   validateWorkflowLease,
+  renewWorkflowLease,
   releaseWorkflowLease,
   DEFAULT_CLAIM_TTL_MS,
   DEFAULT_RUNNING_TTL_MS,
@@ -1014,12 +1015,150 @@ export async function createTaskManager(options) {
       });
     },
 
+    /**
+     * Local unpublished completion for S3. Does not claim remote publication
+     * and does not perform Owner acceptance. Requires RUNNING, matching actor,
+     * active lease/fencing, and verified local unpublished evidence.
+     */
+    async completeLocalUnpublished({
+      taskId,
+      actorId,
+      sessionId,
+      fencingToken,
+      leaseKey,
+      attempt,
+      localEvidence,
+      nowMs,
+    }) {
+      const ts = Number.isFinite(nowMs) ? nowMs : Date.now();
+      if (!actorId || typeof actorId !== 'string') {
+        return result(false, 'ACTOR_REQUIRED');
+      }
+      const task = await store.readTask(taskId);
+      if (!task) return result(false, 'TASK_NOT_FOUND');
+      if (task.status === TASK_STATUSES.LOCAL_UNPUBLISHED_VERIFIED) {
+        return result(true, 'IDEMPOTENT_REPLAY', { task: freezeTask(task) });
+      }
+      if (task.status !== TASK_STATUSES.RUNNING) {
+        return result(false, 'INVALID_TRANSITION', { status: task.status });
+      }
+      if (task.actorId !== actorId) return result(false, 'ACTOR_MISMATCH');
+      if (Number.isInteger(attempt) && attempt !== task.attempt) {
+        return result(false, 'STALE_ATTEMPT');
+      }
+      const leaseCheck = validateWorkflowLease(task.lease, {
+        taskId,
+        actorId,
+        attempt: task.attempt,
+        nowMs: ts,
+      });
+      if (!leaseCheck.ok) return result(false, leaseCheck.code);
+      if (leaseKey && task.lease.leaseKey !== leaseKey) {
+        return result(false, 'FENCING_MISMATCH');
+      }
+      if (fencingToken && task.lease.leaseKey !== fencingToken) {
+        return result(false, 'FENCING_MISMATCH');
+      }
+      if (!localEvidence || typeof localEvidence !== 'object') {
+        return result(false, 'MISSING_LOCAL_EVIDENCE');
+      }
+      const evidence = localEvidence.evidence || localEvidence;
+      const verified = localEvidence.verified || null;
+      if (!evidence || (evidence.kind !== 'S3_LOCAL_UNPUBLISHED_EVIDENCE'
+        && evidence.kind !== 'S4_LOCAL_UNPUBLISHED_EVIDENCE'
+        && evidence.kind !== 'S5_LOCAL_UNPUBLISHED_EVIDENCE')) {
+        return result(false, 'EVIDENCE_MISMATCH', { reasons: ['WRONG_EVIDENCE_KIND'] });
+      }
+      if (evidence.remotePublication === true) {
+        return result(false, 'REMOTE_PUBLICATION_CLAIM_FORBIDDEN');
+      }
+      if (!verified || verified.ok !== true || verified.code !== 'OK') {
+        return result(false, 'LOCAL_EVIDENCE_NOT_VERIFIED');
+      }
+      if (evidence.scopeOk !== true) {
+        return result(false, 'SCOPE_VIOLATION');
+      }
+
+      const next = cloneMutable(task);
+      next.status = TASK_STATUSES.LOCAL_UNPUBLISHED_VERIFIED;
+      next.localUnpublished = {
+        completedAtMs: ts,
+        completedBy: actorId,
+        sessionId: sessionId || null,
+        remotePublication: false,
+        ownerAcceptance: false,
+        evidenceKind: evidence.kind,
+        verificationCode: verified.code,
+        changedFiles: evidence.changedFiles || [],
+        authorityClass: 'LOCAL_UNPUBLISHED_COMPLETION_NOT_REMOTE_VERIFY_OR_OWNER_ACCEPT',
+      };
+      if (next.lease) {
+        const released = releaseWorkflowLease(next.lease);
+        if (!released.ok) return result(false, released.code);
+        next.lease = released.lease;
+      }
+      next.updatedAtMs = ts;
+      return save(freezeTask(next), {
+        eventId: randomUUID(),
+        eventType: 'LOCAL_UNPUBLISHED_VERIFIED',
+        actorId,
+        atMs: ts,
+        note: 'Local unpublished evidence verified; lease released; Owner acceptance still pending',
+      });
+    },
+
+    async heartbeat({
+      taskId,
+      actorId,
+      attempt,
+      fencingToken,
+      leaseKey,
+      ttlMs,
+      maxExpiresAtMs,
+      nowMs,
+    }) {
+      const ts = Number.isFinite(nowMs) ? nowMs : Date.now();
+      const task = await store.readTask(taskId);
+      if (!task) return result(false, 'TASK_NOT_FOUND');
+      if (![TASK_STATUSES.CLAIMED, TASK_STATUSES.PREPARED, TASK_STATUSES.RUNNING].includes(task.status)) {
+        return result(false, 'INVALID_TRANSITION', { status: task.status });
+      }
+      if (task.actorId !== actorId) return result(false, 'ACTOR_MISMATCH');
+      if (Number.isInteger(attempt) && attempt !== task.attempt) {
+        return result(false, 'STALE_ATTEMPT');
+      }
+      if (!task.lease || task.lease.leaseKey !== (fencingToken || leaseKey)) {
+        return result(false, 'FENCING_MISMATCH');
+      }
+      const renewed = renewWorkflowLease(task.lease, {
+        nowMs: ts,
+        ttlMs,
+        maxExpiresAtMs,
+      });
+      if (!renewed.ok) return result(false, renewed.code);
+      const next = cloneMutable(task);
+      next.lease = renewed.lease;
+      next.updatedAtMs = ts;
+      return save(freezeTask(next), {
+        eventId: randomUUID(),
+        eventType: 'LEASE_HEARTBEAT',
+        actorId,
+        atMs: ts,
+      });
+    },
+
     async recover({ taskId, actorId, nowMs, reason }) {
       const ts = Number.isFinite(nowMs) ? nowMs : Date.now();
       const task = await store.readTask(taskId);
       if (!task) return result(false, 'TASK_NOT_FOUND');
       if (isTerminalStatus(task.status)) {
         return result(false, 'ALREADY_TERMINAL', { status: task.status });
+      }
+      if (task.status === TASK_STATUSES.LOCAL_UNPUBLISHED_VERIFIED) {
+        return result(false, 'LOCAL_UNPUBLISHED_COMPLETE', {
+          status: task.status,
+          note: 'Successful local unpublished completion is not a recovery case',
+        });
       }
 
       const wasRunning = task.status === TASK_STATUSES.RUNNING
@@ -1129,7 +1268,9 @@ export async function createTaskManager(options) {
 
       const pending = refreshed
         .filter((t) => t.status === TASK_STATUSES.PENDING)
-        .sort((a, b) => a.createdAtMs - b.createdAtMs || a.taskId.localeCompare(b.taskId));
+        .sort((a, b) => (Number(b.priority) || 0) - (Number(a.priority) || 0)
+          || a.createdAtMs - b.createdAtMs
+          || a.taskId.localeCompare(b.taskId));
 
       const activeClaims = collectActiveFileClaims(refreshed);
       for (const candidate of pending) {
@@ -1145,6 +1286,67 @@ export async function createTaskManager(options) {
         return result(true, 'OK', { task: candidate });
       }
       return result(false, 'NO_ELIGIBLE_TASK');
+    },
+
+    async setPriority({ taskId, priority, actorId, nowMs } = {}) {
+      const ts = Number.isFinite(nowMs) ? nowMs : Date.now();
+      if (!Number.isInteger(priority) || priority < 0 || priority > 1000) {
+        return result(false, 'INVALID_PRIORITY');
+      }
+      const task = await store.readTask(taskId);
+      if (!task) return result(false, 'TASK_NOT_FOUND');
+      if (isTerminalStatus(task.status)) return result(false, 'TASK_TERMINAL');
+      const next = cloneMutable(task);
+      next.priority = priority;
+      next.lastActivityAtMs = ts;
+      next.updatedAtMs = ts;
+      return save(freezeTask(next), {
+        eventId: randomUUID(),
+        eventType: 'PRIORITY_SET',
+        actorId: actorId || task.ownerActorId,
+        atMs: ts,
+        note: `priority=${priority}`,
+      });
+    },
+
+    async bindExternalCorrelation({
+      taskId,
+      actorId,
+      githubCorrelation,
+      linearCorrelation,
+      nowMs,
+    } = {}) {
+      const ts = Number.isFinite(nowMs) ? nowMs : Date.now();
+      const task = await store.readTask(taskId);
+      if (!task) return result(false, 'TASK_NOT_FOUND');
+      const next = cloneMutable(task);
+      if (githubCorrelation) {
+        if (task.githubCorrelation && task.githubCorrelation.externalId
+          && githubCorrelation.externalId
+          && task.githubCorrelation.externalId !== githubCorrelation.externalId) {
+          return result(false, 'GITHUB_CORRELATION_IMMUTABLE');
+        }
+        next.githubCorrelation = { ...githubCorrelation, boundTaskId: task.taskId };
+      }
+      if (linearCorrelation) {
+        if (task.linearCorrelation && task.linearCorrelation.externalId
+          && linearCorrelation.externalId
+          && task.linearCorrelation.externalId !== linearCorrelation.externalId) {
+          return result(false, 'LINEAR_CORRELATION_IMMUTABLE');
+        }
+        next.linearCorrelation = { ...linearCorrelation, boundTaskId: task.taskId };
+      }
+      // External issue state never overrides TECP execution state.
+      next.status = task.status;
+      next.lastActivityAtMs = ts;
+      next.updatedAtMs = ts;
+      return save(freezeTask(next), {
+        eventId: randomUUID(),
+        eventType: 'EXTERNAL_CORRELATION_BOUND',
+        actorId: actorId || task.ownerActorId,
+        atMs: ts,
+        note: 'external records bound to internal task identity',
+      });
     },
 
     async close() {

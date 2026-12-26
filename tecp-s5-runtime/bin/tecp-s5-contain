@@ -1,0 +1,60 @@
+#!/bin/bash
+# Root-owned stale-executor containment: kill recorded session process group
+# and make the bound workspace non-writable. restore re-enables a slot for a
+# distinct successor mission without rewriting historical task records.
+set -euo pipefail
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "TECP_S5_CONTAIN_REQUIRES_ROOT" >&2
+  exit 2
+fi
+CMD="${1:-contain}"
+if [[ "$CMD" == "restore" ]]; then
+  SLOT="${2:-}"
+  if [[ ! "$SLOT" =~ ^[1-5]$ ]]; then
+    echo "TECP_S5_SLOT_REQUIRED" >&2
+    exit 2
+  fi
+  PRINCIPAL="tecp-s5-${SLOT}"
+  WORKTREE="/home/ubuntu/worktrees/titangold-tecp-s5-w${SLOT}"
+  if pgrep -u "$PRINCIPAL" >/dev/null 2>&1; then
+    echo "TECP_S5_RESTORE_BLOCKED_ACTIVE_PROCESS" >&2
+    exit 2
+  fi
+  if [[ -d "$WORKTREE" ]]; then
+    chmod -R u+rwX "$WORKTREE"
+    chmod 0700 "$WORKTREE"
+    chown -R "${PRINCIPAL}:tecp-s5" "$WORKTREE"
+  fi
+  install -d -o root -g root -m 0750 /var/lib/tecp-s5/containment
+  if [[ -f "/var/lib/tecp-s5/containment/slot-${SLOT}.json" ]]; then
+    mv "/var/lib/tecp-s5/containment/slot-${SLOT}.json" \
+      "/var/lib/tecp-s5/containment/slot-${SLOT}.historical-$(date -u +%Y%m%dT%H%M%SZ).json"
+  fi
+  echo "RESTORED slot=${SLOT}"
+  exit 0
+fi
+if [[ "$CMD" =~ ^[1-5]$ ]]; then
+  SLOT="$CMD"
+  PID="${2:-}"
+  REASON="${3:-LEASE_OR_AUTHORITY_LOSS}"
+else
+  SLOT="${2:-}"
+  PID="${3:-}"
+  REASON="${4:-LEASE_OR_AUTHORITY_LOSS}"
+fi
+if [[ ! "$SLOT" =~ ^[1-5]$ ]]; then
+  echo "TECP_S5_SLOT_REQUIRED" >&2
+  exit 2
+fi
+WORKTREE="/home/ubuntu/worktrees/titangold-tecp-s5-w${SLOT}"
+if [[ -n "$PID" && "$PID" =~ ^[0-9]+$ && "$PID" -gt 1 ]]; then
+  kill -KILL -- "-$PID" 2>/dev/null || kill -KILL "$PID" 2>/dev/null || true
+fi
+if [[ -d "$WORKTREE" ]]; then
+  chmod -R a-w "$WORKTREE"
+fi
+install -d -o root -g root -m 0750 /var/lib/tecp-s5/containment
+cat > "/var/lib/tecp-s5/containment/slot-${SLOT}.json" <<EOF
+{"kind":"S5_STALE_EXECUTOR_CONTAINMENT","slot":${SLOT},"worktreePath":"${WORKTREE}","pid":${PID:-null},"workspaceWritable":false,"reason":"${REASON}"}
+EOF
+echo "CONTAINED slot=${SLOT}"

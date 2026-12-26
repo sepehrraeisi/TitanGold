@@ -1,0 +1,19 @@
+{
+  "missionId": "tecp-s5-integrated-offline-20261226-001",
+  "purpose": "S5_REAL_INTEGRATED_CURSOR",
+  "maxConcurrentSessions": 5,
+  "validationSequence": ["OFFLINE_FIXTURE_ONLY"],
+  "heartbeatPolicy": { "ttlMs": 30000, "missLimit": 2 },
+  "leasePolicy": { "claimTtlMs": 60000, "runningTtlMs": 120000, "renewalBoundToGrantExp": true },
+  "recoveryPolicy": { "silentReassignment": false, "closeBeforeReplacement": true },
+  "usageLimits": { "maxAgents": 5, "harmlessTasksOnly": true, "noProductionDb": true },
+  "s4Isolation": {
+    "reuseS4Grant": false,
+    "reuseS4Credential": false,
+    "reuseS4Store": false,
+    "reuseS4Worktrees": false
+  },
+  "tasks": [
+    { "taskId": "tecp-s5-e2e-001", "phase": "OFFLINE", "slot": 1, "goal": "Write independent marker s5-ops/e2e-001.txt", "allowlist": ["repo:sepehrraeisi/TitanGold:FILE:s5-ops/e2e-001.txt"] }
+  ]
+}

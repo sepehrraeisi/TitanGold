@@ -37,9 +37,12 @@ Commands:
            --implementation-merge-sha SHA --owner-ack TEXT
   accept   --task-id ID --actor ACTOR [--note TEXT]
   reject   --task-id ID --actor ACTOR [--reason TEXT]
+  complete-local --task-id ID --actor ACTOR --session-id ID --fencing-token TOKEN --evidence-json PATH
   status   [--task-id ID]
   recover  --task-id ID [--actor ACTOR] [--reason TEXT]
   next
+  priority --task-id ID --priority N [--actor ACTOR]
+  ops
 
 Reconciliation notes:
   - Preserves historical FAILED verification; never rewrites FAIL to PASS.
@@ -177,6 +180,8 @@ async function main(argv = process.argv.slice(2)) {
           fileAllowlist: parsed.multi.allow,
           dependsOnTaskIds: parsed.multi.depends,
           branchName: parsed.flags.branch || null,
+          priority: parsed.flags.priority ? Number(parsed.flags.priority) : 0,
+          confidentialityClass: parsed.flags.confidentiality || 'PUBLIC_NON_SENSITIVE',
         });
         emit(
           out.ok
@@ -307,6 +312,30 @@ async function main(argv = process.argv.slice(2)) {
         );
         break;
       }
+      case 'complete-local': {
+        const evidencePath = parsed.flags['evidence-json'];
+        let localEvidence = null;
+        if (evidencePath) {
+          const fs = await import('node:fs');
+          localEvidence = JSON.parse(fs.readFileSync(evidencePath, 'utf8'));
+        }
+        out = await manager.completeLocalUnpublished({
+          taskId: parsed.flags['task-id'],
+          actorId: parsed.flags.actor,
+          sessionId: parsed.flags['session-id'],
+          fencingToken: parsed.flags['fencing-token'],
+          leaseKey: parsed.flags['fencing-token'],
+          localEvidence,
+        });
+        emit(
+          out.ok
+            ? `LOCAL_UNPUBLISHED_VERIFIED ${out.task.taskId} (not Owner accepted; not remotely published)`
+            : 'COMPLETE_LOCAL failed',
+          out,
+          parsed.flags.json,
+        );
+        break;
+      }
       case 'reject': {
         out = await manager.reject({
           taskId: parsed.flags['task-id'],
@@ -370,6 +399,24 @@ async function main(argv = process.argv.slice(2)) {
           out,
           parsed.flags.json,
         );
+        break;
+      }
+      case 'priority': {
+        out = await manager.setPriority({
+          taskId: parsed.flags['task-id'],
+          priority: Number(parsed.flags.priority),
+          actorId: parsed.flags.actor || parsed.flags.owner,
+        });
+        emit(out.ok ? `PRIORITY ${out.task.taskId}=${out.task.priority}` : 'PRIORITY failed', out, parsed.flags.json);
+        break;
+      }
+      case 'ops': {
+        const { projectOpsState } = await import('./opsProjection.js');
+        const listed = await manager.status({});
+        out = listed.ok
+          ? { ok: true, code: 'OK', projection: projectOpsState({ tasks: listed.tasks }) }
+          : listed;
+        emit(out.ok ? 'OPS projection' : 'OPS failed', out, parsed.flags.json);
         break;
       }
       default:

@@ -21,6 +21,7 @@ export const TASK_STATUSES = Object.freeze({
   BLOCKED: 'BLOCKED',
   RECOVERY_REQUIRED: 'RECOVERY_REQUIRED',
   UNCERTAIN_RUNNING: 'UNCERTAIN_RUNNING',
+  LOCAL_UNPUBLISHED_VERIFIED: 'LOCAL_UNPUBLISHED_VERIFIED',
 });
 
 export const TERMINAL_STATUSES = Object.freeze([
@@ -137,6 +138,18 @@ export function createTaskRecord(input, opts = {}) {
     updatedAtMs: nowMs,
     governanceRevision: GOVERNANCE_REVISION,
     authorityClass: 'LOCAL_V1_WORKFLOW_CLAIM_NOT_PRODUCTION_TECP_AUTHZ',
+    priority: Number.isInteger(input.priority) ? input.priority : 0,
+    confidentialityClass: input.confidentialityClass === 'CONFIDENTIAL'
+      ? 'CONFIDENTIAL'
+      : 'PUBLIC_NON_SENSITIVE',
+    githubCorrelation: input.githubCorrelation && typeof input.githubCorrelation === 'object'
+      ? Object.freeze({ ...input.githubCorrelation })
+      : null,
+    linearCorrelation: input.linearCorrelation && typeof input.linearCorrelation === 'object'
+      ? Object.freeze({ ...input.linearCorrelation })
+      : null,
+    stopReason: null,
+    lastActivityAtMs: nowMs,
   };
   return { ok: true, code: 'OK', task: freezeTask(task) };
 }
@@ -155,6 +168,9 @@ export function freezeTask(task) {
     verification: task.verification ? Object.freeze({ ...task.verification }) : null,
     ownerReview: task.ownerReview ? Object.freeze({ ...task.ownerReview }) : null,
     recovery: task.recovery ? Object.freeze({ ...task.recovery }) : null,
+    localUnpublished: task.localUnpublished ? Object.freeze({ ...task.localUnpublished }) : null,
+    githubCorrelation: task.githubCorrelation ? Object.freeze({ ...task.githubCorrelation }) : null,
+    linearCorrelation: task.linearCorrelation ? Object.freeze({ ...task.linearCorrelation }) : null,
   });
 }
 
@@ -170,6 +186,9 @@ export function cloneMutable(task) {
     verification: task.verification ? { ...task.verification } : null,
     ownerReview: task.ownerReview ? { ...task.ownerReview } : null,
     recovery: task.recovery ? { ...task.recovery } : null,
+    localUnpublished: task.localUnpublished ? { ...task.localUnpublished } : null,
+    githubCorrelation: task.githubCorrelation ? { ...task.githubCorrelation } : null,
+    linearCorrelation: task.linearCorrelation ? { ...task.linearCorrelation } : null,
   };
 }
 

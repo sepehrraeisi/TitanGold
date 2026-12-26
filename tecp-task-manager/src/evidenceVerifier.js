@@ -2,8 +2,9 @@
  * Independent GitHub evidence verification for Task Manager V1.
  *
  * Never trusts caller-supplied success flags.
- * Uses allowlisted `gh` invocations (or an injected reader) against
- * authoritative remote metadata. Unavailable GitHub => BLOCKED / UNVERIFIED.
+ * Uses allowlisted `gh` invocations, the public GitHub REST read path, or an
+ * injected reader against authoritative remote metadata. Unavailable GitHub
+ * => BLOCKED / UNVERIFIED.
  *
  * Changed-file lists must be COMPLETE. Partial/truncated/paginated-incomplete
  * lists NEVER PASS — fail closed with PARTIAL_OR_INCOMPLETE_FILE_LIST.
@@ -16,7 +17,16 @@
  *
  * Verification does NOT imply OWNER_ACCEPTED, MERGED, or PRODUCTION_DEPLOYED.
  * No GitHub writes or auto-merge.
+ * S5: external GitHub/Linear issue state must never override TECP execution state.
  */
+
+export function externalIssueStateMustNotOverrideTecpExecution(taskStatus, _externalIssueState) {
+  return {
+    ok: true,
+    authoritativeStatus: taskStatus,
+    externalOverrideApplied: false,
+  };
+}
 
 import { spawnSync } from 'node:child_process';
 import { validateEvidence } from '../../tecp/src/evidenceLedger.js';
@@ -78,6 +88,48 @@ function runGh(ghPath, args, env) {
     shell: false,
     maxBuffer: 16 * 1024 * 1024,
   });
+}
+
+function githubAuthFailure(detail) {
+  const text = String(detail || '');
+  return /401|Bad credentials|auth login|GH_TOKEN|HTTP 401/i.test(text);
+}
+
+async function githubRestGet(url, fetchImpl = globalThis.fetch) {
+  if (typeof fetchImpl !== 'function') {
+    return { ok: false, code: 'GITHUB_UNAVAILABLE', detail: 'FETCH_UNAVAILABLE' };
+  }
+  let response;
+  try {
+    response = await fetchImpl(url, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'titangold-tecp-task-manager',
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+    });
+  } catch (err) {
+    return { ok: false, code: 'GITHUB_UNAVAILABLE', detail: err && err.message };
+  }
+  const text = await response.text();
+  if (!response.ok) {
+    return {
+      ok: false,
+      code: response.status === 404 ? 'GITHUB_QUERY_FAILED' : 'GITHUB_QUERY_FAILED',
+      detail: `HTTP ${response.status}: ${text.slice(0, 300)}`,
+    };
+  }
+  try {
+    return { ok: true, data: JSON.parse(text) };
+  } catch {
+    return { ok: false, code: 'GITHUB_PARSE_FAILED', detail: 'REST_JSON_PARSE_FAILED' };
+  }
+}
+
+function mapRestPullState(pr) {
+  if (pr && pr.merged_at) return 'MERGED';
+  return String((pr && pr.state) || '').toUpperCase();
 }
 
 /**
@@ -353,6 +405,184 @@ export function fetchCompletePrFilesViaGhApi({
 }
 
 /**
+ * Public/authenticated GitHub REST reader. Used when `gh` credentials are
+ * absent or invalid. Completeness rules are identical to the gh reader.
+ */
+export function createGithubRestPrReader({ fetchImpl = globalThis.fetch } = {}) {
+  return {
+    kind: 'GITHUB_REST_ALLOWLISTED_READER',
+    async fetchPullRequest({ repository, prNumber }) {
+      if (!Number.isInteger(prNumber) || prNumber <= 0) {
+        return { ok: false, code: 'INVALID_PR_NUMBER', data: null };
+      }
+      if (typeof repository !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(repository)) {
+        return { ok: false, code: 'INVALID_REPOSITORY', data: null };
+      }
+
+      const pr = await githubRestGet(
+        `https://api.github.com/repos/${repository}/pulls/${prNumber}`,
+        fetchImpl,
+      );
+      if (!pr.ok) return { ok: false, code: pr.code, data: null, detail: pr.detail };
+      const parsed = pr.data || {};
+      if (!Number.isInteger(parsed.number) || parsed.number !== prNumber) {
+        return {
+          ok: false,
+          code: 'INCONSISTENT_PR_METADATA',
+          data: null,
+          detail: 'returned PR number missing or does not match requested prNumber',
+        };
+      }
+      const authoritativeCount = parsed.changed_files;
+      if (!Number.isInteger(authoritativeCount) || authoritativeCount < 0) {
+        return {
+          ok: false,
+          code: 'CHANGED_FILES_COUNT_UNPROVEN',
+          data: null,
+          detail: 'GitHub REST did not return an integer changed_files count',
+        };
+      }
+      if (authoritativeCount > GITHUB_PR_FILES_LISTING_HARD_LIMIT) {
+        return {
+          ok: false,
+          code: 'GITHUB_FILE_LIST_HARD_LIMIT',
+          data: null,
+          changedFilesCount: authoritativeCount,
+        };
+      }
+
+      const files = [];
+      let page = 1;
+      for (;;) {
+        const pageResult = await githubRestGet(
+          `https://api.github.com/repos/${repository}/pulls/${prNumber}/files?per_page=100&page=${page}`,
+          fetchImpl,
+        );
+        if (!pageResult.ok) {
+          return { ok: false, code: pageResult.code, data: null, detail: pageResult.detail };
+        }
+        if (!Array.isArray(pageResult.data)) {
+          return { ok: false, code: 'GITHUB_PARSE_FAILED', data: null };
+        }
+        for (const entry of pageResult.data) {
+          if (!entry || typeof entry.filename !== 'string') {
+            return { ok: false, code: 'INVALID_REMOTE_FILE_LIST', data: null };
+          }
+          files.push(entry.filename);
+        }
+        if (pageResult.data.length < 100) break;
+        page += 1;
+        if (page > 40) {
+          return {
+            ok: false,
+            code: 'GITHUB_FILE_LIST_PAGINATION_LIMIT',
+            data: null,
+            fetchedCount: files.length,
+          };
+        }
+      }
+
+      const completeness = assertCompleteChangedFileList({
+        files,
+        changedFilesCount: authoritativeCount,
+      });
+      if (!completeness.ok) {
+        return {
+          ok: false,
+          code: completeness.code,
+          data: null,
+          detail: completeness.detail,
+          fetchedCount: completeness.fetchedCount,
+          changedFilesCount: authoritativeCount,
+        };
+      }
+
+      const baseSha = parsed.base && parsed.base.sha;
+      const headSha = parsed.head && parsed.head.sha;
+      return {
+        ok: true,
+        code: 'OK',
+        data: {
+          repository,
+          prNumber: parsed.number,
+          state: mapRestPullState(parsed),
+          baseSha,
+          headSha,
+          baseRefName: parsed.base && parsed.base.ref,
+          headRefName: parsed.head && parsed.head.ref,
+          changedFiles: files,
+          changedFilesCount: authoritativeCount,
+          filesComplete: true,
+          mergeCommitOid: typeof parsed.merge_commit_sha === 'string' ? parsed.merge_commit_sha : null,
+          url: parsed.html_url || null,
+          title: parsed.title || null,
+        },
+      };
+    },
+
+    async compareCommits({ repository, base, head }) {
+      if (typeof repository !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(repository)) {
+        return { ok: false, code: 'INVALID_REPOSITORY', data: null };
+      }
+      if (!isSha(base) || !isSha(head)) {
+        return { ok: false, code: 'INVALID_COMPARE_SHA', data: null };
+      }
+      const compared = await githubRestGet(
+        `https://api.github.com/repos/${repository}/compare/${base.toLowerCase()}...${head.toLowerCase()}`,
+        fetchImpl,
+      );
+      if (!compared.ok) return { ok: false, code: compared.code, data: null, detail: compared.detail };
+      const parsed = compared.data || {};
+      if (!parsed || typeof parsed.status !== 'string') {
+        return { ok: false, code: 'GITHUB_UNEXPECTED_COMPARE_SHAPE', data: null };
+      }
+      const files = Array.isArray(parsed.files)
+        ? parsed.files.map((f) => f && f.filename).filter((p) => typeof p === 'string')
+        : null;
+      if (!files) {
+        return { ok: false, code: 'GITHUB_UNEXPECTED_COMPARE_SHAPE', data: null };
+      }
+      return {
+        ok: true,
+        code: 'OK',
+        data: {
+          repository,
+          base: base.toLowerCase(),
+          head: head.toLowerCase(),
+          status: parsed.status,
+          aheadBy: Number.isInteger(parsed.ahead_by) ? parsed.ahead_by : null,
+          behindBy: Number.isInteger(parsed.behind_by) ? parsed.behind_by : null,
+          totalCommits: Number.isInteger(parsed.total_commits) ? parsed.total_commits : null,
+          files,
+          filesComplete: files.length < GITHUB_COMPARE_FILES_SOFT_LIMIT,
+        },
+      };
+    },
+  };
+}
+
+/**
+ * Prefer working `gh` credentials; if `gh` is missing or rejected, use the
+ * public GitHub REST read path. Completeness and fail-closed rules stay intact.
+ */
+export function createDefaultGithubReader(options = {}) {
+  const ghReader = createGhPrReader(options);
+  const restReader = createGithubRestPrReader(options);
+  async function withFallback(method, args) {
+    const first = await ghReader[method](args);
+    if (first && first.ok) return first;
+    // gh credentials on this host are invalid (HTTP 401) or otherwise unusable.
+    // Public REST remains a read-only evidence path with the same completeness rules.
+    return restReader[method](args);
+  }
+  return {
+    kind: 'GH_THEN_GITHUB_REST_READER',
+    fetchPullRequest: (args) => withFallback('fetchPullRequest', args),
+    compareCommits: (args) => withFallback('compareCommits', args),
+  };
+}
+
+/**
  * Default GitHub reader via allowlisted `gh` CLI only.
  * Metadata from `gh pr view`; complete file list from paginated `gh api`.
  */
@@ -554,7 +784,7 @@ export function createGhPrReader({ ghPath = 'gh', env = process.env } = {}) {
  */
 export async function verifyTaskEvidence(task, evidenceSubmission, deps = {}) {
   const nowMs = Number.isFinite(deps.nowMs) ? deps.nowMs : Date.now();
-  const reader = deps.githubReader || createGhPrReader();
+  const reader = deps.githubReader || createDefaultGithubReader();
 
   // Never trust caller success flag
   if (evidenceSubmission && evidenceSubmission.success === true) {
@@ -791,7 +1021,7 @@ function filesOnlyRule02(files) {
  */
 export async function verifyAppendOnlyReconciliation(task, request, deps = {}) {
   const nowMs = Number.isFinite(deps.nowMs) ? deps.nowMs : Date.now();
-  const reader = deps.githubReader || createGhPrReader();
+  const reader = deps.githubReader || createDefaultGithubReader();
 
   if (request && request.success === true) {
     // ignored intentionally — never trust caller success flags

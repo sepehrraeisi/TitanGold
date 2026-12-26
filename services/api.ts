@@ -25104,6 +25104,38 @@ export const fetchWalletBalance = async (): Promise<{ mode: 'demo' | 'live', bal
 /**
  * Reset demo wallet to default values
  */
+const tecpAuthHeaders = (): HeadersInit => {
+    const token = localStorage.getItem('titan_token') || sessionStorage.getItem('titan_token');
+    if (!token) throw new Error('Authentication required');
+    return { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+};
+
+export const fetchTecpControlCenterObservation = async (): Promise<any> => {
+    const response = await fetch('/api/v1/tecp/observation', { headers: tecpAuthHeaders() });
+    if (!response.ok) throw new Error('Failed to fetch TECP observation');
+    return response.json();
+};
+
+export const createTecpControlCenterTask = async (payload: Record<string, unknown>): Promise<any> => {
+    const response = await fetch('/api/v1/tecp/manage/tasks', {
+        method: 'POST',
+        headers: tecpAuthHeaders(),
+        body: JSON.stringify(payload),
+    });
+    if (!response.ok) throw new Error('Failed to create TECP task');
+    return response.json();
+};
+
+export const stopTecpControlCenterTask = async (payload: Record<string, unknown>): Promise<any> => {
+    const response = await fetch('/api/v1/tecp/manage/stop', {
+        method: 'POST',
+        headers: tecpAuthHeaders(),
+        body: JSON.stringify(payload),
+    });
+    if (!response.ok) throw new Error('Failed to stop TECP task');
+    return response.json();
+};
+
 export const resetDemoWallet = async (): Promise<void> => {
     const token = localStorage.getItem('titan_token') || sessionStorage.getItem('titan_token');
     if (!token) throw new Error('Authentication required');

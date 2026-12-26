@@ -95,6 +95,10 @@ npm test
 
 Automated tests use disposable temp directories and inert GitHub fixtures. They do **not** claim a real GitHub-backed engineering acceptance has completed.
 
+## S5 integrated offline extensions
+
+S5 adds durable queue priorities, dependency-aware `next`, an outbound mutation journal, offline GitHub/Linear adapters, a candidate ChatGPT GitHub mailbox, Owner-decision checks, and truthful ops projection. Live GitHub/Linear writes remain forbidden. The public mailbox is transport only and is not an established ChatGPT–TECP bridge. Same-UID CLI acknowledgement is not authenticated Owner identity.
+
 ## Package layout
 
 Authorized V1 paths only:
