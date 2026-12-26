@@ -686,7 +686,12 @@ describe('TECP Control Center security boundary', () => {
     delete process.env.TECP_S5_OFFLINE_FIXTURE;
     execFileSync('chmod', ['0755', path.join(fixture.root, 'wrapper', 'tecp-s5-exec')]);
     const sudoOk = spawnSync('sudo', ['-n', 'true']).status === 0;
-    if (sudoOk) {
+    const callerUid = typeof process.getuid === 'function' ? process.getuid() : null;
+    // Live root bridge PEERCRED and the 0660 root:<uid-1000-group> socket admit only
+    // UID 0/1000. GitHub Actions runners are a different non-root identity, so root
+    // custody is exercised only when this Control Center process is UID 1000.
+    const rootCustody = sudoOk && callerUid === 1000;
+    if (rootCustody) {
       execFileSync('sudo', ['-n', 'chown', '-R', 'root:root', fixture.root]);
       execFileSync('sudo', ['-n', 'chmod', '0711', fixture.root]);
       execFileSync('sudo', ['-n', 'chmod', '0700',
@@ -721,16 +726,17 @@ describe('TECP Control Center security boundary', () => {
           TECP_LINEAR_TEAM_ID: process.env.TECP_LINEAR_TEAM_ID,
           TECP_LINEAR_PROJECT_ID: process.env.TECP_LINEAR_PROJECT_ID,
         };
-        const bridge = sudoOk
+        const bridge = rootCustody
           ? spawn('sudo', ['-n', 'env', ...Object.entries(bridgeEnv).filter(([, value]) => value != null).map(([key, value]) => `${key}=${value}`), 'python3', bridgePath], { stdio: ['ignore', 'pipe', 'pipe'] })
           : spawn('python3', [bridgePath], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
         for (let i = 0; i < 50; i += 1) {
-          const present = sudoOk
+          const present = rootCustody
             ? spawnSync('sudo', ['-n', 'test', '-S', process.env.TECP_S5_BRIDGE_SOCKET]).status === 0
             : await fsp.access(process.env.TECP_S5_BRIDGE_SOCKET).then(() => true).catch(() => false);
           if (present) break;
           await new Promise((resolve) => setTimeout(resolve, 50));
         }
+        expect(await fsp.access(process.env.TECP_S5_BRIDGE_SOCKET).then(() => true).catch(() => false)).toBe(true);
         try {
         const ingest = await fetch(`${base}/tecp/mailbox/ingest`, {
           method: 'POST',
@@ -829,7 +835,7 @@ describe('TECP Control Center security boundary', () => {
         expect([200, 400]).toContain(recovered.status);
         } finally {
           try { bridge.kill(); } catch { /* already exited */ }
-          if (sudoOk) {
+          if (rootCustody) {
             try {
               const listed = spawnSync('sudo', ['-n', 'bash', '-lc', `lsof -t ${JSON.stringify(process.env.TECP_S5_BRIDGE_SOCKET)} || true`], { encoding: 'utf8' });
               for (const pid of String(listed.stdout || '').trim().split(/\s+/).filter(Boolean)) {
@@ -857,7 +863,8 @@ describe('TECP Control Center security boundary', () => {
       delete process.env.TECP_MAILBOX_ALLOWLISTED_AUTHORS;
       delete process.env.TECP_S5_OFFLINE_FIXTURE;
       try {
-        execFileSync('sudo', ['-n', 'rm', '-rf', fixture.root], { timeout: 15_000 });
+        if (rootCustody) execFileSync('sudo', ['-n', 'rm', '-rf', fixture.root], { timeout: 15_000 });
+        else await fsp.rm(fixture.root, { recursive: true, force: true });
       } catch {
         try {
           execFileSync('chmod', ['-R', 'u+rwX', fixture.root], { timeout: 15_000 });
