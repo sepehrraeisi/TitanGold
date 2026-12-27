@@ -65,11 +65,11 @@ test('ubuntu provisioning can close recovery and still cannot claim', async () =
 test('caller-supplied pid is ignored for containment', async () => {
   const fixture = makeIsolatedRoot();
   const tasks = [{ taskId: 't-pid', goal: 'pid', fileAllowlist: [logical('s5-ops/pid.txt')] }];
-  freezeAndSign(fixture, tasks, { claims: { nbf: Date.now() - 1000, exp: Date.now() + 4000 } });
+  const signed = freezeAndSign(fixture, tasks, { claims: { nbf: Date.now() - 1000, exp: Date.now() + 60_000 } });
+  const issuedExp = signed.claims.exp;
   await coordinatorHandle({ op: 'prepareTasks', tasks }, { uid: 0, role: 'PROVISIONING' });
   assert.equal((await armLaunch(coordinatorHandle, 1, 't-pid')).ok, true);
   await coordinatorHandle({ op: 'claim', taskId: 't-pid', sessionId: 's5-session-1', idempotencyKey: 'pid' }, peer(1));
-  await new Promise((r) => setTimeout(r, 4200));
   const denied = await coordinatorHandle({
     op: 'claim',
     taskId: 't-pid',
@@ -78,6 +78,7 @@ test('caller-supplied pid is ignored for containment', async () => {
     pid: 1,
   }, peer(1));
   assert.equal(denied.ok, false);
+  assert.equal(signed.claims.exp, issuedExp);
   void fixture;
 });
 

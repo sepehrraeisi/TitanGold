@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import TecpControlCenter from '../../../../components/tecp/TecpControlCenter';
+import { fetchTecpControlCenterObservation } from '../../../../services/api.ts';
 
 vi.mock('../../../../context/LanguageContext.tsx', () => ({
   useLanguage: () => ({ language: 'en' }),
@@ -190,5 +191,56 @@ describe('TecpControlCenter', () => {
       expect(recover).toHaveBeenCalled();
       expect(refresh).toHaveBeenCalled();
     });
+  });
+
+  it('hides Owner-only controls when managementAvailable is false and keeps Refresh available', async () => {
+    vi.mocked(fetchTecpControlCenterObservation).mockResolvedValueOnce({
+      ok: true,
+      configured: true,
+      managementAvailable: false,
+      liveBridgeEstablished: false,
+      projection: {
+        queue: [],
+        tasks: [{
+          taskId: 'q1',
+          status: 'PENDING',
+          priority: 2,
+          dependsOnTaskIds: [],
+          lastActivityAtMs: 1,
+          durationMs: 2,
+          stopReason: null,
+          githubCorrelation: null,
+          linearCorrelation: null,
+          pendingOwnerAuthorization: true,
+          evidence: { present: false },
+          lifecycle: [],
+        }],
+        slots: [1, 2, 3, 4, 5].map((slot) => ({
+          slot,
+          projection: 'IDLE',
+          slotAvailability: 'IDLE',
+          providerSessionState: 'NOT_ACTIVE',
+          taskId: null,
+          resources: { measurable: false },
+        })),
+        executionMonitor: [],
+        ownerApprovals: [{ taskId: 'q1', status: 'PENDING', pendingOwnerAuthorization: true }],
+        reports: [],
+        s6AcceptanceRequirements: [],
+        s6Implemented: false,
+      },
+    } as never);
+    render(<TecpControlCenter />);
+    await waitFor(() => {
+      expect(screen.getByText('TECP Control Center')).toBeTruthy();
+      expect(screen.getAllByText('Refresh').length).toBeGreaterThan(0);
+    });
+    expect(screen.queryByText('Poll mailbox')).toBeNull();
+    expect(screen.queryByText('Controlled reconnect')).toBeNull();
+    expect(screen.queryByText('Authorize')).toBeNull();
+    expect(screen.queryByText('Dispatch')).toBeNull();
+    expect(screen.getByText('Submit')).toBeDisabled();
+    expect(screen.getByText('Refresh All')).toBeTruthy();
+    expect(screen.getAllByText('Refresh').length).toBeGreaterThan(0);
   });
 });

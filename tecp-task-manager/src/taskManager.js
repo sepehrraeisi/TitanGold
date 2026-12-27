@@ -68,6 +68,7 @@ import {
   GOVERNANCE_ONLY_RULE02_PATH,
 } from './evidenceVerifier.js';
 import { existsSync } from 'node:fs';
+import os from 'node:os';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { createChatgptGithubMailbox } from './chatgptGithubMailbox.js';
@@ -1695,12 +1696,24 @@ async function resolveS5RuntimePaths(env = process.env) {
   }
 }
 
+function isUnknownBridgeTimeout(result) {
+  return Boolean(result) && (result.note === 'bridge timeout' || result.code === 'BRIDGE_TIMEOUT_UNKNOWN');
+}
+
+function helperActuallyAbsent(result) {
+  if (isUnknownBridgeTimeout(result)) return false;
+  return !result || result.code === 'BRIDGE_HELPER_ABSENT';
+}
+
 async function loadMissionGrant(dataDir, env = process.env, { bridgeWriter = false } = {}) {
   if (env.TECP_S5_OFFLINE_FIXTURE !== '1' && bridgeWriter !== true) {
     const { createGithubMailboxBridge } = await import('./githubMailboxBridge.js');
     const bridge = createGithubMailboxBridge({ env });
     let facts = await bridge.verifyAuthority();
-    if ((!facts || facts.code === 'BRIDGE_HELPER_ABSENT') && env.TECP_S5_ISOLATED_TEST === '1') {
+    if (isUnknownBridgeTimeout(facts)) {
+      return { ok: false, code: 'BRIDGE_TIMEOUT_UNKNOWN', note: 'bridge timeout', facts };
+    }
+    if (helperActuallyAbsent(facts) && env.TECP_S5_ISOLATED_TEST === '1') {
       const { handleBridgeRequest } = await import('../../tecp-s5-runtime/src/externalBridgeBroker.js');
       facts = await handleBridgeRequest({
         peer: { uid: typeof process.getuid === 'function' ? process.getuid() : null },
@@ -1727,7 +1740,8 @@ async function loadMissionGrant(dataDir, env = process.env, { bridgeWriter = fal
   if (configured) candidates.push(configured);
   try {
     const paths = await resolveS5RuntimePaths(env);
-    if (paths && paths.grantPath) candidates.push(paths.grantPath);
+    // Offline and disposable fixtures must not consult the live 0700 grant store.
+    if (paths && paths.isolated === true && paths.grantPath) candidates.push(paths.grantPath);
   } catch (err) {
     if (env.TECP_S5_ISOLATED_TEST === '1') {
       return { ok: false, code: 'MISSING_RUNTIME_CONFIGURATION', message: err.message };
@@ -2114,14 +2128,21 @@ async function resolveRuntime({ dataDir, env, injectedRuntime }) {
     || (paths && paths.socketPath)
     || '';
   const brokerPresent = Boolean(socketPath && existsSync(socketPath));
-  if (isolated || brokerPresent) {
+  if (isolated) {
     if (paths && path.resolve(dataDir) !== path.resolve(paths.dataDir)) {
       return { ok: false, code: 'DATA_DIR_RUNTIME_MISMATCH' };
     }
     return { ok: true, runtime: createCoordinatorRuntime({ dataDir, env }) };
   }
+  // Offline fixtures must not bind to a live broker socket on an installed host.
   if (env.TECP_S5_OFFLINE_FIXTURE === '1') {
     return { ok: true, runtime: createFixtureRuntime({ dataDir }) };
+  }
+  if (brokerPresent) {
+    if (paths && path.resolve(dataDir) !== path.resolve(paths.dataDir)) {
+      return { ok: false, code: 'DATA_DIR_RUNTIME_MISMATCH' };
+    }
+    return { ok: true, runtime: createCoordinatorRuntime({ dataDir, env }) };
   }
   return { ok: false, code: 'MISSING_RUNTIME_CONFIGURATION' };
 }
@@ -2137,7 +2158,19 @@ export function createS5ProductOrchestrator({
   if (!dataDir) throw new Error('orchestrator requires dataDir');
 
   function liveControlCenterPath() {
-    return env.TECP_S5_OFFLINE_FIXTURE !== '1' && bridgeWriter !== true;
+    if (env.TECP_S5_OFFLINE_FIXTURE === '1' || bridgeWriter === true) return false;
+    const resolved = path.resolve(dataDir);
+    if (env.TECP_S5_ISOLATED_TEST === '1') {
+      const root = typeof env.TECP_S5_TEST_ROOT === 'string' ? env.TECP_S5_TEST_ROOT.trim() : '';
+      if (!root) return false;
+      const resolvedRoot = path.resolve(root);
+      const tmp = path.resolve(os.tmpdir());
+      // Isolated fixtures may keep task-manager state outside TEST_ROOT, including
+      // an unreadable history store, while still observing the isolated bridge.
+      return resolvedRoot === tmp || resolvedRoot.startsWith(`${tmp}${path.sep}`);
+    }
+    // A disposable Control Center dataDir must not observe or dispatch through the live bridge.
+    return resolved === path.resolve('/var/lib/tecp-s5/task-manager');
   }
 
   async function liveBridgeCall(op, payload = {}) {
@@ -2158,7 +2191,10 @@ export function createS5ProductOrchestrator({
       SET_PRIORITY: 'setPriority',
     }[op];
     let result = method ? await bridge[method](payload) : { ok: false, code: 'BRIDGE_OPERATION_UNKNOWN' };
-    const socketMissing = !result || (result.code === 'BRIDGE_HELPER_ABSENT' && result.note !== 'bridge timeout');
+    if (isUnknownBridgeTimeout(result)) {
+      return { ...result, ok: false, code: 'BRIDGE_TIMEOUT_UNKNOWN', note: 'bridge timeout' };
+    }
+    const socketMissing = helperActuallyAbsent(result);
     if (socketMissing
       && env.TECP_S5_ISOLATED_TEST === '1'
       && String(env.TECP_S5_TEST_ROOT || '').startsWith('/tmp')) {
@@ -2173,7 +2209,10 @@ export function createS5ProductOrchestrator({
 
   async function liveBridgeRequest(op, payload = {}) {
     let result = await bridgeRequest({ op, requestId: randomUUID(), ...payload });
-    const socketMissing = !result || (result.code === 'BRIDGE_HELPER_ABSENT' && result.note !== 'bridge timeout');
+    if (isUnknownBridgeTimeout(result)) {
+      return { ...result, ok: false, code: 'BRIDGE_TIMEOUT_UNKNOWN', note: 'bridge timeout' };
+    }
+    const socketMissing = helperActuallyAbsent(result);
     if (socketMissing
       && env.TECP_S5_ISOLATED_TEST === '1'
       && String(env.TECP_S5_TEST_ROOT || '').startsWith('/tmp')) {
@@ -2735,7 +2774,10 @@ export function createS5ProductOrchestrator({
           mailboxRequestId: requestId || status.task.mailboxRequestId,
           sessionToken: ownerSessionToken,
         });
-        if ((!recorded || recorded.code === 'BRIDGE_HELPER_ABSENT')
+        if (isUnknownBridgeTimeout(recorded)) {
+          return { ok: false, code: 'BRIDGE_TIMEOUT_UNKNOWN', note: 'bridge timeout', recorded };
+        }
+        if (helperActuallyAbsent(recorded)
           && env.TECP_S5_ISOLATED_TEST === '1') {
           const { handleBridgeRequest } = await import('../../tecp-s5-runtime/src/externalBridgeBroker.js');
           recorded = await handleBridgeRequest({
@@ -2810,6 +2852,32 @@ export function createS5ProductOrchestrator({
         grantJti: grant.grantId,
         sessionToken: isolatedOwnerSessionToken(sessionToken),
       });
+      if (isUnknownBridgeTimeout(launched)) {
+        const observed = await liveBridgeCall('OBSERVE', {});
+        const durable = observed && Array.isArray(observed.launchRecords)
+          ? observed.launchRecords.find((row) => row && row.taskId === taskId)
+          : null;
+        const projected = observed && observed.projection && Array.isArray(observed.projection.tasks)
+          ? observed.projection.tasks.find((row) => row && row.taskId === taskId)
+          : null;
+        const inFlightStates = ['LAUNCH_ATTEMPTED', 'PROCESS_STARTED', 'SESSION_ESTABLISHED', 'RUNNING'];
+        return {
+          ok: false,
+          code: 'BRIDGE_TIMEOUT_UNKNOWN',
+          note: 'bridge timeout',
+          launch: launched,
+          reconciled: true,
+          durableLaunchRecord: durable || null,
+          inFlight: Boolean(
+            (durable && inFlightStates.includes(durable.state))
+            || (projected && ['RUNNING', 'CLAIMED', 'PREPARED', 'LOCAL_UNPUBLISHED_VERIFIED'].includes(projected.status))
+          ),
+          intentPreserved: true,
+          taskMarkedSuccessful: false,
+          sessionEstablished: false,
+          providerSessionSuccessful: false,
+        };
+      }
       if (!launched || launched.ok !== true) {
         return {
           ok: false,
@@ -2903,6 +2971,33 @@ export function createS5ProductOrchestrator({
         grantJti: grant.grantId,
         mailboxRequestId: prepared.task.mailboxRequestId || null,
       });
+      if (isUnknownBridgeTimeout(launched)) {
+        const observed = await liveBridgeCall('OBSERVE', {});
+        const durable = observed && Array.isArray(observed.launchRecords)
+          ? observed.launchRecords.find((row) => row && row.taskId === taskId)
+          : null;
+        const projected = observed && observed.projection && Array.isArray(observed.projection.tasks)
+          ? observed.projection.tasks.find((row) => row && row.taskId === taskId)
+          : null;
+        const inFlightStates = ['LAUNCH_ATTEMPTED', 'PROCESS_STARTED', 'SESSION_ESTABLISHED', 'RUNNING'];
+        return {
+          ok: false,
+          code: 'BRIDGE_TIMEOUT_UNKNOWN',
+          note: 'bridge timeout',
+          coordinatorDispatch: requested.coordinatorDispatch || requested,
+          launch: launched,
+          reconciled: true,
+          durableLaunchRecord: durable || null,
+          inFlight: Boolean(
+            (durable && inFlightStates.includes(durable.state))
+            || (projected && ['RUNNING', 'CLAIMED', 'PREPARED', 'LOCAL_UNPUBLISHED_VERIFIED'].includes(projected.status))
+          ),
+          intentPreserved: true,
+          taskMarkedSuccessful: false,
+          sessionEstablished: false,
+          providerSessionSuccessful: false,
+        };
+      }
       if (!launched || launched.ok !== true) {
         return {
           ok: false,
@@ -3063,6 +3158,13 @@ export function createS5ProductOrchestrator({
         github: path.join(paths.controlDir, 'github-issues.token'),
         linear: path.join(paths.controlDir, 'linear-api.key'),
         cursor: path.join(paths.controlDir, 'cursor-api.key'),
+      };
+    }
+    if (env.TECP_S5_OFFLINE_FIXTURE === '1') {
+      return {
+        github: path.join(dataDir, 'control', 'github-issues.token'),
+        linear: path.join(dataDir, 'control', 'linear-api.key'),
+        cursor: path.join(dataDir, 'control', 'cursor-api.key'),
       };
     }
     return {
@@ -3363,7 +3465,10 @@ export function createS5ProductOrchestrator({
         grantJti: grant.grantId,
         sessionToken: ownerSessionToken,
       });
-      if ((!recorded || recorded.code === 'BRIDGE_HELPER_ABSENT')
+      if (isUnknownBridgeTimeout(recorded)) {
+        return { ok: false, code: 'BRIDGE_TIMEOUT_UNKNOWN', note: 'bridge timeout', recorded };
+      }
+      if (helperActuallyAbsent(recorded)
         && env.TECP_S5_ISOLATED_TEST === '1') {
         const { handleBridgeRequest } = await import('../../tecp-s5-runtime/src/externalBridgeBroker.js');
         recorded = await handleBridgeRequest({

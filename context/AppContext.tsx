@@ -1,5 +1,6 @@
 import React, { createContext, useState, useContext, ReactNode, useEffect } from 'react';
 import type { User } from '../types.ts';
+import { checkSessionStorage } from '../services/api-auth.ts';
 
 type Theme = 'light' | 'dark';
 
@@ -23,35 +24,29 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [avatarUrl, setAvatarUrlState] = useState('https://i.pravatar.cc/40?u=traderone');
 
   useEffect(() => {
-    // Load user from storage on mount
-    const loadUser = () => {
+    let cancelled = false;
+    const loadUser = async () => {
         try {
-            let userData = sessionStorage.getItem('titan_user');
-            if (!userData) {
-                userData = localStorage.getItem('titan_user');
-            }
-            
-            if (userData) {
-                const user = JSON.parse(userData);
-                setUser(user);
-                sessionStorage.setItem('titan_user', userData);
-                localStorage.setItem('titan_user', userData);
+            const restored = await checkSessionStorage();
+            if (!cancelled) {
+                setUser(restored);
             }
         } catch (e) {
             console.warn('Failed to load user from storage:', e);
+            if (!cancelled) setUser(null);
         }
     };
-    
-    loadUser();
 
-    // Listen for user updates
+    void loadUser();
+
     const handleUserUpdate = () => {
-        loadUser();
+        void loadUser();
     };
 
     window.addEventListener('titan_user_updated', handleUserUpdate);
-    
+
     return () => {
+        cancelled = true;
         window.removeEventListener('titan_user_updated', handleUserUpdate);
     };
   }, []);

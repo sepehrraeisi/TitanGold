@@ -87,6 +87,7 @@ describe('TECP Control Center security boundary', () => {
       expect(body.ok).toBe(true);
       expect(body.projection.fiveSlotCapacity).toBe(5);
       expect(body.liveBridgeEstablished).toBe(false);
+      expect(body.managementAvailable).toBe(false);
     });
   });
 
@@ -222,8 +223,9 @@ describe('TECP Control Center security boundary', () => {
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'DISPATCH', decisionId: 'd-pre', taskId: 's5-wf-1' }),
         });
+        const prematureBody = await premature.json();
         expect(premature.status).toBe(400);
-        expect((await premature.json()).code).toBe('EXECUTION_GRANT_REQUIRED');
+        expect(prematureBody.code).toBe('EXECUTION_GRANT_REQUIRED');
 
         await fsp.mkdir(path.join(dir, 'authority'), { recursive: true });
         await fsp.writeFile(path.join(dir, 'authority', 'mission-grant.json'), JSON.stringify({
@@ -1009,6 +1011,67 @@ describe('TECP Control Center security boundary', () => {
     }
   });
 
+  it('sets managementAvailable only for the current bound Owner session', async () => {
+    process.env.TECP_OWNER_USER_ID = 'owner-42';
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-mgmt-'));
+    process.env.TECP_S5_TASK_MANAGER_DATA_DIR = dir;
+    process.env.TECP_S5_OFFLINE_FIXTURE = '1';
+    try {
+      await withServer(async (base) => {
+        const owner = await fetch(`${base}/tecp/observation`, {
+          headers: { Authorization: `Bearer ${tokenFor({ id: 'owner-42', role: 'admin' })}` },
+        });
+        expect(owner.status).toBe(200);
+        expect((await owner.json()).managementAvailable).toBe(true);
+        const nonOwner = await fetch(`${base}/tecp/observation`, {
+          headers: { Authorization: `Bearer ${tokenFor({ id: '00cfd3f0-4fe7-4da0-bc53-548c72565860', role: 'user' })}` },
+        });
+        expect(nonOwner.status).toBe(200);
+        expect((await nonOwner.json()).managementAvailable).toBe(false);
+      });
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('denies Non-Owner mailbox poll and ingest independently of UI visibility', async () => {
+    process.env.TECP_OWNER_USER_ID = 'owner-42';
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-poll-'));
+    process.env.TECP_S5_TASK_MANAGER_DATA_DIR = dir;
+    process.env.TECP_S5_OFFLINE_FIXTURE = '1';
+    try {
+      await withServer(async (base) => {
+        const nonOwner = tokenFor({ id: '00cfd3f0-4fe7-4da0-bc53-548c72565860', role: 'user' });
+        const poll = await fetch(`${base}/tecp/mailbox/poll`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${nonOwner}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        expect(poll.status).toBe(403);
+        expect((await poll.json()).code).toBe('INSUFFICIENT_PERMISSIONS');
+        const ingest = await fetch(`${base}/tecp/mailbox/ingest`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${nonOwner}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ requestId: 'r1', author: 'sepehrraeisi', body: '{}' }),
+        });
+        expect(ingest.status).toBe(403);
+        expect((await ingest.json()).code).toBe('INSUFFICIENT_PERMISSIONS');
+        const observation = await fetch(`${base}/tecp/observation`, {
+          headers: { Authorization: `Bearer ${nonOwner}` },
+        });
+        expect(observation.status).toBe(200);
+        const refresh = await fetch(`${base}/tecp/health/refresh`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${nonOwner}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        expect(refresh.status).toBe(200);
+      });
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('rejects invalid sessions', async () => {
     mockQuery.mockResolvedValue({ rows: [] });
     await withServer(async (base) => {
@@ -1019,5 +1082,73 @@ describe('TECP Control Center security boundary', () => {
       const body = await res.json();
       expect(body.code).toBe('SESSION_INVALID');
     });
+  });
+
+  it('returns 401 on TECP observation, health, owner, manage, poll, ingest, and reconnect without a real token', async () => {
+    await withServer(async (base) => {
+      const routes = [
+        ['GET', '/tecp/observation'],
+        ['GET', '/tecp/health'],
+        ['GET', '/tecp/session/owner'],
+        ['POST', '/tecp/manage/tasks'],
+        ['POST', '/tecp/manage/authorize'],
+        ['POST', '/tecp/mailbox/poll'],
+        ['POST', '/tecp/mailbox/ingest'],
+        ['POST', '/tecp/health/reconnect'],
+        ['POST', '/tecp/health/refresh'],
+      ];
+      for (const [method, route] of routes) {
+        const res = await fetch(`${base}${route}`, {
+          method,
+          headers: { 'Content-Type': 'application/json' },
+          body: method === 'POST' ? JSON.stringify({}) : undefined,
+        });
+        expect(res.status).toBe(401);
+      }
+    });
+  });
+
+  it('denies Non-Owner Owner-session confirmation and management operations while observation and refresh remain available', async () => {
+    process.env.TECP_OWNER_USER_ID = 'owner-42';
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-nonowner-matrix-'));
+    process.env.TECP_S5_TASK_MANAGER_DATA_DIR = dir;
+    process.env.TECP_S5_OFFLINE_FIXTURE = '1';
+    try {
+      await withServer(async (base) => {
+        const nonOwner = tokenFor({ id: '00cfd3f0-4fe7-4da0-bc53-548c72565860', role: 'user' });
+        const headers = { Authorization: `Bearer ${nonOwner}`, 'Content-Type': 'application/json' };
+        const ownerSession = await fetch(`${base}/tecp/session/owner`, { headers });
+        expect(ownerSession.status).toBe(403);
+        const denied = [
+          ['/tecp/manage/tasks', { action: 'CREATE', decisionId: 'n1', goal: 'denied' }],
+          ['/tecp/manage/authorize', { action: 'AUTHORIZE', decisionId: 'n2', taskId: 't1' }],
+          ['/tecp/manage/dispatch', { action: 'DISPATCH', decisionId: 'n3', taskId: 't1' }],
+          ['/tecp/manage/accept', { action: 'ACCEPT', decisionId: 'n4', taskId: 't1' }],
+          ['/tecp/manage/reject', { action: 'REJECT', decisionId: 'n5', taskId: 't1' }],
+          ['/tecp/health/reconnect', { connectionId: 'github', action: 'RECONNECT', decisionId: 'n6' }],
+          ['/tecp/mailbox/poll', {}],
+          ['/tecp/mailbox/ingest', { requestId: 'n7', author: 'sepehrraeisi', body: '{}' }],
+        ];
+        for (const [route, body] of denied) {
+          const res = await fetch(`${base}${route}`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(body),
+          });
+          expect(res.status).toBe(403);
+        }
+        const observation = await fetch(`${base}/tecp/observation`, { headers });
+        expect(observation.status).toBe(200);
+        expect((await observation.json()).managementAvailable).toBe(false);
+        const refresh = await fetch(`${base}/tecp/health/refresh`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({}),
+        });
+        expect(refresh.status).toBe(200);
+      });
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
   });
 });

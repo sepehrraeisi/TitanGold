@@ -1603,17 +1603,67 @@ const mutateFavoritesState = (
 
 // --- API FUNCTIONS ---
 
-export const checkSession = (): Promise<User | null> => {
-    return new Promise(resolve => {
-        setTimeout(() => {
-            const sessionUser = sessionStorage.getItem('titan_user');
-            if (sessionUser) {
-                resolve(JSON.parse(sessionUser));
-            } else {
-                resolve(null);
-            }
-        }, 300);
-    });
+export const checkSession = async (): Promise<User | null> => {
+    const token = localStorage.getItem('titan_token') || sessionStorage.getItem('titan_token');
+    if (!token || token.startsWith('dev-token-')) {
+        sessionStorage.removeItem('titan_token');
+        sessionStorage.removeItem('titan_user');
+        localStorage.removeItem('titan_token');
+        localStorage.removeItem('titan_user');
+        return null;
+    }
+    try {
+        const me = await fetch('/api/v1/auth/me', {
+            headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!me.ok) {
+            sessionStorage.removeItem('titan_token');
+            sessionStorage.removeItem('titan_user');
+            localStorage.removeItem('titan_token');
+            localStorage.removeItem('titan_user');
+            return null;
+        }
+        const session = await fetch('/api/v1/tecp/observation', {
+            headers: { Authorization: `Bearer ${token}` },
+        });
+        if (session.status === 401) {
+            sessionStorage.removeItem('titan_token');
+            sessionStorage.removeItem('titan_user');
+            localStorage.removeItem('titan_token');
+            localStorage.removeItem('titan_user');
+            return null;
+        }
+        const backendUser = await me.json();
+        if (!backendUser?.id) {
+            sessionStorage.removeItem('titan_token');
+            sessionStorage.removeItem('titan_user');
+            localStorage.removeItem('titan_token');
+            localStorage.removeItem('titan_user');
+            return null;
+        }
+        const roleMap: { [key: string]: User['role'] } = {
+            admin: 'Admin',
+            trader: 'Trader',
+            user: 'Trader',
+            viewer: 'Viewer',
+        };
+        const userToStore: User = {
+            id: backendUser.id,
+            name: backendUser.full_name || backendUser.username,
+            email: backendUser.email,
+            username: backendUser.username,
+            role: roleMap[backendUser.role] || 'Viewer',
+        };
+        sessionStorage.setItem('titan_user', JSON.stringify(userToStore));
+        localStorage.setItem('titan_user', JSON.stringify(userToStore));
+        return userToStore;
+    } catch {
+        sessionStorage.removeItem('titan_token');
+        sessionStorage.removeItem('titan_user');
+        localStorage.removeItem('titan_token');
+        localStorage.removeItem('titan_user');
+        return null;
+    }
 };
 
 export const login = async (username: string, pass: string): Promise<User | null> => {
