@@ -77,14 +77,38 @@ import {
 import {
   createLinearIssueAdapter,
 } from './linearIssueAdapter.js';
-import { createGithubLiveTransport } from './githubLiveTransport.js';
+import { bridgeRequest, createGithubLiveTransport } from './githubLiveTransport.js';
 import { createLinearLiveTransport } from './linearLiveTransport.js';
 import { createGithubMailboxBridge } from './githubMailboxBridge.js';
 import { verifyOperationalAuthority } from './operationalAuthority.js';
 import { rejectSameUidCliAsOwnerIdentity } from './ownerDecision.js';
 import { projectOpsState, projectRuntimeSlotState } from './opsProjection.js';
+import {
+  appendConnectionHistory,
+  collectTaskCommunicationEvidence,
+  createRefreshCoordinator,
+  deriveConnectionHealth,
+  detectRuntimeInstalled,
+  evaluateReconnect,
+  filePresence,
+  filterHealthRecords,
+  historyByIdFromRecords,
+  readConnectionHistory,
+  readProbeEvidence,
+  socketPresence,
+  writeProbeEvidence,
+} from './connectionHealth.js';
 
 const OWNER_ACK_MIN_LEN = 8;
+const HEALTH_REFRESH_COORDINATORS = new Map();
+
+function sharedHealthRefreshCoordinator(dataDir) {
+  const key = dataDir || 'unconfigured';
+  if (!HEALTH_REFRESH_COORDINATORS.has(key)) {
+    HEALTH_REFRESH_COORDINATORS.set(key, createRefreshCoordinator());
+  }
+  return HEALTH_REFRESH_COORDINATORS.get(key);
+}
 
 function reconciliationBinding(request) {
   return {
@@ -1358,7 +1382,11 @@ export async function createTaskManager(options) {
           && task.githubCorrelation.externalId !== githubCorrelation.externalId) {
           return result(false, 'GITHUB_CORRELATION_IMMUTABLE');
         }
-        next.githubCorrelation = { ...githubCorrelation, boundTaskId: task.taskId };
+        next.githubCorrelation = {
+          ...githubCorrelation,
+          boundTaskId: task.taskId,
+          atMs: Number.isFinite(githubCorrelation.atMs) ? githubCorrelation.atMs : ts,
+        };
       }
       if (linearCorrelation) {
         if (task.linearCorrelation && task.linearCorrelation.externalId
@@ -1366,7 +1394,11 @@ export async function createTaskManager(options) {
           && task.linearCorrelation.externalId !== linearCorrelation.externalId) {
           return result(false, 'LINEAR_CORRELATION_IMMUTABLE');
         }
-        next.linearCorrelation = { ...linearCorrelation, boundTaskId: task.taskId };
+        next.linearCorrelation = {
+          ...linearCorrelation,
+          boundTaskId: task.taskId,
+          atMs: Number.isFinite(linearCorrelation.atMs) ? linearCorrelation.atMs : ts,
+        };
       }
       // External issue state never overrides TECP execution state.
       next.status = task.status;
@@ -2126,6 +2158,21 @@ export function createS5ProductOrchestrator({
       SET_PRIORITY: 'setPriority',
     }[op];
     let result = method ? await bridge[method](payload) : { ok: false, code: 'BRIDGE_OPERATION_UNKNOWN' };
+    const socketMissing = !result || (result.code === 'BRIDGE_HELPER_ABSENT' && result.note !== 'bridge timeout');
+    if (socketMissing
+      && env.TECP_S5_ISOLATED_TEST === '1'
+      && String(env.TECP_S5_TEST_ROOT || '').startsWith('/tmp')) {
+      const { handleBridgeRequest } = await import('../../tecp-s5-runtime/src/externalBridgeBroker.js');
+      result = await handleBridgeRequest({
+        peer: { uid: typeof process.getuid === 'function' ? process.getuid() : null },
+        request: { op, requestId: randomUUID(), ...payload },
+      });
+    }
+    return result || { ok: false, code: 'BRIDGE_HELPER_ABSENT' };
+  }
+
+  async function liveBridgeRequest(op, payload = {}) {
+    let result = await bridgeRequest({ op, requestId: randomUUID(), ...payload });
     const socketMissing = !result || (result.code === 'BRIDGE_HELPER_ABSENT' && result.note !== 'bridge timeout');
     if (socketMissing
       && env.TECP_S5_ISOLATED_TEST === '1'
@@ -2928,6 +2975,7 @@ export function createS5ProductOrchestrator({
         return {
           ok: true,
           code: (observed && observed.code) || 'OBSERVATION_UNAVAILABLE',
+          note: observed && observed.note || null,
           projection: projectOpsState({ tasks: [], slots: [1, 2, 3, 4, 5].map((slot) => projectRuntimeSlotState({
             slot,
             principalId: S5_SLOT_PRINCIPALS[slot - 1],
@@ -2982,10 +3030,293 @@ export function createS5ProductOrchestrator({
         code: 'OK',
         projection: projectOpsState({ tasks, slots, nowMs }),
         runtimeAvailable: resolved.ok === true && Array.isArray(slots) && slots.length === 5
-          && slots.some((slot) => slot.projection !== 'UNAVAILABLE' || resolved.runtime?.kind === 'S5_COORDINATOR_RUNTIME'),
+          && slots.some((slot) => slot.projection !== 'UNAVAILABLE'),
         liveBridgeEstablished: false,
       };
     });
+  }
+
+  const healthRefresh = sharedHealthRefreshCoordinator(dataDir);
+
+  async function loadTasksForHealth() {
+    try {
+      return await withManager(async (manager) => {
+        const listed = await manager.status({});
+        return listed.ok ? listed.tasks : [];
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  async function resolveHealthPaths() {
+    try {
+      return await resolveS5RuntimePaths(env);
+    } catch {
+      return null;
+    }
+  }
+
+  function credentialCandidates(paths) {
+    if (paths && paths.isolated) {
+      return {
+        github: path.join(paths.controlDir, 'github-issues.token'),
+        linear: path.join(paths.controlDir, 'linear-api.key'),
+        cursor: path.join(paths.controlDir, 'cursor-api.key'),
+      };
+    }
+    return {
+      github: '/etc/titangold-s5/github-issues.token',
+      linear: '/etc/titangold-s5/linear-api.key',
+      cursor: '/etc/titangold-s5/cursor-api.key',
+    };
+  }
+
+  async function buildConnectionHealth({
+    nowMs = Date.now(),
+    persist = false,
+    refreshTarget = 'ALL',
+    timedOut = false,
+    connectionId = null,
+    skipObserve = false,
+    liveBridgeEstablished = null,
+  } = {}) {
+    const observed = skipObserve
+      ? {
+        ok: false,
+        code: timedOut ? 'HEALTH_REFRESH_TIMEOUT' : 'OBSERVATION_UNAVAILABLE',
+        projection: projectOpsState({
+          tasks: [],
+          slots: [1, 2, 3, 4, 5].map((slot) => projectRuntimeSlotState({
+            slot,
+            principalId: S5_SLOT_PRINCIPALS[slot - 1],
+            sessionId: `s5-session-${slot}`,
+            task: null,
+            runtimeObserved: false,
+            nowMs,
+          })),
+        }),
+        runtimeAvailable: false,
+        liveBridgeEstablished: false,
+      }
+      : await observe({ nowMs });
+    const livePath = liveControlCenterPath();
+    const liveObservationOk = livePath
+      ? observed && observed.liveBridgeEstablished === true
+      : observed && observed.ok === true && observed.code !== 'OBSERVATION_UNAVAILABLE';
+    const tasks = livePath
+      ? ((observed && observed.projection && observed.projection.tasks) || [])
+      : await loadTasksForHealth();
+    const comms = collectTaskCommunicationEvidence(tasks);
+    const paths = await resolveHealthPaths();
+    const creds = credentialCandidates(paths);
+    const runtimeInstalled = detectRuntimeInstalled({ paths, env });
+    const observedCreds = observed && observed.credentialPresence ? observed.credentialPresence : null;
+    const observedSockets = observed && observed.socketPresence ? observed.socketPresence : null;
+    const observedProbe = observed && observed.probeEvidence ? observed.probeEvidence : null;
+    const localProbe = livePath ? null : readProbeEvidence(dataDir);
+    const probe = observedProbe || localProbe || {};
+    const lastGithubCommunicationAtMs = [comms.lastGithubCommunicationAtMs, probe.githubAtMs]
+      .filter((value) => Number.isFinite(value))
+      .reduce((max, value) => (max == null || value > max ? value : max), null);
+    const lastLinearCommunicationAtMs = [comms.lastLinearCommunicationAtMs, probe.linearAtMs]
+      .filter((value) => Number.isFinite(value))
+      .reduce((max, value) => (max == null || value > max ? value : max), null);
+    const bridgeTimedOut = observed && (observed.note === 'bridge timeout' || observed.code === 'HEALTH_REFRESH_TIMEOUT');
+    const observedHistory = livePath
+      ? historyByIdFromRecords(observed && observed.connectionHealth && observed.connectionHealth.records)
+      : readConnectionHistory(dataDir);
+    const snapshot = {
+      nowMs,
+      lastCheckAtMs: nowMs,
+      refreshTarget,
+      timedOut: timedOut === true || bridgeTimedOut === true,
+      configured: true,
+      observationOk: liveObservationOk === true,
+      observationCode: liveObservationOk === true ? 'OK' : ((observed && observed.code) || 'OBSERVATION_UNAVAILABLE'),
+      liveBridgeEstablished: liveBridgeEstablished === true
+        || (observed && observed.liveBridgeEstablished === true),
+      runtimeAvailable: observed && observed.runtimeAvailable === true,
+      mailboxAllowlistConfigured: String(env.TECP_MAILBOX_ALLOWLISTED_AUTHORS || '').trim().length > 0,
+      ...comms,
+      lastGithubCommunicationAtMs,
+      lastLinearCommunicationAtMs,
+      githubCredentialPresent: observedCreds
+        ? observedCreds.github === true
+        : filePresence(creds.github).present,
+      linearCredentialPresent: observedCreds
+        ? observedCreds.linear === true
+        : filePresence(creds.linear).present,
+      cursorCredentialPresent: observedCreds
+        ? observedCreds.cursor === true
+        : filePresence(creds.cursor).present,
+      githubConfigured: Boolean(lastGithubCommunicationAtMs) || (observedCreds ? observedCreds.github === true : filePresence(creds.github).present),
+      linearConfigured: Boolean(lastLinearCommunicationAtMs) || (observedCreds ? observedCreds.linear === true : filePresence(creds.linear).present),
+      bridgeSocketPresent: observedSockets
+        ? observedSockets.bridge === true
+        : socketPresence(
+          (paths && paths.bridgeSocketPath) || env.TECP_S5_BRIDGE_SOCKET || '',
+        ).present,
+      brokerSocketPresent: observedSockets
+        ? observedSockets.broker === true
+        : socketPresence(
+          (paths && paths.socketPath) || env.TECP_S5_SOCKET || '',
+        ).present,
+      runtimeInstalled,
+      slots: (observed && observed.projection && observed.projection.slots) || [],
+      historyById: observedHistory,
+    };
+    const derived = deriveConnectionHealth(snapshot);
+    if (persist && !livePath) {
+      appendConnectionHistory(dataDir, derived);
+      const historyById = readConnectionHistory(dataDir);
+      derived.records = derived.records.map((item) => ({
+        ...item,
+        history: historyById[item.id] || item.history || [],
+      }));
+    } else if (persist && livePath) {
+      derived.records = derived.records.map((item) => ({
+        ...item,
+        history: observedHistory[item.id] || item.history || [],
+      }));
+    }
+    return {
+      ok: true,
+      configured: true,
+      liveBridgeEstablished: snapshot.liveBridgeEstablished,
+      runtimeAvailable: snapshot.runtimeAvailable,
+      runtimeInstalled: snapshot.runtimeInstalled === true,
+      health: filterHealthRecords(derived, connectionId),
+      refreshReadOnly: true,
+    };
+  }
+
+  async function observeConnectionHealth({ nowMs, connectionId, liveBridgeEstablished } = {}) {
+    return buildConnectionHealth({
+      nowMs,
+      persist: false,
+      connectionId,
+      refreshTarget: connectionId || 'ALL',
+      liveBridgeEstablished,
+    });
+  }
+
+  async function refreshConnectionHealth({ nowMs, connectionId, liveBridgeEstablished } = {}) {
+    const key = connectionId || 'ALL';
+    try {
+      return await healthRefresh.run(key, () => buildConnectionHealth({
+        nowMs,
+        persist: true,
+        connectionId,
+        refreshTarget: key,
+        liveBridgeEstablished,
+      }));
+    } catch (err) {
+      if (!err || err.code !== 'HEALTH_REFRESH_TIMEOUT') {
+        throw err;
+      }
+      return buildConnectionHealth({
+        nowMs: nowMs || Date.now(),
+        persist: true,
+        connectionId,
+        refreshTarget: key,
+        timedOut: true,
+        skipObserve: true,
+        liveBridgeEstablished: false,
+      });
+    }
+  }
+
+  async function reconnectConnection({
+    connectionId,
+    ownerDecision = null,
+    nowMs,
+  } = {}) {
+    const health = await observeConnectionHealth({ nowMs, connectionId });
+    const record = health.health && Array.isArray(health.health.records)
+      ? health.health.records.find((item) => item.id === connectionId)
+      : null;
+    const evaluated = evaluateReconnect({
+      connectionId,
+      ownerAuthorized: Boolean(ownerDecision && ownerDecision.ok === true),
+      runtimeInstalled: health.runtimeInstalled === true,
+      credentialPresent: record
+        ? record.state !== 'NOT_CONFIGURED'
+        : false,
+    });
+    let outcome = evaluated;
+    if (evaluated.probeRequired === true) {
+      const probed = await probeIntegrationReconnect(connectionId, nowMs);
+      outcome = probed.ok === true
+        ? {
+          ok: true,
+          code: probed.code || 'ROOT_BRIDGE_REPROBE_OK',
+          reconnectPerformed: true,
+          readOnlyProbe: true,
+          mutatedExternal: false,
+          spent: false,
+          diagnostic: 'Root-bridge read-only re-probe completed. GitHub and Linear were not mutated.',
+        }
+        : {
+          ok: false,
+          code: probed.code || 'ROOT_BRIDGE_REPROBE_FAILED',
+          reconnectPerformed: false,
+          readOnlyProbe: true,
+          mutatedExternal: false,
+          spent: false,
+          diagnostic: probed.diagnostic || 'GitHub or Linear re-probe did not succeed. Reconnect is not reported as successful.',
+        };
+    }
+    await refreshConnectionHealth({ nowMs, connectionId });
+    const refreshed = await observeConnectionHealth({ nowMs });
+    return {
+      ...outcome,
+      health: refreshed.health,
+      refreshReadOnly: true,
+    };
+  }
+
+  async function probeIntegrationReconnect(connectionId, nowMs = Date.now()) {
+    if (connectionId !== 'github' && connectionId !== 'linear') {
+      return { ok: false, code: 'HEALTH_REPROBE_UNSUPPORTED' };
+    }
+    if (liveControlCenterPath()) {
+      const probed = await liveBridgeRequest('HEALTH_REPROBE', { connectionId });
+      if (!probed || probed.ok !== true) {
+        return {
+          ok: false,
+          code: (probed && probed.code) || 'ROOT_BRIDGE_REPROBE_FAILED',
+          diagnostic: (probed && probed.diagnostic) || 'Root-bridge GitHub or Linear re-probe failed or was unavailable.',
+        };
+      }
+      return probed;
+    }
+    if (env.TECP_S5_OFFLINE_FIXTURE === '1') {
+      const paths = await resolveHealthPaths();
+      const creds = credentialCandidates(paths);
+      const present = filePresence(connectionId === 'github' ? creds.github : creds.linear).present === true;
+      if (!present) {
+        return {
+          ok: false,
+          code: connectionId === 'github' ? 'GITHUB_CREDENTIAL_CUSTODY_ABSENT' : 'LINEAR_CREDENTIAL_CUSTODY_ABSENT',
+        };
+      }
+      const written = writeProbeEvidence(dataDir, connectionId, nowMs || Date.now());
+      if (!written.ok) return written;
+      return {
+        ok: true,
+        code: 'FIXTURE_REPROBE_OK',
+        connectionId,
+        probedAtMs: written.atMs,
+        mutatedExternal: false,
+        networkProbe: false,
+      };
+    }
+    return {
+      ok: false,
+      code: 'ROOT_BRIDGE_REPROBE_UNAVAILABLE',
+      diagnostic: 'GitHub and Linear reconnect require the root bridge. Stored timestamps are not a re-probe.',
+    };
   }
 
   async function recordOwnerResultOnBridge({ taskId, ownerDecision, authorizeDecisionId, sessionToken }) {
@@ -3304,6 +3635,9 @@ export function createS5ProductOrchestrator({
     authorizeOwnerExecution,
     dispatchRuntime,
     observe,
+    observeConnectionHealth,
+    refreshConnectionHealth,
+    reconnectConnection,
     acceptOwnerResult,
     rejectOwnerResult,
     deliverMailboxResult,

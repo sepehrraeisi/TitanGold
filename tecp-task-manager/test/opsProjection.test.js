@@ -52,6 +52,47 @@ test('queue projection preserves priority and five-slot capacity', () => {
     slots: [{ slot: 1 }, { slot: 2 }, { slot: 3 }, { slot: 4 }, { slot: 5 }],
   });
   assert.equal(projected.queue[0].taskId, 'high');
+  assert.equal(projected.queue[0].blockedReason, 'Blocked until dependencies complete: low');
   assert.equal(projected.fiveSlotCapacity, 5);
   assert.equal(projected.liveBridgeEstablished, false);
+});
+
+test('projection distinguishes idle slots, evidence, approvals, and monitor records', () => {
+  const idle = projectRuntimeSlotState({
+    slot: 1,
+    principalId: 'tecp-s5-1',
+    sessionId: 's5-session-1',
+    task: null,
+    runtimeObserved: true,
+  });
+  assert.equal(idle.projection, 'IDLE');
+  assert.equal(idle.providerSessionState, 'NOT_ACTIVE');
+  assert.equal(idle.idleIsNotProviderConnection, true);
+
+  const projected = projectOpsState({
+    nowMs: 50,
+    tasks: [
+      {
+        taskId: 'pending-1',
+        status: 'PENDING',
+        priority: 3,
+        createdAtMs: 1,
+        dependsOnTaskIds: [],
+        goal: 'wait',
+        pendingOwnerAuthorization: true,
+        mailboxRequestId: 'req-1',
+        evidence: { kind: 'S5_LOCAL_UNPUBLISHED_EVIDENCE', evidenceId: 'e1', changedFiles: ['s5-ops/e2e-001.txt'] },
+        verification: { decision: 'PASS' },
+        auditTrail: [{ action: 'CREATED', atMs: 1 }],
+      },
+    ],
+    slots: [idle],
+  });
+  assert.equal(projected.ownerApprovals[0].taskId, 'pending-1');
+  assert.equal(projected.reports[0].evidence.independentlyVerified, true);
+  assert.equal(projected.executionMonitor[0].simulatedProgress, false);
+  assert.equal(projected.executionMonitor[0].lifecycle[0].action, 'CREATED');
+  assert.equal(projected.chatgptMailboxIsPersistentSession, false);
+  assert.equal(projected.s6Implemented, false);
+  assert.ok(projected.s6AcceptanceRequirements.includes('AUTOMATIC_RESULT_DISCOVERY'));
 });

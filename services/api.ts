@@ -25110,10 +25110,78 @@ const tecpAuthHeaders = (): HeadersInit => {
     return { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
 };
 
+async function readTecpJson(response: Response, fallback: string): Promise<any> {
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+        throw new Error(body.code || body.error || fallback);
+    }
+    return body;
+}
+
+async function fetchTecpWithTimeout(url: string, init: RequestInit = {}, timeoutMs = 20000): Promise<Response> {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        return await fetch(url, { ...init, signal: controller.signal });
+    } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+            throw new Error('HEALTH_REFRESH_TIMEOUT');
+        }
+        throw err;
+    } finally {
+        window.clearTimeout(timer);
+    }
+}
+
 export const fetchTecpControlCenterObservation = async (): Promise<any> => {
     const response = await fetch('/api/v1/tecp/observation', { headers: tecpAuthHeaders() });
-    if (!response.ok) throw new Error('Failed to fetch TECP observation');
-    return response.json();
+    return readTecpJson(response, 'Failed to fetch TECP observation');
+};
+
+export const fetchTecpControlCenterHealth = async (connectionId?: string): Promise<any> => {
+    const query = connectionId ? `?connectionId=${encodeURIComponent(connectionId)}` : '';
+    const response = await fetchTecpWithTimeout(`/api/v1/tecp/health${query}`, { headers: tecpAuthHeaders() });
+    return readTecpJson(response, 'Failed to fetch TECP connection health');
+};
+
+export const refreshTecpControlCenterHealth = async (connectionId?: string): Promise<any> => {
+    const response = await fetchTecpWithTimeout('/api/v1/tecp/health/refresh', {
+        method: 'POST',
+        headers: tecpAuthHeaders(),
+        body: JSON.stringify(connectionId ? { connectionId } : {}),
+    });
+    return readTecpJson(response, 'Failed to refresh TECP connection health');
+};
+
+export const reconnectTecpControlCenterHealth = async (payload: Record<string, unknown>): Promise<any> => {
+    const response = await fetchTecpWithTimeout('/api/v1/tecp/health/reconnect', {
+        method: 'POST',
+        headers: tecpAuthHeaders(),
+        body: JSON.stringify(payload),
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok && !body.code) {
+        throw new Error('Failed to reconnect TECP connection');
+    }
+    return body;
+};
+
+export const setTecpControlCenterPriority = async (payload: Record<string, unknown>): Promise<any> => {
+    const response = await fetch('/api/v1/tecp/manage/priority', {
+        method: 'POST',
+        headers: tecpAuthHeaders(),
+        body: JSON.stringify(payload),
+    });
+    return readTecpJson(response, 'Failed to set TECP task priority');
+};
+
+export const recoverTecpControlCenterTask = async (payload: Record<string, unknown>): Promise<any> => {
+    const response = await fetch('/api/v1/tecp/manage/recover', {
+        method: 'POST',
+        headers: tecpAuthHeaders(),
+        body: JSON.stringify(payload),
+    });
+    return readTecpJson(response, 'Failed to recover TECP task');
 };
 
 export const createTecpControlCenterTask = async (payload: Record<string, unknown>): Promise<any> => {

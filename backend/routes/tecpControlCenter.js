@@ -12,6 +12,7 @@ import { authenticate } from '../middleware/auth.js';
 import { query } from '../database/db.js';
 import { createS5ProductOrchestrator } from '../../tecp-task-manager/src/taskManager.js';
 import { projectOpsState, projectRuntimeSlotState } from '../../tecp-task-manager/src/opsProjection.js';
+import { deriveConnectionHealth } from '../../tecp-task-manager/src/connectionHealth.js';
 import {
   authorizeOwnerDecision,
   resolveOwnerIdentityBinding,
@@ -135,6 +136,109 @@ router.get('/session/owner', requireOwnerSession, async (req, res) => {
     sessionValid: true,
     authorityClass: 'AUTHENTICATED_OWNER_DECISION',
   });
+});
+
+function unconfiguredHealth(code) {
+  return deriveConnectionHealth({
+    nowMs: Date.now(),
+    configured: false,
+    configurationCode: code,
+    observationOk: false,
+    runtimeInstalled: false,
+    mailboxAllowlistConfigured: String(process.env.TECP_MAILBOX_ALLOWLISTED_AUTHORS || '').trim().length > 0,
+    slots: fiveUnavailableSlots(),
+  });
+}
+
+router.get('/health', async (req, res) => {
+  const configured = configuredDataDir();
+  if (!configured.ok) {
+    return res.json({
+      ok: true,
+      configured: false,
+      code: configured.code,
+      health: unconfiguredHealth(configured.code),
+      refreshReadOnly: true,
+    });
+  }
+  try {
+    const observed = await orchestratorFor(configured.dataDir).observeConnectionHealth({
+      connectionId: typeof req.query?.connectionId === 'string' ? req.query.connectionId : null,
+    });
+    return res.json({
+      ok: true,
+      configured: true,
+      health: observed.health,
+      liveBridgeEstablished: observed.liveBridgeEstablished === true,
+      runtimeAvailable: observed.runtimeAvailable === true,
+      refreshReadOnly: true,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, code: err.code || 'HEALTH_OBSERVATION_FAILED' });
+  }
+});
+
+router.post('/health/refresh', async (req, res) => {
+  if (rejectForbiddenFields(req.body || {}, res)) return;
+  const configured = configuredDataDir();
+  if (!configured.ok) {
+    return res.json({
+      ok: true,
+      configured: false,
+      code: configured.code,
+      health: unconfiguredHealth(configured.code),
+      refreshReadOnly: true,
+      createdTask: false,
+      dispatched: false,
+      mutatedExternal: false,
+      spent: false,
+    });
+  }
+  try {
+    const refreshed = await orchestratorFor(configured.dataDir).refreshConnectionHealth({
+      connectionId: req.body?.connectionId || null,
+    });
+    return res.json({
+      ok: true,
+      configured: true,
+      health: refreshed.health,
+      refreshReadOnly: true,
+      createdTask: false,
+      dispatched: false,
+      mutatedExternal: false,
+      spent: false,
+    });
+  } catch (err) {
+    return res.status(503).json({ ok: false, code: err.code || 'HEALTH_REFRESH_UNAVAILABLE' });
+  }
+});
+
+router.post('/health/reconnect', requireOwnerManagement, async (req, res) => {
+  if (rejectForbiddenFields(req.body || {}, res)) return;
+  const configured = configuredDataDir();
+  if (!configured.ok) {
+    return res.status(503).json({ ok: false, code: configured.code, reconnectPerformed: false });
+  }
+  try {
+    const result = await orchestratorFor(configured.dataDir).reconnectConnection({
+      connectionId: req.body?.connectionId,
+      ownerDecision: req.ownerDecision,
+    });
+    return res.status(result.ok ? 200 : 409).json({
+      ...result,
+      refreshReadOnly: true,
+      createdTask: false,
+      dispatched: false,
+      mutatedExternal: false,
+      spent: false,
+    });
+  } catch (err) {
+    return res.status(503).json({
+      ok: false,
+      code: err.code || 'HEALTH_RECONNECT_UNAVAILABLE',
+      reconnectPerformed: false,
+    });
+  }
 });
 
 router.get('/observation', async (req, res) => {
