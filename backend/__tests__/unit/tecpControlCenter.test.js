@@ -902,6 +902,113 @@ describe('TECP Control Center security boundary', () => {
     }
   });
 
+  it('requires authentication for connection health and keeps refresh read-only', async () => {
+    await withServer(async (base) => {
+      const unauth = await fetch(`${base}/tecp/health`);
+      expect(unauth.status).toBe(401);
+    });
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-health-'));
+    process.env.TECP_S5_TASK_MANAGER_DATA_DIR = dir;
+    process.env.TECP_S5_OFFLINE_FIXTURE = '1';
+    process.env.TECP_MAILBOX_ALLOWLISTED_AUTHORS = 'sepehrraeisi';
+    try {
+      await withServer(async (base) => {
+        const viewer = tokenFor({ id: 'viewer-1', role: 'Viewer' });
+        const health = await fetch(`${base}/tecp/health`, {
+          headers: { Authorization: `Bearer ${viewer}` },
+        });
+        expect(health.status).toBe(200);
+        const body = await health.json();
+        expect(body.ok).toBe(true);
+        expect(body.refreshReadOnly).toBe(true);
+        expect(body.health.records.length).toBe(12);
+        const mailbox = body.health.records.find((item) => item.id === 'chatgpt-mailbox');
+        expect(mailbox.details.persistentChatgptSession).toBe(false);
+        const slot = body.health.records.find((item) => item.id === 'cursor-slot-1');
+        expect(slot.details.providerSessionState).not.toBe('ACTIVE_VERIFIED');
+        const serialized = JSON.stringify(body);
+        expect(serialized.includes('ghp_')).toBe(false);
+        expect(serialized.includes('lin_api_')).toBe(false);
+
+        const refreshed = await fetch(`${base}/tecp/health/refresh`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${viewer}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        expect(refreshed.status).toBe(200);
+        const refreshedBody = await refreshed.json();
+        expect(refreshedBody.refreshReadOnly).toBe(true);
+        expect(refreshedBody.createdTask).toBe(false);
+        expect(refreshedBody.dispatched).toBe(false);
+        expect(refreshedBody.mutatedExternal).toBe(false);
+        expect(refreshedBody.spent).toBe(false);
+        expect(refreshedBody.health.records[0].history.length).toBeGreaterThan(0);
+
+        const one = await fetch(`${base}/tecp/health/refresh`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${viewer}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ connectionId: 'tecp-core' }),
+        });
+        expect(one.status).toBe(200);
+        expect((await one.json()).health.records).toHaveLength(1);
+      });
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('fail-closes reconnect without Owner identity and never fabricates success', async () => {
+    process.env.TECP_OWNER_USER_ID = 'owner-42';
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-reconn-'));
+    process.env.TECP_S5_TASK_MANAGER_DATA_DIR = dir;
+    process.env.TECP_S5_OFFLINE_FIXTURE = '1';
+    try {
+      await withServer(async (base) => {
+        const admin = await fetch(`${base}/tecp/health/reconnect`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${tokenFor({ id: 'admin-1', role: 'admin' })}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ connectionId: 'github', action: 'RECONNECT', decisionId: 'r1' }),
+        });
+        expect(admin.status).toBe(403);
+
+        const owner = await fetch(`${base}/tecp/health/reconnect`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${tokenFor({ id: 'owner-42', role: 'admin' })}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ connectionId: 'chatgpt-mailbox', action: 'RECONNECT', decisionId: 'r2' }),
+        });
+        expect(owner.status).toBe(409);
+        const body = await owner.json();
+        expect(body.reconnectPerformed).toBe(false);
+        expect(body.code).toBe('MAILBOX_EVIDENCE_REFRESH_ONLY');
+        expect(body.spent).toBe(false);
+        expect(body.health.records).toHaveLength(12);
+
+        const github = await fetch(`${base}/tecp/health/reconnect`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${tokenFor({ id: 'owner-42', role: 'admin' })}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ connectionId: 'github', action: 'RECONNECT', decisionId: 'r3' }),
+        });
+        expect(github.status).toBe(409);
+        const githubBody = await github.json();
+        expect(githubBody.reconnectPerformed).toBe(false);
+        expect(githubBody.code).not.toBe('REPROBE_EXISTING_EVIDENCE_ONLY');
+        expect(['GITHUB_CREDENTIAL_CUSTODY_ABSENT', 'ROOT_BRIDGE_REPROBE_UNAVAILABLE', 'ROOT_BRIDGE_REPROBE_FAILED', 'BRIDGE_HELPER_ABSENT']).toContain(githubBody.code);
+        expect(githubBody.health.records).toHaveLength(12);
+      });
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('rejects invalid sessions', async () => {
     mockQuery.mockResolvedValue({ rows: [] });
     await withServer(async (base) => {

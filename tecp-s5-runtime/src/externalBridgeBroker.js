@@ -949,8 +949,77 @@ async function handleBridgeRequestUnlocked(envelope = {}) {
 
   if (request.op === 'OBSERVE') {
     const { createS5ProductOrchestrator } = await import('../../tecp-task-manager/src/taskManager.js');
+    const { filePresence, socketPresence, readProbeEvidence } = await import('../../tecp-task-manager/src/connectionHealth.js');
     const orch = createS5ProductOrchestrator({ dataDir: paths.dataDir, env: process.env, bridgeWriter: true });
-    return sanitize(await orch.observe({ nowMs: Date.now() }));
+    const observed = await orch.observe({ nowMs: Date.now() });
+    const health = await orch.refreshConnectionHealth({ nowMs: Date.now(), liveBridgeEstablished: true });
+    const githubCred = filePresence(credentialPath(paths, 'github-issues.token'));
+    const linearCred = filePresence(credentialPath(paths, 'linear-api.key'));
+    const cursorCred = filePresence(paths.credentialPath);
+    return sanitize({
+      ...observed,
+      connectionHealth: health && health.health ? health.health : null,
+      probeEvidence: readProbeEvidence(paths.dataDir),
+      credentialPresence: {
+        github: githubCred.present === true,
+        linear: linearCred.present === true,
+        cursor: cursorCred.present === true,
+      },
+      socketPresence: {
+        bridge: socketPresence(paths.bridgeSocketPath).present === true,
+        broker: socketPresence(paths.socketPath).present === true,
+      },
+    });
+  }
+
+  if (request.op === 'HEALTH_REPROBE') {
+    const connectionId = request.connectionId;
+    if (connectionId !== 'github' && connectionId !== 'linear') {
+      return deny('HEALTH_REPROBE_UNSUPPORTED');
+    }
+    const { filePresence, writeProbeEvidence } = await import('../../tecp-task-manager/src/connectionHealth.js');
+    const credFile = connectionId === 'github'
+      ? credentialPath(paths, 'github-issues.token')
+      : credentialPath(paths, 'linear-api.key');
+    if (filePresence(credFile).present !== true) {
+      return deny(connectionId === 'github' ? 'GITHUB_CREDENTIAL_CUSTODY_ABSENT' : 'LINEAR_CREDENTIAL_CUSTODY_ABSENT');
+    }
+    if (process.env.TECP_S5_OFFLINE_FIXTURE === '1') {
+      const written = writeProbeEvidence(paths.dataDir, connectionId, Date.now());
+      if (!written.ok) return deny(written.code || 'PROBE_EVIDENCE_WRITE_UNAVAILABLE');
+      return sanitize({
+        ok: true,
+        code: 'FIXTURE_REPROBE_OK',
+        connectionId,
+        probedAtMs: written.atMs,
+        mutatedExternal: false,
+        networkProbe: false,
+        spent: false,
+      });
+    }
+    if (paths.isolated && !(connectionId === 'github' ? process.env.TECP_S5_GITHUB_API_BASE : process.env.TECP_S5_LINEAR_API_BASE)) {
+      return deny('ISOLATED_REPROBE_REQUIRES_FIXTURE_OR_API_OVERRIDE');
+    }
+    const probed = connectionId === 'github'
+      ? await githubFetch(paths, '/repos/sepehrraeisi/TitanGold')
+      : await linearFetch(paths, 'query { viewer { id } }', {});
+    if (!probed.ok) {
+      return deny(probed.code || (connectionId === 'github' ? 'GITHUB_REPROBE_FAILED' : 'LINEAR_REPROBE_FAILED'), {
+        status: probed.status || null,
+      });
+    }
+    const written = writeProbeEvidence(paths.dataDir, connectionId, Date.now());
+    if (!written.ok) return deny(written.code || 'PROBE_EVIDENCE_WRITE_UNAVAILABLE');
+    return sanitize({
+      ok: true,
+      code: connectionId === 'github' ? 'GITHUB_REPROBE_OK' : 'LINEAR_REPROBE_OK',
+      connectionId,
+      status: probed.status || null,
+      probedAtMs: written.atMs,
+      mutatedExternal: false,
+      networkProbe: true,
+      spent: false,
+    });
   }
 
   if (request.op === 'POLL_MAILBOX') {
