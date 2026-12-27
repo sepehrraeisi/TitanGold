@@ -45,17 +45,18 @@ const AppContent: React.FC = () => {
         
         // Development fallback: Auto-login with mock user in dev mode
         // This helps during frontend development when backend is not available
-        if (import.meta.env.DEV && window.location.search.includes('dev-login')) {
+        const mockLoginEnabled =
+          import.meta.env.DEV &&
+          import.meta.env.VITE_DISABLE_DEV_LOGIN_FALLBACK !== 'true';
+        if (mockLoginEnabled && window.location.search.includes('dev-login')) {
           console.warn('🔧 Development mode: Auto-login enabled via ?dev-login');
           const mockUser: User = {
             id: 'dev-user-auto',
             name: 'Development User',
             email: 'dev@local.dev',
             username: 'dev',
-            role: 'Admin' as const,
+            role: 'Viewer' as const,
           };
-          sessionStorage.setItem('titan_user', JSON.stringify(mockUser));
-          localStorage.setItem('titan_user', JSON.stringify(mockUser));
           setUser(mockUser);
         }
       }
@@ -77,24 +78,20 @@ const AppContent: React.FC = () => {
     } else {
       // Development fallback: If backend is not available, use mock user
       // This only works in development mode and when backend is unreachable
-      if (import.meta.env.DEV) {
+      const mockLoginEnabled =
+        import.meta.env.DEV &&
+        import.meta.env.VITE_DISABLE_DEV_LOGIN_FALLBACK !== 'true';
+      if (mockLoginEnabled) {
         console.warn('⚠️ Backend login failed, using development fallback');
         console.warn('💡 This is a temporary development mode. Backend connection is required in production.');
         
-        // Create a mock user for development
         const mockUser: User = {
           id: 'dev-user-' + Date.now(),
           name: username || 'Development User',
           email: `${username}@dev.local`,
           username: username || 'dev',
-          role: 'Admin' as const,
+          role: 'Viewer' as const,
         };
-        
-        // Store mock user in session
-        sessionStorage.setItem('titan_user', JSON.stringify(mockUser));
-        localStorage.setItem('titan_user', JSON.stringify(mockUser));
-        sessionStorage.setItem('titan_token', 'dev-token-' + Date.now());
-        localStorage.setItem('titan_token', 'dev-token-' + Date.now());
         
         console.log('✅ Development mode: Mock user created', mockUser);
         setUser(mockUser);

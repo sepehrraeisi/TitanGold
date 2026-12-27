@@ -83,7 +83,13 @@ export function verifyInstalledBaselineIntegrity(paths, baseline) {
     return { ok: false, code: 'INSTALLATION_BASELINE_REQUIRED' };
   }
   if (paths.isolated) {
-    for (const slot of paths.slots || []) {
+    if (!Array.isArray(paths.slots)) {
+      return { ok: false, code: 'INSTALLATION_BASELINE_REQUIRED' };
+    }
+    for (const slot of paths.slots) {
+      if (!slot || typeof slot.worktreePath !== 'string' || !slot.worktreePath) {
+        return { ok: false, code: 'INSTALLATION_BASELINE_REQUIRED' };
+      }
       const gitDir = path.join(slot.worktreePath, '.git');
       if (!existsSync(gitDir)) continue;
       const head = git(slot.worktreePath, ['rev-parse', 'HEAD']);
@@ -94,6 +100,12 @@ export function verifyInstalledBaselineIntegrity(paths, baseline) {
     return { ok: true, code: 'OK' };
   }
   const sourceRoot = paths.implementationClone;
+  if (typeof sourceRoot !== 'string' || !sourceRoot) {
+    return { ok: false, code: 'INSTALLATION_BASELINE_REQUIRED' };
+  }
+  if (!Array.isArray(paths.slots)) {
+    return { ok: false, code: 'INSTALLATION_BASELINE_REQUIRED' };
+  }
   if (existsSync(path.join(sourceRoot, '.git'))) {
     const dirty = git(sourceRoot, ['status', '--porcelain']);
     if (dirty) return { ok: false, code: 'INSTALLATION_SOURCE_DIRTY' };
@@ -105,7 +117,10 @@ export function verifyInstalledBaselineIntegrity(paths, baseline) {
       return { ok: false, code: 'INSTALLATION_SOURCE_TREE_MISMATCH' };
     }
   }
-  for (const slot of paths.slots || []) {
+  for (const slot of paths.slots) {
+    if (!slot || typeof slot.worktreePath !== 'string' || !slot.worktreePath) {
+      return { ok: false, code: 'INSTALLATION_BASELINE_REQUIRED' };
+    }
     const gitDir = path.join(slot.worktreePath, '.git');
     if (!existsSync(gitDir)) continue;
     const head = git(slot.worktreePath, ['rev-parse', 'HEAD']);
@@ -154,15 +169,6 @@ export function requireLiveInstallationBaseline(paths) {
       const integrity = verifyInstalledBaselineIntegrity(paths, isolated);
       if (!integrity.ok) return integrity;
       return isolated;
-    }
-    if (process.env.TECP_S5_TEST_BASELINE_SHA) {
-      return {
-        ok: true,
-        code: 'ISOLATED_FIXTURE_BASELINE',
-        sourceCommitSha: process.env.TECP_S5_TEST_BASELINE_SHA,
-        sourceTreeDigest: null,
-        isolatedFixture: true,
-      };
     }
     return isolated;
   }

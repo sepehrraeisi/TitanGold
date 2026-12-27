@@ -150,25 +150,73 @@ export const registerWithBackend = async (
   }
 };
 
+const ROLE_MAP: { [key: string]: 'Admin' | 'Trader' | 'Viewer' } = {
+  admin: 'Admin',
+  trader: 'Trader',
+  user: 'Trader',
+  viewer: 'Viewer',
+};
+
+function clearStoredSession(): void {
+  sessionStorage.removeItem('titan_token');
+  sessionStorage.removeItem('titan_user');
+  localStorage.removeItem('titan_token');
+  localStorage.removeItem('titan_user');
+}
+
+function storedToken(): string | null {
+  return sessionStorage.getItem('titan_token') || localStorage.getItem('titan_token');
+}
+
+async function restoreBackendValidatedSession(): Promise<User | null> {
+  const token = storedToken();
+  if (!token || token.startsWith('dev-token-')) {
+    clearStoredSession();
+    return null;
+  }
+  try {
+    const me = await fetch(`${BACKEND_API_URL}/v1/auth/me`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!me.ok) {
+      clearStoredSession();
+      return null;
+    }
+    const session = await fetch(`${BACKEND_API_URL}/v1/tecp/observation`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (session.status === 401) {
+      clearStoredSession();
+      return null;
+    }
+    const backendUser = await me.json();
+    if (!backendUser?.id) {
+      clearStoredSession();
+      return null;
+    }
+    const userToStore: User = {
+      id: backendUser.id,
+      name: backendUser.full_name || backendUser.username,
+      email: backendUser.email,
+      username: backendUser.username,
+      role: ROLE_MAP[backendUser.role] || 'Viewer',
+    };
+    sessionStorage.setItem('titan_user', JSON.stringify(userToStore));
+    localStorage.setItem('titan_user', JSON.stringify(userToStore));
+    sessionStorage.setItem('titan_token', token);
+    localStorage.setItem('titan_token', token);
+    return userToStore;
+  } catch {
+    clearStoredSession();
+    return null;
+  }
+}
+
 /**
- * Check session from localStorage/sessionStorage
+ * Restore a session only after backend token and live session validation.
  */
-export const checkSessionStorage = (): Promise<User | null> => {
-  return new Promise(resolve => {
-    setTimeout(() => {
-      const sessionUser = sessionStorage.getItem('titan_user');
-      if (sessionUser) {
-        try {
-          const user = JSON.parse(sessionUser);
-          resolve(user);
-        } catch {
-          resolve(null);
-        }
-      } else {
-        resolve(null);
-      }
-    }, 300);
-  });
+export const checkSessionStorage = async (): Promise<User | null> => {
+  return restoreBackendValidatedSession();
 };
 
 /**

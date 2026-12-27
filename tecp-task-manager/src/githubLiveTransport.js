@@ -36,7 +36,7 @@ export function bridgeRequest(request, { socketPath = bridgeSocketPath(), timeou
     let buf = '';
     const timer = setTimeout(() => {
       socket.destroy();
-      resolve({ ok: false, code: 'BRIDGE_HELPER_ABSENT', note: 'bridge timeout' });
+      resolve({ ok: false, code: 'BRIDGE_TIMEOUT_UNKNOWN', note: 'bridge timeout' });
     }, timeoutMs);
     socket.on('connect', () => {
       socket.write(`${JSON.stringify(payload)}\n`);

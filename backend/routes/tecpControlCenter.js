@@ -261,7 +261,16 @@ router.get('/observation', async (req, res) => {
       ok: true,
       configured: true,
       projection: observed.projection,
-      managementAvailable: resolveOwnerIdentityBinding(process.env).ok === true,
+      managementAvailable: authorizeOwnerDecision({
+        authenticatedUser: req.user,
+        sessionValid: true,
+        requiredRole: 'admin',
+        ownerBinding: resolveOwnerIdentityBinding(process.env),
+        decision: {
+          decisionId: 'observation-management',
+          action: 'SESSION_VERIFY',
+        },
+      }).ok === true,
       liveBridgeEstablished: observed.liveBridgeEstablished === true,
       runtimeAvailable: observed.runtimeAvailable === true,
     });
@@ -270,7 +279,7 @@ router.get('/observation', async (req, res) => {
   }
 });
 
-router.post('/mailbox/poll', async (req, res) => {
+router.post('/mailbox/poll', requireOwnerManagement, async (req, res) => {
   if (rejectForbiddenFields(req.body || {}, res)) return;
   const configured = configuredDataDir();
   if (!configured.ok) {
@@ -287,7 +296,7 @@ router.post('/mailbox/poll', async (req, res) => {
   }
 });
 
-router.post('/mailbox/ingest', async (req, res) => {
+router.post('/mailbox/ingest', requireOwnerManagement, async (req, res) => {
   const body = req.body || {};
   if (rejectForbiddenFields(body, res)) return;
   const configured = configuredDataDir();

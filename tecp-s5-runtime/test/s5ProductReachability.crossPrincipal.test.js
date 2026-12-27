@@ -81,21 +81,23 @@ async function startOwnerSessionVerifier() {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   return {
     url: `http://127.0.0.1:${server.address().port}/session/owner`,
+    server,
     close: () => server.close(),
   };
 }
 
 async function startMockApis(spec) {
-  const issues = [{
-    id: 9001,
-    number: 11,
-    body: JSON.stringify(spec),
+  const specs = Array.isArray(spec) ? spec : [spec];
+  const issues = specs.map((row, index) => ({
+    id: 9001 + index,
+    number: 11 + index,
+    body: JSON.stringify(row),
     title: 'public task',
     user: { login: 'sepehrraeisi' },
-    html_url: 'https://github.com/sepehrraeisi/TitanGold/issues/11',
+    html_url: `https://github.com/sepehrraeisi/TitanGold/issues/${11 + index}`,
     created_at: '2026-12-26T00:00:00Z',
     updated_at: '2026-12-26T00:00:00Z',
-  }];
+  }));
   const linear = [];
   const comments = [];
   const server = createServer(async (req, res) => {
@@ -161,6 +163,120 @@ function sudoEnv(env) {
     args.push(`${key}=${value}`);
   }
   return args;
+}
+
+function drainChild(child) {
+  if (!child) return;
+  if (child.stdout) child.stdout.resume();
+  if (child.stderr) child.stderr.resume();
+}
+
+function releaseChild(child) {
+  if (!child) return;
+  try { if (child.stdout) child.stdout.destroy(); } catch { /* ignore */ }
+  try { if (child.stderr) child.stderr.destroy(); } catch { /* ignore */ }
+  try { child.kill('SIGTERM'); } catch { /* ignore */ }
+}
+
+function closeServer(server) {
+  return new Promise((resolve) => {
+    if (!server) {
+      resolve();
+      return;
+    }
+    server.close(() => resolve());
+    setTimeout(resolve, 500);
+  });
+}
+
+function killIsolatedFixtureProcesses(root) {
+  const self = String(process.pid);
+  // After isolated launch, detached session argv no longer contains the fixture
+  // root. Bind by cwd/environ/root path, then kill that process group only when
+  // the group is not the test-runner group.
+  const scanner = `
+import os, signal, sys, time
+root = os.path.realpath(sys.argv[1])
+self_pid = int(sys.argv[2])
+try:
+    runner_pgid = os.getpgid(self_pid)
+except Exception:
+    runner_pgid = None
+tokens = ('run-session', 'tecp-s5-exec', 'brokerServer.py', 'tecp-s5-bridge', 'runuser', 'cli.js')
+
+def read_cmd(pid):
+    try:
+        return open(f'/proc/{pid}/cmdline', 'rb').read().replace(b'\\x00', b' ').decode('utf-8', 'replace')
+    except Exception:
+        return ''
+
+def read_env(pid):
+    out = {}
+    try:
+        data = open(f'/proc/{pid}/environ', 'rb').read().split(b'\\x00')
+    except Exception:
+        return out
+    for item in data:
+        if b'=' not in item:
+            continue
+        key, value = item.split(b'=', 1)
+        out[key.decode('utf-8', 'replace')] = value.decode('utf-8', 'replace')
+    return out
+
+def read_cwd(pid):
+    try:
+        return os.path.realpath(os.readlink(f'/proc/{pid}/cwd'))
+    except Exception:
+        return ''
+
+def bound(pid, cmd, env, cwd):
+    test_root = env.get('TECP_S5_TEST_ROOT', '')
+    if test_root:
+        try:
+            if os.path.realpath(test_root) == root:
+                return True
+        except Exception:
+            pass
+    if cwd == root or cwd.startswith(root + os.sep):
+        return True
+    return root in cmd
+
+for round_i in range(8):
+    signaled = 0
+    sig = signal.SIGTERM if round_i < 4 else signal.SIGKILL
+    for name in os.listdir('/proc'):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid in (self_pid, os.getpid()):
+            continue
+        cmd = read_cmd(pid)
+        env = read_env(pid)
+        cwd = read_cwd(pid)
+        if not bound(pid, cmd, env, cwd):
+            continue
+        session_like = any(token in cmd for token in tokens) or env.get('TECP_S5_ISOLATED_TEST') == '1'
+        if not session_like:
+            continue
+        try:
+            pgid = os.getpgid(pid)
+        except Exception:
+            continue
+        try:
+            os.kill(pid, sig)
+            signaled += 1
+        except Exception:
+            pass
+        if pgid and pgid > 1 and pgid != runner_pgid and pgid != os.getpgid(os.getpid()):
+            try:
+                os.kill(-pgid, sig)
+            except Exception:
+                pass
+    if signaled == 0:
+        break
+    time.sleep(0.05)
+`;
+  spawnSync('sudo', ['-n', 'python3', '-c', scanner, root, self], { encoding: 'utf8' });
 }
 
 test('C11-C13 production-equivalent cross-principal product reachability', { timeout: 180000 }, async (t) => {
@@ -367,6 +483,7 @@ exec /usr/sbin/runuser -u "$PRINCIPAL" -- /usr/bin/env -i \\
     broker = spawn('sudo', [...sudoEnv(bridgeEnv), 'python3', path.join(repoRoot, 'tecp-s5-runtime', 'src', 'brokerServer.py')], {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    drainChild(broker);
     for (let i = 0; i < 80; i += 1) {
       const present = spawnSync('sudo', ['-n', 'test', '-S', path.join(fixture.root, 'broker.sock')]);
       if (present.status === 0) break;
@@ -376,6 +493,7 @@ exec /usr/sbin/runuser -u "$PRINCIPAL" -- /usr/bin/env -i \\
     bridge = spawn('sudo', [...sudoEnv(bridgeEnv), 'python3', path.join(repoRoot, 'tecp-s5-runtime', 'bin', 'tecp-s5-bridge')], {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    drainChild(bridge);
     for (let i = 0; i < 80; i += 1) {
       const present = spawnSync('sudo', ['-n', 'test', '-S', socketPath]);
       if (present.status === 0) break;
@@ -489,6 +607,7 @@ exec /usr/sbin/runuser -u "$PRINCIPAL" -- /usr/bin/env -i \\
       assert.equal(observed.liveBridgeEstablished, true);
       evidence.productPath.observe = observed.code;
 
+      const dispatchStartedAt = Date.now();
       const dispatched = await orchestrator.dispatchRuntime({
         taskId: spec.taskId,
         ownerDecision: { ok: true, decisionId: 'd-live', action: 'DISPATCH' },
@@ -496,6 +615,13 @@ exec /usr/sbin/runuser -u "$PRINCIPAL" -- /usr/bin/env -i \\
       assert.notEqual(dispatched.code, 'DISPATCH_REQUIRES_SLOT_SESSION');
       assert.equal(dispatched.launch && dispatched.launch.invocationBoundaryReached, true, JSON.stringify(dispatched));
       assert.notEqual(dispatched.launch && dispatched.launch.code, 'SLOT_LAUNCH_FAILED', JSON.stringify(dispatched.launch));
+      assert.equal(dispatched.launch && dispatched.launch.code, 'SLOT_PROCESS_STARTED', JSON.stringify(dispatched.launch));
+      assert.equal(typeof (dispatched.launch && dispatched.launch.requestId), 'string');
+      assert.equal(dispatched.launch.sessionEstablished, false);
+      assert.equal(Date.now() - dispatchStartedAt < 15000, true);
+      const launchAtAck = JSON.parse(run('sudo', ['-n', 'cat', path.join(fixture.root, 'control', 'slot-launches', `${spec.taskId}.json`)]));
+      assert.equal(['PROCESS_STARTED', 'SESSION_ESTABLISHED', 'RUNNING', 'PROCESS_EXITED'].includes(launchAtAck.state), true, JSON.stringify(launchAtAck));
+      assert.equal(launchAtAck.requestId, dispatched.launch.requestId);
       evidence.productPath.dispatch = dispatched.launch && dispatched.launch.code;
 
       let unpublished = null;
@@ -519,6 +645,7 @@ exec /usr/sbin/runuser -u "$PRINCIPAL" -- /usr/bin/env -i \\
         ownerDecision: { ok: true, decisionId: 'd-live', action: 'DISPATCH' },
       });
       assert.equal(duplicate.ok, false);
+      evidence.productPath.duplicate = duplicate.code || 'DUPLICATE_DISPATCH_REJECTED';
       evidence.denials.push(duplicate.code || 'DUPLICATE_DISPATCH_REJECTED');
 
       const accepted = await orchestrator.acceptOwnerResult({
@@ -577,6 +704,9 @@ exec /usr/sbin/runuser -u "$PRINCIPAL" -- /usr/bin/env -i \\
 
       const launchRecord = JSON.parse(run('sudo', ['-n', 'cat', path.join(fixture.root, 'control', 'slot-launches', `${spec.taskId}.json`)]));
       assert.equal(launchRecord.instructionDigest, instruction.digest);
+      assert.equal(typeof launchRecord.requestId, 'string');
+      assert.equal(typeof launchRecord.grantJti, 'string');
+      assert.equal(typeof launchRecord.fencingToken, 'string');
       evidence.productPath.launchInstructionBound = true;
     } finally {
       for (const key of Object.keys(env)) {
@@ -635,28 +765,24 @@ exec /usr/sbin/runuser -u "$PRINCIPAL" -- /usr/bin/env -i \\
     assert.equal(evidence.denials.includes('UID_1000_CANNOT_READ_GRANT'), true);
     assert.equal(evidence.actualCrossPrincipal.includes('SLOT_PEERCRED_DENIAL'), true);
   } finally {
-    if (broker) {
-      try { broker.kill('SIGTERM'); } catch { /* already exited */ }
-    }
-    if (bridge) {
-      try { bridge.kill('SIGTERM'); } catch { /* already exited */ }
-    }
+    releaseChild(broker);
+    releaseChild(bridge);
     if (fixture) {
       try {
         for (const socketPath of [path.join(fixture.root, 'bridge.sock'), path.join(fixture.root, 'broker.sock')]) {
           const listed = spawnSync('sudo', ['-n', 'bash', '-lc', `lsof -t ${JSON.stringify(socketPath)} || true`], { encoding: 'utf8' });
           for (const pid of String(listed.stdout || '').trim().split(/\s+/).filter(Boolean)) {
+            if (pid === String(process.pid)) continue;
             try { run('sudo', ['-n', 'kill', pid]); } catch { /* already exited */ }
           }
         }
+        killIsolatedFixtureProcesses(fixture.root);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        killIsolatedFixtureProcesses(fixture.root);
       } catch { /* none */ }
     }
-    if (mock) {
-      try { mock.server.close(); } catch { /* ignore */ }
-    }
-    if (sessionVerifier) {
-      try { sessionVerifier.close(); } catch { /* ignore */ }
-    }
+    if (mock) await closeServer(mock.server);
+    if (sessionVerifier) await closeServer(sessionVerifier.server);
     if (fixture) {
       try { run('sudo', ['-n', 'rm', '-rf', fixture.root]); } catch { /* ignore */ }
     }
@@ -666,5 +792,368 @@ exec /usr/sbin/runuser -u "$PRINCIPAL" -- /usr/bin/env -i \\
     if (createdGroup) {
       try { run('sudo', ['-n', 'groupdel', SLOT_GROUP]); } catch { /* ignore */ }
     }
+  }
+});
+
+test('client timeout maps to unknown outcome and refuses isolated fallback', { timeout: 50000 }, async () => {
+  const { createServer } = await import('node:net');
+  const { mkdtempSync } = await import('node:fs');
+  const root = mkdtempSync(path.join(os.tmpdir(), 'tecp-s5-timeout-'));
+  const socketPath = path.join(root, 'bridge.sock');
+  const server = createServer((socket) => {
+    socket.on('data', () => {
+      // Hold the connection without a JSON line so the client times out.
+    });
+  });
+  await new Promise((resolve) => server.listen(socketPath, resolve));
+  const previous = {
+    isolated: process.env.TECP_S5_ISOLATED_TEST,
+    root: process.env.TECP_S5_TEST_ROOT,
+    socket: process.env.TECP_S5_BRIDGE_SOCKET,
+  };
+  process.env.TECP_S5_ISOLATED_TEST = '1';
+  process.env.TECP_S5_TEST_ROOT = root;
+  process.env.TECP_S5_BRIDGE_SOCKET = socketPath;
+  try {
+    const { bridgeRequest } = await import('../../tecp-task-manager/src/githubLiveTransport.js');
+    const started = Date.now();
+    const timedOut = await bridgeRequest({ op: 'VERIFY_AUTHORITY' }, { socketPath, timeoutMs: 15_000 });
+    assert.equal(Date.now() - started >= 14_000, true);
+    assert.equal(timedOut.ok, false);
+    assert.equal(timedOut.code, 'BRIDGE_TIMEOUT_UNKNOWN');
+    assert.equal(timedOut.note, 'bridge timeout');
+    const orchestrator = createS5ProductOrchestrator({ dataDir: path.join(root, 'task-manager'), env: process.env });
+    const authorized = await orchestrator.authorizeOwnerExecution({
+      requestId: 'gh-11',
+      taskId: 'timeout-task',
+      ownerDecision: {
+        ok: true,
+        decisionId: 'd-timeout',
+        action: 'AUTHORIZE',
+        authorityClass: 'AUTHENTICATED_OWNER_DECISION',
+        ownerUserId: 'owner-42',
+      },
+    });
+    assert.equal(authorized.ok, false);
+    assert.equal(authorized.code, 'BRIDGE_TIMEOUT_UNKNOWN');
+  } finally {
+    if (previous.isolated === undefined) delete process.env.TECP_S5_ISOLATED_TEST;
+    else process.env.TECP_S5_ISOLATED_TEST = previous.isolated;
+    if (previous.root === undefined) delete process.env.TECP_S5_TEST_ROOT;
+    else process.env.TECP_S5_TEST_ROOT = previous.root;
+    if (previous.socket === undefined) delete process.env.TECP_S5_BRIDGE_SOCKET;
+    else process.env.TECP_S5_BRIDGE_SOCKET = previous.socket;
+    server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('dispatch timeout reconciles the durable launch record and rejects a second launch', { timeout: 50000 }, async () => {
+  const { createServer } = await import('node:net');
+  const { mkdtempSync, mkdirSync: mkdir } = await import('node:fs');
+  const root = mkdtempSync(path.join(os.tmpdir(), 'tecp-s5-timeout-recon-'));
+  const socketPath = path.join(root, 'bridge.sock');
+  const launchDir = path.join(root, 'control', 'slot-launches');
+  mkdir(path.join(root, 'task-manager'), { recursive: true });
+  mkdir(launchDir, { recursive: true });
+  const launchFile = path.join(launchDir, 'timeout-task.json');
+  let launches = 0;
+  const server = createServer((socket) => {
+    let buf = '';
+    socket.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      if (!buf.includes('\n')) return;
+      const request = JSON.parse(buf.split('\n')[0] || '{}');
+      if (request.op === 'VERIFY_AUTHORITY') {
+        socket.end(`${JSON.stringify({
+          ok: true,
+          grantId: 'g-timeout',
+          taskIds: ['timeout-task'],
+          maxConcurrentSessions: 5,
+        })}\n`);
+        return;
+      }
+      if (request.op === 'OBSERVE') {
+        const record = existsSync(launchFile) ? JSON.parse(readFileSync(launchFile, 'utf8')) : null;
+        socket.end(`${JSON.stringify({
+          ok: true,
+          projection: { tasks: record ? [{ taskId: 'timeout-task', status: 'RUNNING' }] : [] },
+          launchRecords: record ? [record] : [],
+        })}\n`);
+        return;
+      }
+      if (request.op === 'DISPATCH_LAUNCH') {
+        if (existsSync(launchFile)) {
+          socket.end(`${JSON.stringify({ ok: false, code: 'DUPLICATE_DISPATCH_REJECTED' })}\n`);
+          return;
+        }
+        launches += 1;
+        writeFileSync(launchFile, `${JSON.stringify({
+          taskId: 'timeout-task',
+          slot: 1,
+          state: 'PROCESS_STARTED',
+          requestId: request.requestId || 'timeout-req',
+          grantJti: 'g-timeout',
+          fencingToken: 'fence-1',
+          pid: 4242,
+        })}\n`);
+        setTimeout(() => {
+          try {
+            socket.end(`${JSON.stringify({
+              ok: true,
+              code: 'SLOT_PROCESS_STARTED',
+              taskId: 'timeout-task',
+              sessionEstablished: false,
+            })}\n`);
+          } catch { /* client already timed out */ }
+        }, 16000);
+        return;
+      }
+      socket.end(`${JSON.stringify({ ok: false, code: 'BRIDGE_OPERATION_UNKNOWN' })}\n`);
+    });
+  });
+  await new Promise((resolve) => server.listen(socketPath, resolve));
+  const previous = {
+    isolated: process.env.TECP_S5_ISOLATED_TEST,
+    root: process.env.TECP_S5_TEST_ROOT,
+    socket: process.env.TECP_S5_BRIDGE_SOCKET,
+  };
+  process.env.TECP_S5_ISOLATED_TEST = '1';
+  process.env.TECP_S5_TEST_ROOT = root;
+  process.env.TECP_S5_BRIDGE_SOCKET = socketPath;
+  try {
+    const orchestrator = createS5ProductOrchestrator({ dataDir: path.join(root, 'task-manager'), env: process.env });
+    const started = Date.now();
+    const timedOut = await orchestrator.dispatchRuntime({
+      taskId: 'timeout-task',
+      ownerDecision: { ok: true, decisionId: 'd-timeout-dispatch', action: 'DISPATCH' },
+    });
+    assert.equal(Date.now() - started >= 14_000, true);
+    assert.equal(timedOut.ok, false);
+    assert.equal(timedOut.code, 'BRIDGE_TIMEOUT_UNKNOWN');
+    assert.equal(timedOut.note, 'bridge timeout');
+    assert.equal(timedOut.reconciled, true);
+    assert.equal(timedOut.durableLaunchRecord && timedOut.durableLaunchRecord.state, 'PROCESS_STARTED');
+    assert.equal(timedOut.inFlight, true);
+    assert.equal(launches, 1);
+    const second = await orchestrator.dispatchRuntime({
+      taskId: 'timeout-task',
+      ownerDecision: { ok: true, decisionId: 'd-timeout-dispatch-2', action: 'DISPATCH' },
+    });
+    assert.equal(second.ok, false);
+    assert.equal(launches, 1);
+    const record = JSON.parse(readFileSync(launchFile, 'utf8'));
+    assert.equal(record.state, 'PROCESS_STARTED');
+  } finally {
+    if (previous.isolated === undefined) delete process.env.TECP_S5_ISOLATED_TEST;
+    else process.env.TECP_S5_ISOLATED_TEST = previous.isolated;
+    if (previous.root === undefined) delete process.env.TECP_S5_TEST_ROOT;
+    else process.env.TECP_S5_TEST_ROOT = previous.root;
+    if (previous.socket === undefined) delete process.env.TECP_S5_BRIDGE_SOCKET;
+    else process.env.TECP_S5_BRIDGE_SOCKET = previous.socket;
+    server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('five isolated slot dispatch acknowledgements complete without waiting for session exit', { timeout: 180000 }, async (t) => {
+  if (!sudoAvailable()) {
+    t.skip('sudo -n is required for distinct OS principals');
+    return;
+  }
+  if (process.getuid() !== 1000) {
+    t.skip('Control Center principal UID 1000 is required');
+    return;
+  }
+  let fixture = null;
+  let broker = null;
+  let bridge = null;
+  let mock = null;
+  let sessionVerifier = null;
+  try {
+    fixture = makeIsolatedRoot();
+    const tasks = [1, 2, 3, 4, 5].map((slot) => ({
+      taskId: `tecp-s5-slot-${slot}`,
+      goal: `slot ${slot}`,
+      fileAllowlist: [logical(`s5-ops/slot-${slot}.txt`)],
+    }));
+    writeFileSync(path.join(fixture.root, 'wrapper', 'tecp-s5-exec'), `#!/bin/bash
+set -euo pipefail
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "TECP_S5_EXEC_REQUIRES_ROOT_WRAPPER" >&2
+  exit 2
+fi
+SLOT="\${1:-}"
+ROOT="${fixture.root}"
+PRINCIPAL="tecp-s5-\${SLOT}"
+TASK_ID=""
+shift || true
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "--task-id" ]]; then TASK_ID="$2"; shift 2; continue; fi
+  shift
+done
+if [[ -z "$TASK_ID" ]]; then
+  echo "TECP_S5_TASK_REQUIRED" >&2
+  exit 2
+fi
+exec 3<"$ROOT/control/cursor-api.key"
+exec 4<"$ROOT/authority/mission-grant.json"
+exec 5<"$ROOT/control/test-owner.pub.pem"
+exec 6<"$ROOT/control/test-kid.txt"
+exec 7<"$ROOT/control/principals.json"
+exec 8<"$ROOT/control/revoked.jti.log"
+exec 9<"$ROOT/control/consumed.jti.log"
+exec 10<"$ROOT/control/frozen-prestart-manifest.json"
+exec 11<"$ROOT/control/session-instructions/\${TASK_ID}.json"
+exec /usr/sbin/runuser -u "$PRINCIPAL" -- /usr/bin/env -i \\
+  PATH="/usr/bin:/bin" HOME="/tmp" USER="$PRINCIPAL" LOGNAME="$PRINCIPAL" \\
+  TECP_S5_ISOLATED_TEST=1 TECP_S5_TEST_ROOT="$ROOT" TECP_S5_TEST_BASELINE_SHA="${fixture.baseline}" \\
+  TECP_S5_SOCKET="$ROOT/broker.sock" \\
+  TECP_S5_CREDENTIAL_FD=3 TECP_S5_GRANT_FD=4 TECP_S5_TRUST_PUB_FD=5 TECP_S5_TRUST_KID_FD=6 \\
+  TECP_S5_PRINCIPALS_FD=7 TECP_S5_REVOKED_FD=8 TECP_S5_CONSUMED_FD=9 TECP_S5_FREEZE_FD=10 TECP_S5_INSTRUCTION_FD=11 \\
+  TECP_S5_PROVIDER_SUBSTITUTE=1 TECP_S5_CHECKSUM_ROUNDS=800000 TECP_S5_TASK_OUTPUT="s5-ops/slot-\${SLOT}.txt" \\
+  TECP_S5_NODE="${process.execPath}" \\
+  "${process.execPath}" "${path.join(repoRoot, 'tecp-s5-runtime', 'src', 'cli.js')}" \\
+  run-session --slot "$SLOT" --task-id "$TASK_ID" --operational true
+`);
+    run('chmod', ['0755', path.join(fixture.root, 'wrapper', 'tecp-s5-exec')]);
+    writeInstallationBaseline({
+      filePath: installationBaselinePath(s5RuntimePaths()),
+      sourceCommitSha: fixture.baseline,
+      sourceTreeDigest: 'c'.repeat(64),
+    });
+    freezeAndSign(fixture, tasks);
+    writeFileSync(path.join(fixture.root, 'control', 'consumed.jti.log'), '');
+    writeFileSync(path.join(fixture.root, 'control', 'revoked.jti.log'), '');
+    writeFileSync(path.join(fixture.root, 'control', 'github-issues.token'), 'isolated-github-token\n', { mode: 0o600 });
+    writeFileSync(path.join(fixture.root, 'control', 'linear-api.key'), 'isolated-linear-key\n', { mode: 0o600 });
+    writeFileSync(path.join(fixture.root, 'control', 'owner-user-id'), 'owner-42\n');
+    sessionVerifier = await startOwnerSessionVerifier();
+    writeFileSync(path.join(fixture.root, 'control', 'control-center-endpoint'), `${sessionVerifier.url}\n`);
+    const specs = tasks.map((task, index) => ({
+      taskId: task.taskId,
+      goal: task.goal,
+      baseSha: fixture.baseline,
+      fileAllowlist: [`s5-ops/slot-${index + 1}.txt`],
+      expectedResult: { kind: 'NON_EMPTY_FILE_MUTATION', path: `s5-ops/slot-${index + 1}.txt` },
+      repository: 'sepehrraeisi/TitanGold',
+      ownerActorId: 'owner-s5',
+    }));
+    mock = await startMockApis(specs);
+    run('sudo', ['-n', 'chown', '-R', 'root:root', fixture.root]);
+    run('sudo', ['-n', 'chmod', '0711', fixture.root]);
+    run('sudo', ['-n', 'chmod', '0700', path.join(fixture.root, 'authority'), path.join(fixture.root, 'task-manager')]);
+    run('sudo', ['-n', 'chmod', '0711', path.join(fixture.root, 'control')]);
+    run('sudo', ['-n', 'chmod', '0600',
+      path.join(fixture.root, 'authority', 'mission-grant.json'),
+      path.join(fixture.root, 'control', 'consumed.jti.log'),
+      path.join(fixture.root, 'control', 'revoked.jti.log'),
+      path.join(fixture.root, 'control', 'github-issues.token'),
+      path.join(fixture.root, 'control', 'linear-api.key'),
+      path.join(fixture.root, 'control', 'cursor-api.key'),
+      path.join(fixture.root, 'control', 'frozen-prestart-manifest.json'),
+    ]);
+    run('sudo', ['-n', 'chmod', '0644',
+      path.join(fixture.root, 'control', 'test-owner.pub.pem'),
+      path.join(fixture.root, 'control', 'test-kid.txt'),
+      path.join(fixture.root, 'control', 'principals.json'),
+    ]);
+    run('sudo', ['-n', 'chmod', '0755', path.join(fixture.root, 'wrapper', 'tecp-s5-exec')]);
+    for (let slot = 1; slot <= 5; slot += 1) {
+      run('sudo', ['-n', 'chown', '-R', `tecp-s5-${slot}:tecp-s5`, path.join(fixture.root, `w${slot}`)]);
+      run('sudo', ['-n', 'chmod', '0700', path.join(fixture.root, `w${slot}`)]);
+    }
+    const socketPath = path.join(fixture.root, 'bridge.sock');
+    const bridgeEnv = {
+      PATH: process.env.PATH,
+      TECP_S5_ISOLATED_TEST: '1',
+      TECP_S5_TEST_ROOT: fixture.root,
+      TECP_S5_TEST_BASELINE_SHA: fixture.baseline,
+      TECP_S5_BRIDGE_SOCKET: socketPath,
+      TECP_S5_BRIDGE_HANDLER: path.join(here, '..', 'src', 'externalBridgeBroker.js'),
+      TECP_S5_TASK_MANAGER_DATA_DIR: path.join(fixture.root, 'task-manager'),
+      TECP_S5_NODE: process.execPath,
+      TECP_S5_GITHUB_API_BASE: mock.githubBase,
+      TECP_S5_LINEAR_API_BASE: mock.linearBase,
+      TECP_S5_OWNER_SESSION_VERIFY_URL: sessionVerifier.url,
+      TECP_S5_OWNER_SESSION_TOKEN: SESSION_TOKEN,
+      TECP_MAILBOX_ALLOWLISTED_AUTHORS: 'sepehrraeisi',
+      TECP_OWNER_USER_ID: 'owner-42',
+      TECP_LINEAR_TEAM_ID: 'team-1',
+      TECP_LINEAR_PROJECT_ID: 'project-1',
+      TECP_S5_PROVIDER_SUBSTITUTE: '1',
+      TECP_S5_CHECKSUM_ROUNDS: '800000',
+      TECP_S5_SOCKET: path.join(fixture.root, 'broker.sock'),
+      TECP_S5_COORDINATOR: path.join(repoRoot, 'tecp-s5-runtime', 'src', 'coordinatorCli.js'),
+    };
+    broker = spawn('sudo', [...sudoEnv(bridgeEnv), 'python3', path.join(repoRoot, 'tecp-s5-runtime', 'src', 'brokerServer.py')], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    drainChild(broker);
+    for (let i = 0; i < 80; i += 1) {
+      if (spawnSync('sudo', ['-n', 'test', '-S', path.join(fixture.root, 'broker.sock')]).status === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    bridge = spawn('sudo', [...sudoEnv(bridgeEnv), 'python3', path.join(repoRoot, 'tecp-s5-runtime', 'bin', 'tecp-s5-bridge')], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    drainChild(bridge);
+    for (let i = 0; i < 80; i += 1) {
+      if (spawnSync('sudo', ['-n', 'test', '-S', socketPath]).status === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    const env = { ...process.env, ...bridgeEnv };
+    delete env.TECP_S5_OFFLINE_FIXTURE;
+    const previous = { ...process.env };
+    Object.assign(process.env, env);
+    try {
+      const orchestrator = createS5ProductOrchestrator({ dataDir: path.join(fixture.root, 'task-manager'), env });
+      const polled = await orchestrator.pollMailbox();
+      assert.equal(polled.ok, true, JSON.stringify(polled));
+      assert.equal((polled.ingested || []).length, 5, JSON.stringify(polled));
+      for (const task of tasks) {
+        const authorized = await orchestrator.authorizeOwnerExecution({
+          requestId: `gh-${10 + Number(task.taskId.slice(-1))}`,
+          taskId: task.taskId,
+          ownerDecision: {
+            ok: true,
+            decisionId: `d-five-${task.taskId}`,
+            action: 'AUTHORIZE',
+            authorityClass: 'AUTHENTICATED_OWNER_DECISION',
+            ownerUserId: 'owner-42',
+          },
+        });
+        assert.equal(authorized.ok, true, JSON.stringify(authorized));
+      }
+      const started = Date.now();
+      const dispatched = await Promise.all(tasks.map((task) => orchestrator.dispatchRuntime({
+        taskId: task.taskId,
+        ownerDecision: { ok: true, decisionId: `d-five-${task.taskId}`, action: 'DISPATCH' },
+      })));
+      for (const row of dispatched) {
+        assert.equal(row.launch && row.launch.code, 'SLOT_PROCESS_STARTED', JSON.stringify(row));
+        assert.equal(row.launch.sessionEstablished, false);
+      }
+      assert.equal(Date.now() - started < 30000, true, JSON.stringify(dispatched));
+    } finally {
+      for (const key of Object.keys(env)) {
+        if (!(key in previous)) delete process.env[key];
+      }
+      Object.assign(process.env, previous);
+    }
+  } finally {
+    releaseChild(broker);
+    releaseChild(bridge);
+    if (fixture) {
+      killIsolatedFixtureProcesses(fixture.root);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      killIsolatedFixtureProcesses(fixture.root);
+      try { run('sudo', ['-n', 'rm', '-rf', fixture.root]); } catch { /* ignore */ }
+      if (existsSync(fixture.root)) {
+        try { run('sudo', ['-n', 'rm', '-rf', fixture.root]); } catch { /* ignore */ }
+      }
+    }
+    if (mock) await closeServer(mock.server);
+    if (sessionVerifier) await closeServer(sessionVerifier.server);
   }
 });

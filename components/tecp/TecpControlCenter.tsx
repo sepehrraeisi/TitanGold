@@ -296,9 +296,11 @@ const TecpControlCenter: React.FC = () => {
                 <button className="rounded-md border border-border px-2 py-1 text-xs" onClick={() => onRefresh(item.id)} disabled={refreshingId !== null}>
                   {fa ? 'تازه‌سازی' : 'Refresh'}
                 </button>
-                <button className="rounded-md border border-border px-2 py-1 text-xs" onClick={() => onReconnect(item.id)}>
-                  {fa ? 'اتصال مجدد کنترل‌شده' : 'Controlled reconnect'}
-                </button>
+                {data?.managementAvailable ? (
+                  <button className="rounded-md border border-border px-2 py-1 text-xs" onClick={() => onReconnect(item.id)}>
+                    {fa ? 'اتصال مجدد کنترل‌شده' : 'Controlled reconnect'}
+                  </button>
+                ) : null}
               </div>
               <div className="mt-2 text-xs text-muted-foreground">
                 {fa ? 'دلیل اتصال مجدد' : 'Reconnect'}: {item.reconnectReason || unknown}
@@ -435,7 +437,7 @@ const TecpControlCenter: React.FC = () => {
                 </div>
               ) : (
                 <p className="mt-2 text-xs text-muted-foreground">
-                  {fa ? 'اقدامات مدیریتی تا پیکربندی هویت مالک غیرفعال است.' : 'Management actions remain fail-closed until Owner identity is configured.'}
+                  {fa ? 'اقدامات مدیریتی تا نشست مالک تأییدشده غیرفعال است.' : 'Management actions remain fail-closed until the current session is the bound Owner.'}
                 </p>
               )}
             </div>
@@ -507,7 +509,7 @@ const TecpControlCenter: React.FC = () => {
                 </div>
               ) : (
                 <p className="mt-2 text-xs text-muted-foreground">
-                  {fa ? 'تأیید مالک تا پیکربندی هویت مالک غیرفعال است.' : 'Owner approval actions remain fail-closed until Owner identity is configured.'}
+                  {fa ? 'تأیید مالک تا نشست مالک تأییدشده غیرفعال است.' : 'Owner approval actions remain fail-closed until the current session is the bound Owner.'}
                 </p>
               )}
             </li>
@@ -555,13 +557,15 @@ const TecpControlCenter: React.FC = () => {
           }), 'create failed')} disabled={!data?.managementAvailable}>
             {fa ? 'ثبت' : 'Submit'}
           </button>
-          <button className="rounded-md border border-border px-4 py-2" onClick={() => runManage(() => pollTecpControlCenterMailbox(), 'poll failed')}>
-            {fa ? 'نظرسنجی صندوق' : 'Poll mailbox'}
-          </button>
+          {data?.managementAvailable ? (
+            <button className="rounded-md border border-border px-4 py-2" onClick={() => runManage(() => pollTecpControlCenterMailbox(), 'poll failed')}>
+              {fa ? 'نظرسنجی صندوق' : 'Poll mailbox'}
+            </button>
+          ) : null}
         </div>
         {!data?.managementAvailable && (
           <p className="mt-2 text-xs text-muted-foreground">
-            {fa ? 'مدیریت تا پیکربندی هویت مالک غیرفعال است.' : 'Management remains fail-closed until Owner identity is configured.'}
+            {fa ? 'مدیریت تا نشست مالک تأییدشده غیرفعال است.' : 'Management remains fail-closed until the current session is the bound Owner.'}
           </p>
         )}
         <p className="mt-2 text-xs text-muted-foreground">

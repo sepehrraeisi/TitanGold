@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   writeFileSync,
   appendFileSync,
@@ -16,6 +17,8 @@ import {
   lstatSync,
   chmodSync,
   statSync,
+  fsyncSync,
+  renameSync,
 } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -123,6 +126,42 @@ function replayPath(paths) {
 
 function replayReservationPath(paths, requestId) {
   return path.join(paths.controlDir, 'bridge-replay', `${requestId}.json`);
+}
+
+function fsyncDirectory(dirPath) {
+  const dirFd = openSync(dirPath, 'r');
+  try {
+    fsyncSync(dirFd);
+  } finally {
+    closeSync(dirFd);
+  }
+}
+
+function durableWriteJson(filePath, value, { exclusive = false, mode = 0o600 } = {}) {
+  const dirPath = path.dirname(filePath);
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  const contents = `${JSON.stringify(value, null, 2)}\n`;
+  if (exclusive) {
+    const fd = openSync(filePath, 'wx', mode);
+    try {
+      writeFileSync(fd, contents);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    fsyncDirectory(dirPath);
+    return;
+  }
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const fd = openSync(tmpPath, 'w', mode);
+  try {
+    writeFileSync(fd, contents);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmpPath, filePath);
+  fsyncDirectory(dirPath);
 }
 
 function protectControlFile(filePath, isolated) {
@@ -956,8 +995,32 @@ async function handleBridgeRequestUnlocked(envelope = {}) {
     const githubCred = filePresence(credentialPath(paths, 'github-issues.token'));
     const linearCred = filePresence(credentialPath(paths, 'linear-api.key'));
     const cursorCred = filePresence(paths.credentialPath);
+    const launchRecords = [];
+    const launchDir = path.join(paths.controlDir, 'slot-launches');
+    if (existsSync(launchDir)) {
+      for (const name of readdirSync(launchDir)) {
+        if (!name.endsWith('.json')) continue;
+        try {
+          const record = JSON.parse(readFileSync(path.join(launchDir, name), 'utf8'));
+          if (!record || typeof record.taskId !== 'string') continue;
+          launchRecords.push({
+            taskId: record.taskId,
+            slot: record.slot || null,
+            state: record.state || null,
+            requestId: record.requestId || null,
+            grantJti: record.grantJti || null,
+            fencingToken: record.fencingToken || null,
+            instructionDigest: record.instructionDigest || null,
+            pid: record.pid || null,
+          });
+        } catch {
+          launchRecords.push({ taskId: name.replace(/\.json$/, ''), state: 'LAUNCH_RECORD_UNREADABLE' });
+        }
+      }
+    }
     return sanitize({
       ...observed,
+      launchRecords,
       connectionHealth: health && health.health ? health.health : null,
       probeEvidence: readProbeEvidence(paths.dataDir),
       credentialPresence: {
@@ -1372,20 +1435,29 @@ async function handleBridgeRequestUnlocked(envelope = {}) {
       fencingToken,
     });
     const intentPath = path.join(paths.dataDir, 'dispatch-intents', `${request.taskId}.json`);
-    mkdirSync(path.dirname(intentPath), { recursive: true, mode: 0o700 });
-    writeFileSync(intentPath, `${JSON.stringify({
+    const requestId = typeof request.requestId === 'string' && request.requestId
+      ? request.requestId
+      : `dispatch-${request.taskId}-${Date.now()}`;
+    durableWriteJson(intentPath, {
       kind: 'S5_DISPATCH_INTENT',
+      requestId,
       taskId: request.taskId,
       grantId: grantJti,
+      grantJti,
       requestedAtMs: Date.now(),
       awaitingSlotSession: true,
       slotPeerRequired: true,
       controlCenterDoesNotImpersonateSlot: true,
       fencingToken,
       recordedBy: 'ROOT_BRIDGE',
-    }, null, 2)}\n`, { mode: 0o600 });
+    });
     const launched = await launchAuthorizedSlotSession({ taskId: request.taskId });
-    return sanitize(launched);
+    return sanitize({
+      ...launched,
+      requestId: launched.requestId || requestId,
+      grantJti: launched.grantJti || grantJti,
+      fencingToken: launched.fencingToken || fencingToken,
+    });
   }
 
   if (request.op === 'DELIVER_RESULT') {
@@ -1453,27 +1525,34 @@ async function readStdin() {
 const isDirect = process.argv[1]
   && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
+function writeJsonAndExit(payload) {
+  const line = `${JSON.stringify(payload)}\n`;
+  process.stdout.write(line, () => {
+    process.exit(0);
+  });
+}
+
 if (isDirect) {
   // Finish module evaluation before handling so nested dynamic imports of this
   // module from the orchestrator cannot deadlock on top-level await.
   void (async () => {
     const raw = await readStdin();
     if (Buffer.byteLength(raw) > BRIDGE_MAX_REQUEST_BYTES) {
-      process.stdout.write(`${JSON.stringify(deny('BRIDGE_REQUEST_TOO_LARGE'))}\n`);
-      process.exit(0);
+      writeJsonAndExit(deny('BRIDGE_REQUEST_TOO_LARGE'));
+      return;
     }
     let envelope;
     try {
       envelope = JSON.parse(raw || '{}');
     } catch {
-      process.stdout.write(`${JSON.stringify(deny('BRIDGE_REQUEST_SCHEMA_INVALID'))}\n`);
-      process.exit(0);
+      writeJsonAndExit(deny('BRIDGE_REQUEST_SCHEMA_INVALID'));
+      return;
     }
     const result = await handleBridgeRequest(envelope);
-    process.stdout.write(`${JSON.stringify(result)}\n`);
+    writeJsonAndExit(result);
   })().catch((err) => {
-    process.stdout.write(`${JSON.stringify(deny(err && err.code ? err.code : 'BRIDGE_HANDLER_FAILED', {
+    writeJsonAndExit(deny(err && err.code ? err.code : 'BRIDGE_HANDLER_FAILED', {
       message: err && err.message ? err.message : 'BRIDGE_HANDLER_FAILED',
-    }))}\n`);
+    }));
   });
 }

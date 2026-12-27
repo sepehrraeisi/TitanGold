@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, writeFileSync, chmodSync, readFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, chmodSync, readFileSync, unlinkSync, existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { s5RuntimePaths } from '../src/osPrincipal.js';
@@ -8,6 +8,7 @@ import {
   writeInstallationBaseline,
   readInstallationBaseline,
   requireLiveInstallationBaseline,
+  verifyInstalledBaselineIntegrity,
   installationBaselinePath,
 } from '../src/installationBaseline.js';
 import { buildFrozenPrestartManifest } from '../src/frozenManifest.js';
@@ -33,15 +34,57 @@ test('path listing remains callable when the installation baseline file is absen
 });
 
 test('live baseline ignores env SHA and fail-closes without the installation file', () => {
+  const fixture = makeIsolatedRoot();
   const previous = process.env.TECP_S5_TEST_BASELINE_SHA;
+  const baselineFile = installationBaselinePath(s5RuntimePaths());
+  if (existsSync(baselineFile)) unlinkSync(baselineFile);
   process.env.TECP_S5_TEST_BASELINE_SHA = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
   try {
-    const loaded = requireLiveInstallationBaseline({ isolated: false });
-    assert.equal(loaded.ok, false);
-    assert.equal(loaded.code, 'INSTALLATION_BASELINE_MISSING');
+    const isolated = requireLiveInstallationBaseline(s5RuntimePaths());
+    assert.equal(isolated.ok, false);
+    assert.equal(isolated.code, 'INSTALLATION_BASELINE_MISSING');
+    assert.notEqual(isolated.sourceCommitSha, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
+    const incomplete = verifyInstalledBaselineIntegrity(
+      { isolated: false },
+      { ok: true, sourceCommitSha: fixture.baseline, sourceTreeDigest: 'a'.repeat(64) },
+    );
+    assert.equal(incomplete.ok, false);
+    assert.equal(incomplete.code, 'INSTALLATION_BASELINE_REQUIRED');
+    const missingSlots = verifyInstalledBaselineIntegrity(
+      { isolated: false, implementationClone: path.join(fixture.root, 'impl') },
+      { ok: true, sourceCommitSha: fixture.baseline, sourceTreeDigest: 'a'.repeat(64) },
+    );
+    assert.equal(missingSlots.ok, false);
+    assert.equal(missingSlots.code, 'INSTALLATION_BASELINE_REQUIRED');
   } finally {
     if (previous === undefined) delete process.env.TECP_S5_TEST_BASELINE_SHA;
     else process.env.TECP_S5_TEST_BASELINE_SHA = previous;
+  }
+});
+
+test('complete live runtime paths return a structured baseline result', () => {
+  const previousIsolated = process.env.TECP_S5_ISOLATED_TEST;
+  const previousRoot = process.env.TECP_S5_TEST_ROOT;
+  const previousSha = process.env.TECP_S5_TEST_BASELINE_SHA;
+  delete process.env.TECP_S5_ISOLATED_TEST;
+  delete process.env.TECP_S5_TEST_ROOT;
+  process.env.TECP_S5_TEST_BASELINE_SHA = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  try {
+    const loaded = requireLiveInstallationBaseline(s5RuntimePaths());
+    assert.equal(typeof loaded.ok, 'boolean');
+    assert.equal(typeof loaded.code, 'string');
+    if (loaded.ok) {
+      assert.notEqual(loaded.sourceCommitSha, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
+    } else {
+      assert.notEqual(loaded.code, undefined);
+    }
+  } finally {
+    if (previousIsolated === undefined) delete process.env.TECP_S5_ISOLATED_TEST;
+    else process.env.TECP_S5_ISOLATED_TEST = previousIsolated;
+    if (previousRoot === undefined) delete process.env.TECP_S5_TEST_ROOT;
+    else process.env.TECP_S5_TEST_ROOT = previousRoot;
+    if (previousSha === undefined) delete process.env.TECP_S5_TEST_BASELINE_SHA;
+    else process.env.TECP_S5_TEST_BASELINE_SHA = previousSha;
   }
 });
 

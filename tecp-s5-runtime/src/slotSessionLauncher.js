@@ -13,6 +13,8 @@ import {
   readFileSync,
   writeFileSync,
   unlinkSync,
+  fsyncSync,
+  renameSync,
 } from 'node:fs';
 import path from 'node:path';
 import { s5RuntimePaths, slotById } from './osPrincipal.js';
@@ -193,12 +195,32 @@ export function selectIdleAuthorizedSlot({
   return null;
 }
 
-function exclusiveReserve(recordFile, record) {
-  mkdirSync(path.dirname(recordFile), { recursive: true, mode: 0o700 });
+function fsyncDirectory(dirPath) {
+  const dirFd = openSync(dirPath, 'r');
   try {
-    const fd = openSync(recordFile, 'wx', 0o600);
-    writeFileSync(fd, `${JSON.stringify(record, null, 2)}\n`);
+    fsyncSync(dirFd);
+  } finally {
+    closeSync(dirFd);
+  }
+}
+
+function durableWriteFile(filePath, contents, { exclusive = false, mode = 0o600 } = {}) {
+  const dirPath = path.dirname(filePath);
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  const flags = exclusive ? 'wx' : 'w';
+  const fd = openSync(filePath, flags, mode);
+  try {
+    writeFileSync(fd, contents);
+    fsyncSync(fd);
+  } finally {
     closeSync(fd);
+  }
+  fsyncDirectory(dirPath);
+}
+
+function exclusiveReserve(recordFile, record) {
+  try {
+    durableWriteFile(recordFile, `${JSON.stringify(record, null, 2)}\n`, { exclusive: true });
     return { ok: true };
   } catch (err) {
     if (err && err.code === 'EEXIST') {
@@ -209,7 +231,11 @@ function exclusiveReserve(recordFile, record) {
 }
 
 function writeRecord(recordFile, record) {
-  writeFileSync(recordFile, `${JSON.stringify(record, null, 2)}\n`);
+  const dirPath = path.dirname(recordFile);
+  const tmpPath = `${recordFile}.${process.pid}.${Date.now()}.tmp`;
+  durableWriteFile(tmpPath, `${JSON.stringify(record, null, 2)}\n`);
+  renameSync(tmpPath, recordFile);
+  fsyncDirectory(dirPath);
 }
 
 export async function launchAuthorizedSlotSession({
@@ -320,12 +346,13 @@ export async function launchAuthorizedSlotSession({
   const recordFile = launchRecordPath(paths, taskId);
   const record = {
     kind: 'S5_SLOT_LAUNCH_RECORD',
+    requestId: intent.requestId || null,
     taskId,
     slot: chosen,
     launchedAtMs: nowMs,
     executable: built.executable,
     argv: built.argv,
-    grantJti: grant.jti || null,
+    grantJti: grant.jti || grant.grantId || null,
     fencingToken: authorization.fencingToken,
     dispatchIntentBound: true,
     state: 'LAUNCH_ATTEMPTED',
@@ -346,21 +373,23 @@ export async function launchAuthorizedSlotSession({
 
   const child = spawnImpl(built.executable, built.argv, {
     env: sanitizedLauncherEnv(paths),
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'ignore', 'ignore'],
     shell: false,
-    detached: paths.isolated !== true,
+    detached: true,
   });
   return await new Promise((resolve) => {
-    let stdout = '';
-    let stderr = '';
     let settled = false;
     const finish = (payload) => {
       if (settled) return;
       settled = true;
       resolve(payload);
     };
-    if (child.stdout) child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
-    if (child.stderr) child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+    const correlation = {
+      requestId: record.requestId,
+      grantJti: record.grantJti,
+      fencingToken: record.fencingToken,
+      instructionDigest: record.instructionDigest,
+    };
     child.on('error', (err) => {
       const next = {
         ...record,
@@ -382,6 +411,7 @@ export async function launchAuthorizedSlotSession({
         invocationBoundaryReached: true,
         sessionEstablished: false,
         providerSessionSuccessful: false,
+        ...correlation,
       });
     });
     child.on('close', (code) => {
@@ -403,11 +433,10 @@ export async function launchAuthorizedSlotSession({
         state: next.state,
         argv: built.argv,
         executable: built.executable,
-        stdout,
-        stderr,
         invocationBoundaryReached: true,
         sessionEstablished: false,
         providerSessionSuccessful: false,
+        ...correlation,
       });
     });
     setTimeout(() => {
@@ -420,7 +449,7 @@ export async function launchAuthorizedSlotSession({
         providerSessionSuccessful: false,
       };
       writeRecord(recordFile, next);
-      if (typeof child.unref === 'function' && paths.isolated !== true) child.unref();
+      if (typeof child.unref === 'function') child.unref();
       finish({
         ok: true,
         code: 'SLOT_PROCESS_STARTED',
@@ -429,12 +458,11 @@ export async function launchAuthorizedSlotSession({
         state: 'PROCESS_STARTED',
         argv: built.argv,
         executable: built.executable,
-        stdout,
-        stderr,
         pid: child.pid || null,
         invocationBoundaryReached: true,
         sessionEstablished: false,
         providerSessionSuccessful: false,
+        ...correlation,
       });
     }, 50);
   });
