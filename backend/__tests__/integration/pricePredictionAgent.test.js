@@ -5,9 +5,8 @@
  */
 
 import { jest } from '@jest/globals';
-import pricePredictionAgent from '../../services/agents/price_prediction.js';
 
-// Mock MEXC service
+// Mock MEXC service before importing the agent
 jest.unstable_mockModule('../../services/mexc.js', () => {
   class MockMexcService {
     async initializeExchange(userId) {
@@ -51,6 +50,8 @@ jest.unstable_mockModule('../../services/logger.js', () => ({
     error: jest.fn()
   }
 }));
+
+const { default: pricePredictionAgent } = await import('../../services/agents/price_prediction.js');
 
 describe('Price Prediction Agent Integration Tests', () => {
   

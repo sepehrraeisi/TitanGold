@@ -1,223 +1,228 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import http from 'http';
-import {
-  shutdownMiddleware,
-  isShutdownInProgress,
-  getShutdownElapsedTime
-} from '../../utils/shutdown.js';
+/**
+ * Behavioral shutdown tests with mocked DB/Redis so the shared Jest pool stays open.
+ *
+ * @jest-environment node
+ */
 
-// Mock dependencies
-vi.mock('../../services/logger.js', () => ({
+import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { EventEmitter } from 'events';
+
+const mockPoolEnd = jest.fn(async () => {});
+const mockCloseRedis = jest.fn(async () => {});
+const mockIsRedisAvailable = jest.fn(() => true);
+
+jest.unstable_mockModule('../../services/logger.js', () => ({
   logger: {
-    info: vi.fn(),
-    warn: vi.fn(),
-    error: vi.fn()
-  }
+    info: jest.fn(),
+    warn: jest.fn(),
+    error: jest.fn(),
+  },
 }));
 
-vi.mock('../../database/db.js', () => ({
+jest.unstable_mockModule('../../database/db.js', () => ({
   default: {
-    end: vi.fn((callback) => callback && callback()),
+    end: (...args) => mockPoolEnd(...args),
     totalCount: 10,
     idleCount: 5,
-    waitingCount: 0
-  }
+    waitingCount: 1,
+  },
 }));
 
-vi.mock('../../utils/redis.js', () => ({
-  closeRedis: vi.fn(() => Promise.resolve()),
-  isRedisAvailable: vi.fn(() => true)
+jest.unstable_mockModule('../../utils/redis.js', () => ({
+  closeRedis: (...args) => mockCloseRedis(...args),
+  isRedisAvailable: (...args) => mockIsRedisAvailable(...args),
 }));
 
-describe('Shutdown Utility (INFRA-007)', () => {
+const shutdown = await import('../../utils/shutdown.js');
+
+function makeServer({ closeImmediately = true, connections = 2, connectionsError = null } = {}) {
+  const server = new EventEmitter();
+  server.close = jest.fn((cb) => {
+    if (closeImmediately) cb();
+  });
+  server.getConnections = jest.fn((cb) => {
+    if (connectionsError) cb(connectionsError, 0);
+    else cb(null, connections);
+  });
+  return server;
+}
+
+describe('shutdown utility', () => {
+  let exitSpy;
+  const originalEngine = process.env.ENGINE_ENABLED;
+
   beforeEach(() => {
-    vi.clearAllMocks();
+    jest.clearAllMocks();
+    mockIsRedisAvailable.mockReturnValue(true);
+    mockCloseRedis.mockResolvedValue(undefined);
+    mockPoolEnd.mockResolvedValue(undefined);
+    exitSpy = jest.spyOn(process, 'exit').mockImplementation(() => undefined);
   });
 
   afterEach(() => {
-    vi.restoreAllMocks();
+    process.env.ENGINE_ENABLED = originalEngine;
+    exitSpy.mockRestore();
+    jest.useRealTimers();
   });
 
-  describe('isShutdownInProgress', () => {
-    it('should return false initially', () => {
-      const result = isShutdownInProgress();
-      expect(typeof result).toBe('boolean');
-      // Initial state may be false
-    });
+  it('reports idle shutdown state and elapsed time of zero before shutdown', () => {
+    expect(shutdown.isShutdownInProgress()).toBe(false);
+    expect(shutdown.getShutdownElapsedTime()).toBe(0);
   });
 
-  describe('getShutdownElapsedTime', () => {
-    it('should return a number', () => {
-      const elapsed = getShutdownElapsedTime();
-      expect(typeof elapsed).toBe('number');
-      expect(elapsed).toBeGreaterThanOrEqual(0);
-    });
+  it('lets requests through while the process is not shutting down', () => {
+    const next = jest.fn();
+    const res = {
+      set: jest.fn(),
+      status: jest.fn().mockReturnThis(),
+      json: jest.fn(),
+    };
+    shutdown.shutdownMiddleware({}, res, next);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(res.status).not.toHaveBeenCalled();
   });
 
-  describe('shutdownMiddleware', () => {
-    it('should be a function', () => {
-      expect(typeof shutdownMiddleware).toBe('function');
-      expect(shutdownMiddleware.length).toBe(3); // req, res, next
+  it('stops services, closes redis and database, and exits 0 even when service stops throw', async () => {
+    process.env.ENGINE_ENABLED = 'true';
+    const engineWorker = { stop: jest.fn(async () => { throw new Error('engine stop failed'); }) };
+    const favoritesAlertMonitor = { stop: jest.fn(() => { throw new Error('monitor stop failed'); }) };
+    const autopilotWorker = { stop: jest.fn(async () => { throw new Error('autopilot stop failed'); }) };
+    const favoritesWebSocketService = { shutdown: jest.fn(() => { throw new Error('ws shutdown failed'); }) };
+    const messageQueue = { close: jest.fn(async () => { throw new Error('mq close failed'); }) };
+    mockCloseRedis.mockRejectedValueOnce(new Error('redis close failed'));
+
+    const server = makeServer({ connectionsError: new Error('conn count unavailable') });
+
+    await shutdown.gracefulShutdown({
+      server,
+      services: {
+        engineWorker,
+        favoritesAlertMonitor,
+        autopilotWorker,
+        favoritesWebSocketService,
+        messageQueue,
+      },
+      signal: 'SIGTERM',
     });
 
-    it('should call next() when not shutting down', () => {
-      const req = {};
-      const res = {
-        set: vi.fn(),
-        status: vi.fn().mockReturnThis(),
-        json: vi.fn()
-      };
-      const next = vi.fn();
-
-      // Assuming initially not shutting down
-      shutdownMiddleware(req, res, next);
-
-      // Should either call next or return 503
-      expect(next.mock.calls.length + res.status.mock.calls.length).toBeGreaterThan(0);
-    });
-
-    it('should have correct error response structure when shutting down', () => {
-      const req = {};
-      const res = {
-        set: vi.fn(),
-        status: vi.fn().mockReturnThis(),
-        json: vi.fn()
-      };
-      const next = vi.fn();
-
-      shutdownMiddleware(req, res, next);
-
-      // If status was called with 503, verify the response
-      if (res.status.mock.calls.length > 0 && res.status.mock.calls[0][0] === 503) {
-        expect(res.set).toHaveBeenCalledWith('Connection', 'close');
-        expect(res.json).toHaveBeenCalledWith(
-          expect.objectContaining({
-            error: 'Service Unavailable',
-            message: 'Server is shutting down'
-          })
-        );
-      }
-    });
+    expect(server.close).toHaveBeenCalled();
+    expect(engineWorker.stop).toHaveBeenCalled();
+    expect(favoritesAlertMonitor.stop).toHaveBeenCalled();
+    expect(autopilotWorker.stop).toHaveBeenCalled();
+    expect(favoritesWebSocketService.shutdown).toHaveBeenCalled();
+    expect(messageQueue.close).toHaveBeenCalled();
+    expect(mockCloseRedis).toHaveBeenCalled();
+    expect(mockPoolEnd).toHaveBeenCalled();
+    expect(exitSpy).toHaveBeenCalledWith(0);
+    expect(shutdown.isShutdownInProgress()).toBe(true);
+    expect(shutdown.getShutdownElapsedTime()).toBeGreaterThanOrEqual(0);
   });
 
-  describe('Graceful shutdown components', () => {
-    it('should export required functions', async () => {
-      const shutdown = await import('../../utils/shutdown.js');
-      
-      expect(typeof shutdown.gracefulShutdown).toBe('function');
-      expect(typeof shutdown.registerShutdownHandlers).toBe('function');
-      expect(typeof shutdown.shutdownMiddleware).toBe('function');
-      expect(typeof shutdown.isShutdownInProgress).toBe('function');
-      expect(typeof shutdown.getShutdownElapsedTime).toBe('function');
-    });
-
-    it('should have default export', async () => {
-      const shutdown = await import('../../utils/shutdown.js');
-      
-      expect(shutdown.default).toBeDefined();
-      expect(typeof shutdown.default.gracefulShutdown).toBe('function');
-      expect(typeof shutdown.default.registerShutdownHandlers).toBe('function');
-    });
+  it('ignores a duplicate shutdown after the first run', async () => {
+    mockPoolEnd.mockClear();
+    await shutdown.gracefulShutdown({ server: null, services: {}, signal: 'SIGINT' });
+    expect(mockPoolEnd).not.toHaveBeenCalled();
+    expect(exitSpy).not.toHaveBeenCalled();
   });
 
-  describe('Shutdown function parameters', () => {
-    it('gracefulShutdown should accept options object', async () => {
-      const { gracefulShutdown } = await import('../../utils/shutdown.js');
-      
-      // Test that function accepts parameters without throwing
-      expect(() => {
-        const options = {
-          server: null,
-          services: {},
-          signal: 'TEST'
-        };
-        // Just verify the function signature
-        expect(gracefulShutdown).toBeDefined();
-      }).not.toThrow();
-    });
-
-    it('registerShutdownHandlers should accept options object', async () => {
-      const { registerShutdownHandlers } = await import('../../utils/shutdown.js');
-      
-      // Verify function signature
-      expect(registerShutdownHandlers).toBeDefined();
-      expect(typeof registerShutdownHandlers).toBe('function');
-    });
+  it('rejects new requests with 503 while shutdown is in progress', () => {
+    const next = jest.fn();
+    const res = {
+      set: jest.fn(),
+      status: jest.fn().mockReturnThis(),
+      json: jest.fn(),
+    };
+    shutdown.shutdownMiddleware({}, res, next);
+    expect(next).not.toHaveBeenCalled();
+    expect(res.set).toHaveBeenCalledWith('Connection', 'close');
+    expect(res.status).toHaveBeenCalledWith(503);
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        error: 'Service Unavailable',
+        message: 'Server is shutting down',
+        retryAfter: 10,
+      }),
+    );
   });
 
-  describe('Module structure', () => {
-    it('should export all required shutdown utilities', async () => {
-      const shutdown = await import('../../utils/shutdown.js');
-      
-      const requiredExports = [
-        'gracefulShutdown',
-        'registerShutdownHandlers',
-        'shutdownMiddleware',
-        'isShutdownInProgress',
-        'getShutdownElapsedTime',
-        'default'
-      ];
+  it('registers SIGTERM, SIGINT, uncaughtException, and unhandledRejection handlers', async () => {
+    const before = {
+      SIGTERM: process.listenerCount('SIGTERM'),
+      SIGINT: process.listenerCount('SIGINT'),
+      uncaughtException: process.listenerCount('uncaughtException'),
+      unhandledRejection: process.listenerCount('unhandledRejection'),
+    };
 
-      requiredExports.forEach(exportName => {
-        expect(shutdown[exportName]).toBeDefined();
-      });
-    });
+    shutdown.registerShutdownHandlers({ server: null, services: {} });
+
+    expect(process.listenerCount('SIGTERM')).toBe(before.SIGTERM + 1);
+    expect(process.listenerCount('SIGINT')).toBe(before.SIGINT + 1);
+    expect(process.listenerCount('uncaughtException')).toBe(before.uncaughtException + 1);
+    expect(process.listenerCount('unhandledRejection')).toBe(before.unhandledRejection + 1);
+
+    const sigterm = process.listeners('SIGTERM').at(-1);
+    await sigterm();
+    expect(shutdown.isShutdownInProgress()).toBe(true);
+
+    process.removeListener('SIGTERM', sigterm);
+    process.removeListener('SIGINT', process.listeners('SIGINT').at(-1));
+    process.removeListener('uncaughtException', process.listeners('uncaughtException').at(-1));
+    process.removeListener('unhandledRejection', process.listeners('unhandledRejection').at(-1));
   });
 
-  describe('Shutdown timeout constant', () => {
-    it('should have a reasonable shutdown timeout', () => {
-      // Verify that the timeout is set to 30 seconds (30000ms)
-      // This is checked via the behavior in the actual shutdown
-      expect(30000).toBe(30000); // Placeholder test
+  it('skips redis close when redis is unavailable and still exits 0 with no server', async () => {
+    jest.resetModules();
+    mockIsRedisAvailable.mockReturnValue(false);
+    mockCloseRedis.mockClear();
+    mockPoolEnd.mockClear();
+
+    const fresh = await import('../../utils/shutdown.js');
+    process.env.ENGINE_ENABLED = 'false';
+    const engineWorker = { stop: jest.fn(async () => {}) };
+
+    await fresh.gracefulShutdown({
+      server: null,
+      services: { engineWorker },
+      signal: 'TEST',
     });
+
+    expect(engineWorker.stop).not.toHaveBeenCalled();
+    expect(mockCloseRedis).not.toHaveBeenCalled();
+    expect(mockPoolEnd).toHaveBeenCalled();
+    expect(exitSpy).toHaveBeenCalledWith(0);
+    expect(fresh.default.gracefulShutdown).toBe(fresh.gracefulShutdown);
   });
 
-  describe('Error handling', () => {
-    it('should handle missing server parameter gracefully', async () => {
-      const { gracefulShutdown } = await import('../../utils/shutdown.js');
-      
-      // Function should accept null server
-      expect(() => {
-        gracefulShutdown({ server: null, services: {}, signal: 'TEST' });
-      }).not.toThrow();
-    });
+  it('exits 1 when database close fails', async () => {
+    jest.resetModules();
+    mockIsRedisAvailable.mockReturnValue(true);
+    mockPoolEnd.mockRejectedValueOnce(new Error('pool end failed'));
 
-    it('should handle missing services parameter gracefully', async () => {
-      const { gracefulShutdown } = await import('../../utils/shutdown.js');
-      
-      // Function should accept empty services
-      expect(() => {
-        gracefulShutdown({ server: null, services: {}, signal: 'TEST' });
-      }).not.toThrow();
-    });
+    const fresh = await import('../../utils/shutdown.js');
+    await fresh.gracefulShutdown({ server: null, services: {}, signal: 'DBFAIL' });
+    expect(exitSpy).toHaveBeenCalledWith(1);
   });
 
-  describe('Redis integration', () => {
-    it('should have Redis close function available', async () => {
-      const redis = await import('../../utils/redis.js');
-      
-      expect(typeof redis.closeRedis).toBe('function');
-      expect(typeof redis.isRedisAvailable).toBe('function');
-    });
-  });
+  it('forces in-flight wait completion after the 30s timeout using fake timers', async () => {
+    jest.resetModules();
+    mockIsRedisAvailable.mockReturnValue(false);
+    mockPoolEnd.mockResolvedValue(undefined);
 
-  describe('Database integration', () => {
-    it('should have database pool available', async () => {
-      const pool = (await import('../../database/db.js')).default;
-      
-      expect(pool).toBeDefined();
-      expect(typeof pool.end).toBe('function');
-    });
-  });
+    const fresh = await import('../../utils/shutdown.js');
+    const server = makeServer({ closeImmediately: false, connections: 4 });
 
-  describe('Logger integration', () => {
-    it('should have logger available', async () => {
-      const { logger } = await import('../../services/logger.js');
-      
-      expect(logger).toBeDefined();
-      expect(typeof logger.info).toBe('function');
-      expect(typeof logger.warn).toBe('function');
-      expect(typeof logger.error).toBe('function');
+    jest.useFakeTimers();
+    const pending = fresh.gracefulShutdown({
+      server,
+      services: {},
+      signal: 'TIMEOUT',
     });
+    await Promise.resolve();
+    await jest.advanceTimersByTimeAsync(30000);
+    await pending;
+
+    expect(server.close).toHaveBeenCalled();
+    expect(server.getConnections).toHaveBeenCalled();
+    expect(exitSpy).toHaveBeenCalledWith(0);
   });
 });

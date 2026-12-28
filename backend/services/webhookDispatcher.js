@@ -330,11 +330,25 @@ export async function processPendingRetries() {
  * @returns {boolean} True if signature is valid
  */
 export function verifySignature(secret, payload, signature) {
+  if (typeof signature !== 'string' || signature.length === 0) {
+    return false;
+  }
+
   const expectedSignature = generateSignature(secret, payload);
-  return crypto.timingSafeEqual(
-    Buffer.from(signature, 'hex'),
-    Buffer.from(expectedSignature, 'hex')
-  );
+  let provided;
+  let expected;
+  try {
+    provided = Buffer.from(signature, 'hex');
+    expected = Buffer.from(expectedSignature, 'hex');
+  } catch {
+    return false;
+  }
+
+  if (provided.length === 0 || provided.length !== expected.length) {
+    return false;
+  }
+
+  return crypto.timingSafeEqual(provided, expected);
 }
 
 /**
@@ -364,7 +378,7 @@ export async function triggerAgentEvent(userId, eventType, eventData) {
 
     // Dispatch to all matching webhooks
     const promises = result.rows.map(webhook =>
-      triggerWebhook(webhook.id, webhook.url, webhook.secret, eventType, eventData)
+      deliverWebhook(webhook.id, webhook.url, webhook.secret, eventType, eventData)
     );
 
     await Promise.allSettled(promises);
@@ -383,7 +397,7 @@ export default {
 
 // Named export for backwards compatibility
 export const webhookDispatcher = {
-  dispatch: triggerWebhook,
+  dispatch: deliverWebhook,
   triggerAgentEvent: triggerAgentEvent,
   processPendingRetries,
   verifySignature,

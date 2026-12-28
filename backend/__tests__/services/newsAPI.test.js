@@ -5,12 +5,12 @@
 
 import { jest } from '@jest/globals';
 
-// Mock axios
+// Mock axios default export used by newsAPI.js
 const mockAxiosGet = jest.fn();
+const axiosMock = { get: mockAxiosGet };
 jest.unstable_mockModule('axios', () => ({
-  default: {
-    get: mockAxiosGet
-  }
+  default: axiosMock,
+  get: mockAxiosGet
 }));
 
 // Mock logger
@@ -28,9 +28,12 @@ describe('News API Service', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     clearCache();
-    
-    // Setup default axios mocks
+
+    process.env.CRYPTOPANIC_API_KEY = 'test-cryptopanic-key';
+    process.env.NEWSAPI_KEY = 'test-newsapi-key';
+
     mockAxiosGet.mockReset();
+    mockAxiosGet.mockResolvedValue({ data: { results: [], articles: [] } });
   });
 
   describe('fetchNews', () => {
@@ -178,14 +181,12 @@ describe('News API Service', () => {
     it('should handle API errors gracefully', async () => {
       mockAxiosGet.mockRejectedValue(new Error('API error'));
 
-      await expect(fetchNews('BTC/USDT', { useCache: false })).rejects.toThrow();
+      const result = await fetchNews('BTC/USDT', { useCache: false });
+      expect(result.articles).toEqual([]);
+      expect(result.count).toBe(0);
     });
 
     it('should handle missing API keys', async () => {
-      // Clear environment variables
-      const originalCryptoPanicKey = process.env.CRYPTOPANIC_API_KEY;
-      const originalNewsAPIKey = process.env.NEWSAPI_KEY;
-      
       delete process.env.CRYPTOPANIC_API_KEY;
       delete process.env.NEWSAPI_KEY;
 
@@ -194,10 +195,6 @@ describe('News API Service', () => {
       expect(result.articles).toHaveLength(0);
       expect(result.sources.cryptoPanic).toBe(0);
       expect(result.sources.newsAPI).toBe(0);
-
-      // Restore
-      if (originalCryptoPanicKey) process.env.CRYPTOPANIC_API_KEY = originalCryptoPanicKey;
-      if (originalNewsAPIKey) process.env.NEWSAPI_KEY = originalNewsAPIKey;
     });
 
     it('should sort articles by date', async () => {

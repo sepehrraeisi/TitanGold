@@ -28,22 +28,33 @@ jest.unstable_mockModule('../../services/logger.js', () => ({
 
 describe('Price Predictor Service', () => {
   
-  // Helper function to generate synthetic OHLCV data
-  function generateOHLCV(length, startPrice = 50000, trend = 0.001) {
+  function mulberry32(seed) {
+    let t = seed >>> 0;
+    return function next() {
+      t += 0x6D2B79F5;
+      let r = Math.imul(t ^ (t >>> 15), t | 1);
+      r ^= r + Math.imul(r ^ (r >>> 7), r | 61);
+      return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // Helper function to generate synthetic OHLCV data with a deterministic seeded series
+  function generateOHLCV(length, startPrice = 50000, trend = 0.001, seed = 20261228) {
     const data = [];
     let price = startPrice;
-    const baseTime = Date.now() - (length * 3600000); // Start from 'length' hours ago
+    const rng = mulberry32(seed);
+    const baseTime = 1_704_067_200_000 - (length * 3600000); // Fixed epoch, not Date.now()
     
     for (let i = 0; i < length; i++) {
-      const randomChange = (Math.random() - 0.5) * price * 0.02; // ±1% random
+      const randomChange = (rng() - 0.5) * price * 0.02; // ±1% deterministic noise
       const trendChange = price * trend; // Trend component
       price = price + randomChange + trendChange;
       
-      const high = price * (1 + Math.random() * 0.01);
-      const low = price * (1 - Math.random() * 0.01);
+      const high = price * (1 + rng() * 0.01);
+      const low = price * (1 - rng() * 0.01);
       const open = i > 0 ? data[i-1][4] : price;
       const close = price;
-      const volume = Math.random() * 1000000;
+      const volume = rng() * 1000000;
       
       data.push([baseTime + (i * 3600000), open, high, low, close, volume]);
     }
@@ -360,16 +371,17 @@ describe('Price Predictor Service', () => {
       let price = 50000;
       const baseTime = Date.now() - (100 * 3600000);
       
+      const rng = mulberry32(20261229);
       for (let i = 0; i < 100; i++) {
-        // High volatility: ±5% random swings
-        const randomChange = (Math.random() - 0.5) * price * 0.1;
+        // High volatility: ±5% deterministic swings
+        const randomChange = (rng() - 0.5) * price * 0.1;
         price = Math.max(price + randomChange, 10000); // Keep price positive
         
         const high = price * 1.05;
         const low = price * 0.95;
         const open = i > 0 ? ohlcv[i-1][4] : price;
         const close = price;
-        const volume = Math.random() * 1000000;
+        const volume = rng() * 1000000;
         
         ohlcv.push([baseTime + (i * 3600000), open, high, low, close, volume]);
       }

@@ -8,7 +8,6 @@ jest.unstable_mockModule('../../services/fetchers/apiFetcher.js', () => ({
 
 describe('Crawl Scheduling and Incremental Updates', () => {
     let query;
-    let pool;
     let dataFetcherService;
     let fetchFromApi;
 
@@ -22,7 +21,6 @@ describe('Crawl Scheduling and Incremental Updates', () => {
 
         const dbModule = await import('../../database/db.js');
         query = dbModule.query;
-        pool = dbModule.default;
 
         const serviceModule = await import('../../services/dataFetcher.js');
         dataFetcherService = serviceModule.dataFetcherService;
@@ -55,10 +53,7 @@ describe('Crawl Scheduling and Incremental Updates', () => {
 
             // Give a small delay for any pending async work
             await new Promise(resolve => setTimeout(resolve, 500));
-
-            if (pool) {
-                await pool.end();
-            }
+            // Keep the shared Jest worker pool open so parallel suites can reuse it.
         } catch (error) {
             console.error('Cleanup error:', error);
         }

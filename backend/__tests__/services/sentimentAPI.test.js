@@ -13,15 +13,62 @@
  * @jest-environment node
  */
 
-import { describe, test, expect, beforeEach } from '@jest/globals';
-import sentimentAPI from '../../services/sentimentAPI.js';
+import { describe, test, expect, beforeEach, jest } from '@jest/globals';
+
+const mockAxiosGet = jest.fn();
+jest.unstable_mockModule('axios', () => ({
+  default: { get: mockAxiosGet },
+  get: mockAxiosGet
+}));
+
+const sentimentAPI = (await import('../../services/sentimentAPI.js')).default;
 
 describe('Sentiment API Service', () => {
   beforeEach(() => {
-    // Clear cache before each test
     sentimentAPI.clearCache();
-    
-    // Reset environment variables
+    mockAxiosGet.mockReset();
+    mockAxiosGet.mockImplementation(async (url) => {
+      if (String(url).includes('api.twitter.com')) {
+        return {
+          data: {
+            data: [
+              { text: 'Bitcoin looks strong', created_at: '2026-01-07T12:00:00Z', public_metrics: { like_count: 4 } }
+            ]
+          }
+        };
+      }
+      if (String(url).includes('reddit.com')) {
+        return {
+          data: {
+            data: {
+              children: [
+                { data: { title: 'Bitcoin looks strong', selftext: 'bullish momentum', score: 10, ups: 10, num_comments: 2, subreddit: 'Bitcoin', created_utc: 1700000000, url: 'https://example.test/reddit' } }
+              ]
+            }
+          }
+        };
+      }
+      if (String(url).includes('cryptopanic')) {
+        return {
+          data: {
+            results: [
+              { title: 'Bitcoin ETF news', votes: { positive: 8, negative: 2, neutral: 1 } }
+            ]
+          }
+        };
+      }
+      if (String(url).includes('newsapi')) {
+        return {
+          data: {
+            articles: [
+              { title: 'Crypto markets rally', description: 'Markets showing strength' }
+            ]
+          }
+        };
+      }
+      return { data: { data: [] } };
+    });
+
     delete process.env.TWITTER_API_KEY;
     delete process.env.TWITTER_BEARER_TOKEN;
     delete process.env.NEWS_API_KEY;
@@ -110,8 +157,10 @@ describe('Sentiment API Service', () => {
     });
 
     test('should use cache for repeated requests', async () => {
+      process.env.TWITTER_BEARER_TOKEN = 'test-twitter-bearer';
       const result1 = await sentimentAPI.fetchTwitterSentiment('BTC', { timeframe: '24h' });
       const result2 = await sentimentAPI.fetchTwitterSentiment('BTC', { timeframe: '24h' });
+      delete process.env.TWITTER_BEARER_TOKEN;
       
       // Results should be identical (from cache)
       expect(result1.timestamp).toBe(result2.timestamp);
@@ -344,8 +393,10 @@ describe('Sentiment API Service', () => {
 
   describe('Caching', () => {
     test('should cache sentiment results', async () => {
+      process.env.TWITTER_BEARER_TOKEN = 'test-twitter-bearer';
       const result1 = await sentimentAPI.fetchTwitterSentiment('BTC', { timeframe: '24h' });
       const result2 = await sentimentAPI.fetchTwitterSentiment('BTC', { timeframe: '24h' });
+      delete process.env.TWITTER_BEARER_TOKEN;
       
       // Results should be identical (from cache)
       expect(result1.timestamp).toBe(result2.timestamp);
@@ -386,8 +437,15 @@ describe('Sentiment API Service', () => {
     }, 30000);
 
     test('should return consistent results for same input', async () => {
+      process.env.TWITTER_BEARER_TOKEN = 'test-twitter-bearer';
+      process.env.NEWS_API_KEY = 'test-news-key';
+      process.env.CRYPTOPANIC_API_KEY = 'test-cryptopanic-key';
+      sentimentAPI.clearCache();
       const result1 = await sentimentAPI.aggregateSentiment('BTC', {});
       const result2 = await sentimentAPI.aggregateSentiment('BTC', {});
+      delete process.env.TWITTER_BEARER_TOKEN;
+      delete process.env.NEWS_API_KEY;
+      delete process.env.CRYPTOPANIC_API_KEY;
       
       // Due to caching, should be identical
       expect(result1.aggregate_sentiment).toBe(result2.aggregate_sentiment);

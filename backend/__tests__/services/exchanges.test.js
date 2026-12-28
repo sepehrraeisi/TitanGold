@@ -145,6 +145,7 @@ describe('Exchange Abstraction Layer (BACKEND-020)', () => {
         timestamp: Date.now()
       });
 
+      mexc.mexcService.initializeExchange = jest.fn().mockResolvedValue(true);
       await mexc.initialize(null);
       const ticker = await mexc.fetchTicker(null, 'BTC/USDT');
       
@@ -158,6 +159,7 @@ describe('Exchange Abstraction Layer (BACKEND-020)', () => {
       
       // Mock failure
       mexc.mexcService.fetchTicker = jest.fn().mockRejectedValue(new Error('Network error'));
+      mexc.mexcService.initializeExchange = jest.fn().mockResolvedValue(true);
 
       await mexc.initialize(null);
       
@@ -167,7 +169,8 @@ describe('Exchange Abstraction Layer (BACKEND-020)', () => {
 
     it('should require userId for trading operations', async () => {
       const mexc = new MexcExchange();
-      
+      mexc.mexcService.initializeExchange = jest.fn().mockResolvedValue(true);
+
       await mexc.initialize(null);
       
       await expect(mexc.fetchBalance(null))

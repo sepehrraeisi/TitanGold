@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
 import { validate, getEnvVar, configSchema } from '../../config/schema.js';
 
 describe('Configuration Schema and Validation (INFRA-008)', () => {

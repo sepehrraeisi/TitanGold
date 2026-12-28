@@ -45,10 +45,15 @@ const {
   startTracking,
   stopTracking,
   fetchOrderStatus,
+  fetchMultipleOrders,
   getOpenOrders,
   getOrderHistory,
+  pollOrderStatus,
   getTrackingInfo,
   getAllTrackedOrders,
+  getTrackedOrderHistory,
+  monitorOrderUntilComplete,
+  checkPartialFills,
   clearOrderHistory,
   clearTrackedOrders
 } = orderTracker;
@@ -117,6 +122,26 @@ describe('Order Tracker Service', () => {
       expect(info.orderId).toBe('order456');
       expect(info.symbol).toBe('BTC/USDT');
       expect(info.status).toBe('open');
+    });
+
+    test('should honor custom poll options and remaining fallback', async () => {
+      mexcService.exchange.fetchOrder.mockResolvedValue({
+        id: 'order-opt',
+        symbol: 'BTC/USDT',
+        amount: 1,
+        filled: 1,
+        remaining: 0,
+        status: 'open',
+        timestamp: Date.now(),
+      });
+      const result = await startTracking(1, 'order-opt', 'BTC/USDT', {
+        pollInterval: 1000,
+        maxChecks: 3,
+        callbacks: { onStatusChange: jest.fn() },
+      });
+      expect(result.trackingInfo.pollInterval).toBe(1000);
+      expect(result.trackingInfo.maxChecks).toBe(3);
+      expect(result.trackingInfo.remaining).toBe(1);
     });
     
   });
@@ -192,7 +217,31 @@ describe('Order Tracker Service', () => {
         fetchOrderStatus(1, 'invalid', 'BTC/USDT')
       ).rejects.toThrow('Order not found');
     });
+
+    test('should compute remaining when exchange omits it', async () => {
+      mexcService.exchange.fetchOrder.mockResolvedValue({
+        id: 'order-rem',
+        symbol: 'BTC/USDT',
+        amount: 2,
+        filled: 0.5,
+        status: 'open',
+      });
+      const order = await fetchOrderStatus(1, 'order-rem', 'BTC/USDT');
+      expect(order.remaining).toBe(1.5);
+      expect(order.filled).toBe(0.5);
+    });
     
+  });
+
+  describe('fetchMultipleOrders()', () => {
+    test('returns success and failure rows without aborting the batch', async () => {
+      mexcService.exchange.fetchOrder
+        .mockResolvedValueOnce({ id: 'ok-1', symbol: 'BTC/USDT', amount: 1, filled: 0, status: 'open' })
+        .mockRejectedValueOnce(new Error('missing'));
+      const results = await fetchMultipleOrders(1, ['ok-1', 'bad-1'], 'BTC/USDT');
+      expect(results[0].success).toBe(true);
+      expect(results[1]).toMatchObject({ success: false, orderId: 'bad-1' });
+    });
   });
   
   describe('getOpenOrders()', () => {
@@ -250,6 +299,11 @@ describe('Order Tracker Service', () => {
       await getOrderHistory(1, 'BTC/USDT');
       
       expect(mexcService.exchange.fetchOrders).toHaveBeenCalledWith('BTC/USDT', undefined, 100);
+    });
+
+    test('should rethrow history fetch errors', async () => {
+      mexcService.exchange.fetchOrders.mockRejectedValue(new Error('history down'));
+      await expect(getOrderHistory(1, 'BTC/USDT')).rejects.toThrow('history down');
     });
     
   });
@@ -373,6 +427,182 @@ describe('Order Tracker Service', () => {
     });
     
   });
+
+  describe('pollOrderStatus()', () => {
+    const openOrder = {
+      id: 'poll-1',
+      symbol: 'BTC/USDT',
+      amount: 1,
+      filled: 0,
+      remaining: 1,
+      status: 'open',
+    };
+
+    test('throws when the order is not tracked', async () => {
+      await expect(pollOrderStatus('missing')).rejects.toThrow('Order not being tracked');
+    });
+
+    test('records unchanged polls and invokes fill/partial/cancel callbacks', async () => {
+      const onStatusChange = jest.fn();
+      const onFillChange = jest.fn();
+      const onFilled = jest.fn();
+      const onPartialFill = jest.fn();
+      const onCancelled = jest.fn();
+
+      mexcService.exchange.fetchOrder.mockResolvedValue(openOrder);
+      await startTracking(1, 'poll-1', 'BTC/USDT', {
+        callbacks: { onStatusChange, onFillChange, onFilled, onPartialFill, onCancelled },
+      });
+
+      const unchanged = await pollOrderStatus('poll-1');
+      expect(unchanged.statusChanged).toBe(false);
+      expect(unchanged.fillChanged).toBe(false);
+
+      mexcService.exchange.fetchOrder.mockResolvedValue({
+        ...openOrder,
+        filled: 0.4,
+        remaining: 0.6,
+        status: 'open',
+      });
+      const partial = await pollOrderStatus('poll-1');
+      expect(partial.fillChanged).toBe(true);
+      expect(onPartialFill).toHaveBeenCalled();
+      expect(onFillChange).toHaveBeenCalled();
+
+      mexcService.exchange.fetchOrder.mockResolvedValue({
+        ...openOrder,
+        filled: 1,
+        remaining: 0,
+        status: 'filled',
+      });
+      const filled = await pollOrderStatus('poll-1');
+      expect(filled.statusChanged).toBe(true);
+      expect(onFilled).toHaveBeenCalled();
+      expect(getTrackingInfo('poll-1')).toBeNull();
+
+      mexcService.exchange.fetchOrder.mockResolvedValue({ ...openOrder, id: 'poll-cancel' });
+      await startTracking(1, 'poll-cancel', 'BTC/USDT', { callbacks: { onCancelled } });
+      mexcService.exchange.fetchOrder.mockResolvedValue({
+        ...openOrder,
+        id: 'poll-cancel',
+        status: 'cancelled',
+      });
+      await pollOrderStatus('poll-cancel');
+      expect(onCancelled).toHaveBeenCalled();
+      expect(getTrackedOrderHistory('poll-cancel')).toBeTruthy();
+    });
+
+    test('swallows callback errors and continues', async () => {
+      mexcService.exchange.fetchOrder.mockResolvedValue(openOrder);
+      await startTracking(1, 'poll-err', 'BTC/USDT', {
+        callbacks: {
+          onStatusChange: jest.fn(async () => {
+            throw new Error('status cb');
+          }),
+          onFillChange: jest.fn(async () => {
+            throw new Error('fill cb');
+          }),
+          onFilled: jest.fn(async () => {
+            throw new Error('filled cb');
+          }),
+          onPartialFill: jest.fn(async () => {
+            throw new Error('partial cb');
+          }),
+          onCancelled: jest.fn(async () => {
+            throw new Error('cancel cb');
+          }),
+        },
+      });
+      mexcService.exchange.fetchOrder.mockResolvedValue({
+        ...openOrder,
+        id: 'poll-err',
+        filled: 0.2,
+        remaining: 0.8,
+      });
+      await expect(pollOrderStatus('poll-err')).resolves.toMatchObject({ success: true });
+    });
+  });
+
+  describe('getTrackedOrderHistory()', () => {
+    test('returns one order or the full history list', async () => {
+      mexcService.exchange.fetchOrder.mockResolvedValue({
+        id: 'hist-1',
+        symbol: 'BTC/USDT',
+        amount: 1,
+        filled: 0,
+        remaining: 1,
+        status: 'open',
+      });
+      await startTracking(1, 'hist-1', 'BTC/USDT');
+      stopTracking('hist-1');
+      expect(getTrackedOrderHistory('hist-1').orderId).toBe('hist-1');
+      expect(getTrackedOrderHistory('missing')).toBeNull();
+      expect(getTrackedOrderHistory()).toHaveLength(1);
+    });
+  });
+
+  describe('monitorOrderUntilComplete()', () => {
+    test('returns when the mocked order reaches a terminal filled state', async () => {
+      mexcService.exchange.fetchOrder
+        .mockResolvedValueOnce({
+          id: 'mon-1',
+          symbol: 'BTC/USDT',
+          amount: 1,
+          filled: 0,
+          remaining: 1,
+          status: 'open',
+        })
+        .mockResolvedValue({
+          id: 'mon-1',
+          symbol: 'BTC/USDT',
+          amount: 1,
+          filled: 1,
+          remaining: 0,
+          status: 'filled',
+        });
+      const result = await monitorOrderUntilComplete(1, 'mon-1', 'BTC/USDT', {
+        pollInterval: 1,
+        timeout: 200,
+      });
+      expect(result.success).toBe(true);
+      expect(result.order.status).toBe('filled');
+    });
+
+    test('returns timeout when the mocked order stays open', async () => {
+      mexcService.exchange.fetchOrder.mockResolvedValue({
+        id: 'mon-timeout',
+        symbol: 'BTC/USDT',
+        amount: 1,
+        filled: 0,
+        remaining: 1,
+        status: 'open',
+      });
+      const result = await monitorOrderUntilComplete(1, 'mon-timeout', 'BTC/USDT', {
+        pollInterval: 5,
+        timeout: 20,
+      });
+      expect(result.success).toBe(false);
+      expect(result.timeout).toBe(true);
+    });
+  });
+
+  describe('checkPartialFills()', () => {
+    test('reports partial fill state and per-order errors', async () => {
+      mexcService.exchange.fetchOrder
+        .mockResolvedValueOnce({
+          id: 'pf-1',
+          symbol: 'BTC/USDT',
+          amount: 1,
+          filled: 0.3,
+          remaining: 0.7,
+          status: 'open',
+        })
+        .mockRejectedValueOnce(new Error('gone'));
+      const results = await checkPartialFills(1, ['pf-1', 'pf-2'], 'BTC/USDT');
+      expect(results[0].isPartiallyFilled).toBe(true);
+      expect(results[1].error).toBe('gone');
+    });
+  });
   
   describe('Error Handling', () => {
     
@@ -392,6 +622,13 @@ describe('Order Tracker Service', () => {
       ).rejects.toThrow('API error');
     });
     
+  });
+
+  describe('default export', () => {
+    test('exposes tracker operations', () => {
+      expect(orderTracker.default.startTracking).toBe(startTracking);
+      expect(orderTracker.default.checkPartialFills).toBe(checkPartialFills);
+    });
   });
   
 });
