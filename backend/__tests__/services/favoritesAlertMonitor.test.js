@@ -21,6 +21,33 @@ let userId;
 let favoriteId;
 let alertId;
 let belowAlertId;
+let inflightChecks = 0;
+const originalCheckAlerts = favoritesAlertMonitor.checkAlerts.bind(favoritesAlertMonitor);
+favoritesAlertMonitor.checkAlerts = async (...args) => {
+  inflightChecks += 1;
+  try {
+    return await originalCheckAlerts(...args);
+  } finally {
+    inflightChecks -= 1;
+  }
+};
+
+async function drainMonitorChecks() {
+  const deadline = Date.now() + 2000;
+  while (inflightChecks > 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+async function reactivateFixtureAlerts() {
+  if (!alertId || !belowAlertId) return;
+  await query(
+    `UPDATE favorite_alerts
+        SET is_active = true, triggered_at = NULL, triggered_price = NULL
+      WHERE id = ANY($1::int[])`,
+    [[alertId, belowAlertId]],
+  );
+}
 
 describe('favoritesAlertMonitor', () => {
   beforeAll(async () => {
@@ -57,13 +84,21 @@ describe('favoritesAlertMonitor', () => {
     belowAlertId = below.rows[0].id;
   }, 30000);
 
-  afterEach(() => {
+  beforeEach(async () => {
     favoritesAlertMonitor.stop();
+    await drainMonitorChecks();
+    await reactivateFixtureAlerts();
+  });
+
+  afterEach(async () => {
+    favoritesAlertMonitor.stop();
+    await drainMonitorChecks();
   });
 
   afterAll(async () => {
     try {
       favoritesAlertMonitor.stop();
+      await drainMonitorChecks();
       if (userId) {
         await query(`DELETE FROM favorite_alerts WHERE user_id = $1`, [userId]);
         await query(`DELETE FROM favorites WHERE user_id = $1`, [userId]);

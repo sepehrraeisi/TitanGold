@@ -1,6 +1,36 @@
 import { query } from '../database/db.js';
 import { logger } from '../services/logger.js';
 
+const REQUEST_LOG_INFLIGHT_KEY = Symbol.for('titangold.requestLogger.inflight');
+
+function getInflightState() {
+  if (!globalThis[REQUEST_LOG_INFLIGHT_KEY]) {
+    globalThis[REQUEST_LOG_INFLIGHT_KEY] = { pending: new Set() };
+  }
+  return globalThis[REQUEST_LOG_INFLIGHT_KEY];
+}
+
+function trackInsert(insertPromise) {
+  const state = getInflightState();
+  state.pending.add(insertPromise);
+  insertPromise.finally(() => {
+    state.pending.delete(insertPromise);
+  });
+  return insertPromise;
+}
+
+/**
+ * Await in-flight request_logs inserts without ending the shared pool.
+ * Test teardown uses this drain; production HTTP responses remain asynchronous.
+ */
+export async function drainRequestLogs() {
+  const state = globalThis[REQUEST_LOG_INFLIGHT_KEY];
+  if (!state) return;
+  while (state.pending.size > 0) {
+    await Promise.allSettled([...state.pending]);
+  }
+}
+
 /**
  * Request logging middleware
  * Logs all API requests to request_logs table
@@ -29,8 +59,8 @@ export const requestLogger = (req, res, next) => {
 
     // Log to database (async, don't block response)
     const userId = req.user?.id || null;
-    
-    query(
+
+    const insertPromise = query(
       `INSERT INTO request_logs (method, path, status, duration_ms, user_id)
        VALUES ($1, $2, $3, $4, $5)`,
       [req.method, cleanPath, res.statusCode, durationMs, userId]
@@ -38,6 +68,7 @@ export const requestLogger = (req, res, next) => {
       // Don't throw - just log the error
       logger.error('Request logger error:', err);
     });
+    trackInsert(insertPromise);
   });
 
   next();

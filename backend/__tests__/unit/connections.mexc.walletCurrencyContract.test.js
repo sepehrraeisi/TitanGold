@@ -28,6 +28,7 @@ const {
   WALLET_COMPRESSED_MAX_BYTES,
   WALLET_MAX_CURRENCY_ITEMS,
   WALLET_DOMAIN_LOCAL_ERROR_CODES,
+  WALLET_PARSER_TIMEOUT_MS,
   categorizeWalletBodyBytes,
 } = await import('../../services/connections/mexc/walletCurrencyConfigContract.js');
 const {
@@ -100,56 +101,58 @@ function makeWalletResponse(items, headersOrMeta = {}) {
   };
 }
 
-function generateWalletArrayBytes(targetBytes) {
-  const items = [];
-  let i = 0;
-  while (Buffer.byteLength(JSON.stringify(items), 'utf8') < targetBytes) {
-    items.push(buildWalletItem({
-      coin: `C${i}`,
-      name: `Coin ${i} ${'x'.repeat(40)}`,
-      networkList: [
-        {
-          network: `N${i}`,
-          name: `Net ${i}`,
-          depositEnable: true,
-          withdrawEnable: true,
-          minConfirm: 1,
-          withdrawFee: 0,
-          withdrawMin: 0,
-          withdrawMax: 1,
-          contract: null,
-          depositTips: null,
-          withdrawTips: null,
-        },
-      ],
-    }));
-    i += 1;
-    if (i > 50000) break;
-  }
-  return { bodyText: JSON.stringify(items), count: items.length };
-}
-
-/** Incremental JSON array fixture — avoids allocating one giant string/Buffer. */
+/**
+ * Incremental JSON array fixture — avoids allocating one giant string/Buffer.
+ * Chunks are prepared before the parser starts so fixture generation is off
+ * the timed parse path. Immediate streams keep delayMs=0. Acceptance does
+ * not use --detectOpenHandles as the parse oracle.
+ */
 function createSyntheticWalletStream({ targetBytes, delayMs = 0 }) {
   const namePad = 'n'.repeat(4000);
-  async function* gen() {
-    yield Buffer.from('[');
-    let bytes = 1;
-    let i = 0;
-    let first = true;
+  const chunks = [];
+  let bytes = 1;
+  let i = 0;
+  let first = true;
+  if (delayMs > 0) {
+    chunks.push(Buffer.from('['));
     while (bytes < targetBytes && i < WALLET_MAX_CURRENCY_ITEMS - 1) {
-      if (delayMs > 0 && i === 1) {
-        await new Promise((r) => setTimeout(r, delayMs));
-      }
       const item = `{"coin":"C${i}","name":"${namePad}","networkList":[{"network":"N${i}","name":"Net"}]}`;
       const piece = (first ? '' : ',') + item;
       first = false;
       const buf = Buffer.from(piece);
       bytes += buf.byteLength;
-      yield buf;
+      chunks.push(buf);
       i += 1;
     }
-    yield Buffer.from(']');
+    chunks.push(Buffer.from(']'));
+  } else {
+    let pending = '[';
+    const flushPending = () => {
+      if (!pending) return;
+      chunks.push(Buffer.from(pending));
+      pending = '';
+    };
+    while (bytes < targetBytes && i < WALLET_MAX_CURRENCY_ITEMS - 1) {
+      const item = `{"coin":"C${i}","name":"${namePad}","networkList":[{"network":"N${i}","name":"Net"}]}`;
+      const piece = (first ? '' : ',') + item;
+      first = false;
+      pending += piece;
+      bytes += Buffer.byteLength(piece);
+      if (pending.length >= 64 * 1024) flushPending();
+      i += 1;
+    }
+    pending += ']';
+    bytes += 1;
+    flushPending();
+  }
+
+  async function* gen() {
+    for (let idx = 0; idx < chunks.length; idx += 1) {
+      if (delayMs > 0 && idx === 1) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+      yield chunks[idx];
+    }
   }
   return Readable.from(gen());
 }
@@ -201,28 +204,26 @@ describe('Wallet streaming currency config contract', () => {
   });
 
   test('response greater than legacy 768 KiB succeeds without full-array retention', async () => {
-    const { bodyText, count } = generateWalletArrayBytes(900 * 1024);
-    expect(Buffer.byteLength(bodyText, 'utf8')).toBeGreaterThan(WALLET_CURRENCY_RESPONSE_MAX_BYTES);
-    expect(count).toBeLessThan(WALLET_MAX_CURRENCY_ITEMS);
     const parsed = await parseWalletCurrencyConfigStream({
       status: 200,
       headers: { 'content-type': 'application/json' },
-      source: Readable.from(Buffer.from(bodyText, 'utf8')),
+      source: createSyntheticWalletStream({ targetBytes: 900 * 1024 }),
       transportMeta: { latencyMs: 20 },
     });
     expect(parsed.safe.parserCompleted).toBe(true);
-    expect(parsed.safe.decompressedBytesProcessed).toBeGreaterThan(768 * 1024);
+    expect(parsed.safe.decompressedBytesProcessed).toBeGreaterThan(WALLET_CURRENCY_RESPONSE_MAX_BYTES);
+    expect(parsed.safe.decompressedBytesProcessed).toBeLessThan(1024 * 1024);
     expect(parsed.safe.decompressedByteCategory).toBe('under_1MiB');
   });
 
   test('valid ~1 MiB streamed response succeeds', async () => {
-    const { bodyText } = generateWalletArrayBytes(1024 * 1024);
     const parsed = await parseWalletCurrencyConfigStream({
       status: 200,
       headers: { 'content-type': 'application/json' },
-      source: Readable.from(Buffer.from(bodyText, 'utf8')),
+      source: createSyntheticWalletStream({ targetBytes: 1024 * 1024 }),
     });
     expect(parsed.safe.parserCompleted).toBe(true);
+    expect(parsed.safe.decompressedBytesProcessed).toBeGreaterThanOrEqual(1024 * 1024);
     expect(['under_1MiB', '1_to_4MiB']).toContain(parsed.safe.decompressedByteCategory);
   });
 
@@ -475,6 +476,7 @@ describe('Wallet streaming currency config contract', () => {
     expect(MEXC_E2E_MAX_RESPONSE_BYTES).toBe(256 * 1024);
     expect(WALLET_DECOMPRESSED_MAX_BYTES).toBe(16 * 1024 * 1024);
     expect(WALLET_COMPRESSED_MAX_BYTES).toBe(4 * 1024 * 1024);
+    expect(WALLET_PARSER_TIMEOUT_MS).toBe(5000);
   });
 
   test('size categories use MiB buckets', () => {

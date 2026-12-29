@@ -204,6 +204,14 @@ describe('Data Hub Integration Tests', () => {
             sourceToDelete = response.body.id;
         });
 
+        afterEach(async () => {
+            // Soft-deleted inventory rows must not accumulate past the list page size.
+            if (sourceToDelete) {
+                await query('DELETE FROM data_sources WHERE id = $1', [sourceToDelete]);
+                sourceToDelete = null;
+            }
+        });
+
         test('DELETE /api/v1/data-sources/:id - Should soft-delete source (set is_active=false)', async () => {
             const response = await request(app)
                 .delete(`/api/v1/data-sources/${sourceToDelete}`)

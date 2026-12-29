@@ -96,9 +96,11 @@ export default {
   ],
   
   // Setup files
-  // setupFilesAfterEnv: ['<rootDir>/__tests__/setup.js'], // Uncomment if needed
+  setupFilesAfterEnv: ['<rootDir>/__tests__/setup.js'],
   
-  // Maximum number of concurrent workers
+  // Maximum number of concurrent workers.
+  // Default bounded parallel execution: 50% of available CPUs, retaining
+  // at least two workers on the intended GitHub 4-vCPU runner class.
   maxWorkers: '50%',
   
   // Notify on test completion

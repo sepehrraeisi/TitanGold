@@ -4,6 +4,7 @@
 import { describe, expect, it, jest, beforeEach, afterEach } from '@jest/globals';
 import express from 'express';
 import http from 'node:http';
+import net from 'node:net';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,9 +30,224 @@ jest.unstable_mockModule('../../middleware/auth.js', () => ({
 }));
 
 const { default: tecpControlCenterRouter } = await import('../../routes/tecpControlCenter.js');
+const { createTaskManager, createS5ProductOrchestrator } = await import('../../../tecp-task-manager/src/taskManager.js');
+const { makeIsolatedRoot, freezeAndSign, logical } = await import('../../../tecp-s5-runtime/test/fixture.mjs');
+const { writeInstallationBaseline, installationBaselinePath } = await import('../../../tecp-s5-runtime/src/installationBaseline.js');
+const { s5RuntimePaths } = await import('../../../tecp-s5-runtime/src/osPrincipal.js');
+
+const liveChildren = new Set();
+const liveSockets = new Set();
+const tempRoots = new Set();
 
 function tokenFor(user) {
   return Buffer.from(JSON.stringify(user), 'utf8').toString('base64url');
+}
+
+async function fetchBound(url, options = {}, timeoutMs = 8000) {
+  return fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
+}
+
+function trackChild(child) {
+  if (!child) return child;
+  liveChildren.add(child);
+  child.once('close', () => liveChildren.delete(child));
+  return child;
+}
+
+function trackTempRoot(root) {
+  if (root) tempRoots.add(root);
+  return root;
+}
+
+function childPids(pid) {
+  if (!pid) return [];
+  const listed = spawnSync('ps', ['-o', 'pid=', '--ppid', String(pid)], { encoding: 'utf8' });
+  return String(listed.stdout || '').trim().split(/\s+/).filter(Boolean).map((value) => Number(value));
+}
+
+function pidAlive(pid) {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    if (!err || err.code === 'ESRCH') return false;
+    try {
+      execFileSync('sudo', ['-n', 'kill', '-0', String(pid)], { timeout: 3000 });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function killPidTree(pid, signal = 'SIGTERM') {
+  if (!pid) return;
+  for (const childPid of childPids(pid)) killPidTree(childPid, signal);
+  try { process.kill(pid, signal); } catch { /* already exited or unprivileged */ }
+  if (!pidAlive(pid)) return;
+  try {
+    execFileSync('sudo', ['-n', 'kill', `-${signal === 'SIGKILL' ? 'KILL' : 'TERM'}`, String(pid)], { timeout: 3000 });
+  } catch {
+    // GitHub runners and non-root children do not need sudo.
+  }
+}
+
+function killChildProcess(child, signal = 'SIGTERM') {
+  if (!child) return;
+  try { child.kill(signal); } catch { /* already exited or unprivileged */ }
+  killPidTree(child.pid, signal);
+}
+
+function reapIsolatedRootProcesses(root, signal = 'SIGTERM') {
+  if (!root) return;
+  const listed = spawnSync('ps', ['-eo', 'pid=,cmd='], { encoding: 'utf8' });
+  for (const line of String(listed.stdout || '').split('\n')) {
+    if (!line.includes(root)) continue;
+    const pid = Number(line.trim().split(/\s+/)[0]);
+    if (!pid || pid === process.pid) continue;
+    killPidTree(pid, signal);
+  }
+}
+
+function waitForRootSocket(socketPath, timeoutMs = 4000) {
+  const script = [
+    'import os, stat, sys, time',
+    'path = sys.argv[1]',
+    'deadline = time.time() + float(sys.argv[2])',
+    'while time.time() < deadline:',
+    '    try:',
+    '        if stat.S_ISSOCK(os.stat(path).st_mode):',
+    '            sys.exit(0)',
+    '    except FileNotFoundError:',
+    '        pass',
+    '    time.sleep(0.05)',
+    'sys.exit(1)',
+  ].join('\n');
+  const result = spawnSync(
+    'sudo',
+    ['-n', 'python3', '-c', script, socketPath, String(timeoutMs / 1000)],
+    { timeout: timeoutMs + 1000 },
+  );
+  return result.status === 0;
+}
+
+async function waitUntil(predicate, { attempts = 100, intervalMs = 20 } = {}) {
+  for (let i = 0; i < attempts; i += 1) {
+    if (await predicate()) return true;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  return Boolean(await predicate());
+}
+
+async function waitForChildClose(child, timeoutMs = 2000) {
+  if (!child || child.exitCode != null || child.signalCode != null) return;
+  await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      killChildProcess(child, 'SIGKILL');
+      resolve();
+    }, timeoutMs);
+    child.once('close', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+async function socketAccepting(socketPath) {
+  if (!socketPath) return false;
+  return new Promise((resolve) => {
+    const socket = net.createConnection(socketPath);
+    const finish = (ok) => {
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(250, () => finish(false));
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+  });
+}
+
+async function runNodeCli(args, env, timeoutMs = 10000) {
+  const childEnv = { ...env };
+  delete childEnv.NODE_OPTIONS;
+  const child = trackChild(spawn(process.execPath, args, {
+    env: childEnv,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }));
+  let stdout = '';
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  const closed = await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      killChildProcess(child, 'SIGKILL');
+      resolve(null);
+    }, timeoutMs);
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      resolve(code);
+    });
+    child.once('error', () => {
+      clearTimeout(timer);
+      resolve(null);
+    });
+  });
+  if (closed == null) {
+    await waitForChildClose(child, 1000);
+    return { code: child.exitCode, stdout };
+  }
+  return { code: closed, stdout };
+}
+
+async function closeHttpServer(server) {
+  if (typeof server.closeIdleConnections === 'function') {
+    server.closeIdleConnections();
+  }
+  await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (typeof server.closeAllConnections === 'function') {
+        server.closeAllConnections();
+      }
+      resolve();
+    }, 1000);
+    server.close(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+async function reapTrackedChildren() {
+  liveSockets.clear();
+  const children = [...liveChildren];
+  for (const child of children) killChildProcess(child, 'SIGTERM');
+  await Promise.all(children.map((child) => waitForChildClose(child, 2000)));
+  liveChildren.clear();
+}
+
+async function removeTrackedTempRoots() {
+  const roots = [...tempRoots];
+  tempRoots.clear();
+  for (const root of roots) {
+    try {
+      await fsp.rm(root, { recursive: true, force: true });
+    } catch {
+      try {
+        execFileSync('chmod', ['-R', 'u+rwX', root], { timeout: 15_000 });
+      } catch {
+        // Containment may already have restored or removed the isolated tree.
+      }
+      try {
+        await fsp.rm(root, { recursive: true, force: true });
+      } catch {
+        try {
+          execFileSync('sudo', ['-n', 'rm', '-rf', root], { timeout: 15_000 });
+        } catch {
+          // Isolated root may already be gone.
+        }
+      }
+    }
+  }
 }
 
 async function withServer(fn) {
@@ -44,42 +260,65 @@ async function withServer(fn) {
   try {
     await fn(`http://127.0.0.1:${port}`);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeHttpServer(server);
   }
 }
 
 describe('TECP Control Center security boundary', () => {
   const originalOwner = process.env.TECP_OWNER_USER_ID;
   const originalDir = process.env.TECP_S5_TASK_MANAGER_DATA_DIR;
+  const originalIsolated = process.env.TECP_S5_ISOLATED_TEST;
+  const originalRoot = process.env.TECP_S5_TEST_ROOT;
+  const originalBaseline = process.env.TECP_S5_TEST_BASELINE_SHA;
 
-  beforeEach(() => {
-    mockQuery.mockReset();
-    mockQuery.mockResolvedValue({ rows: [{ token: 'ok' }] });
-    delete process.env.TECP_OWNER_USER_ID;
-    delete process.env.TECP_S5_TASK_MANAGER_DATA_DIR;
-    delete process.env.TECP_TASK_MANAGER_DATA_DIR;
-    delete process.env.TECP_S5_OFFLINE_FIXTURE;
-    delete process.env.TECP_MAILBOX_ALLOWLISTED_AUTHORS;
-    delete process.env.TECP_MAILBOX_DEFAULT_AUTHOR;
-  });
-
-  afterEach(() => {
+  function restoreControlCenterEnv() {
     if (originalOwner === undefined) delete process.env.TECP_OWNER_USER_ID;
     else process.env.TECP_OWNER_USER_ID = originalOwner;
     if (originalDir === undefined) delete process.env.TECP_S5_TASK_MANAGER_DATA_DIR;
     else process.env.TECP_S5_TASK_MANAGER_DATA_DIR = originalDir;
+    if (originalIsolated === undefined) delete process.env.TECP_S5_ISOLATED_TEST;
+    else process.env.TECP_S5_ISOLATED_TEST = originalIsolated;
+    if (originalRoot === undefined) delete process.env.TECP_S5_TEST_ROOT;
+    else process.env.TECP_S5_TEST_ROOT = originalRoot;
+    if (originalBaseline === undefined) delete process.env.TECP_S5_TEST_BASELINE_SHA;
+    else process.env.TECP_S5_TEST_BASELINE_SHA = originalBaseline;
+    delete process.env.TECP_TASK_MANAGER_DATA_DIR;
+    delete process.env.TECP_S5_OWNER_SESSION_VERIFY_URL;
+    delete process.env.TECP_S5_BRIDGE_SOCKET;
+    delete process.env.TECP_S5_BRIDGE_HANDLER;
+    delete process.env.TECP_LINEAR_TEAM_ID;
+    delete process.env.TECP_LINEAR_PROJECT_ID;
+    delete process.env.TECP_S5_GITHUB_API_BASE;
+    delete process.env.TECP_S5_LINEAR_API_BASE;
+    delete process.env.TECP_S5_OFFLINE_FIXTURE;
+    delete process.env.TECP_MAILBOX_ALLOWLISTED_AUTHORS;
+    delete process.env.TECP_MAILBOX_DEFAULT_AUTHOR;
+  }
+
+  beforeEach(() => {
+    mockQuery.mockReset();
+    mockQuery.mockResolvedValue({ rows: [{ token: 'ok' }] });
+    restoreControlCenterEnv();
+    delete process.env.TECP_OWNER_USER_ID;
+    delete process.env.TECP_S5_TASK_MANAGER_DATA_DIR;
+  });
+
+  afterEach(async () => {
+    await reapTrackedChildren();
+    restoreControlCenterEnv();
+    await removeTrackedTempRoots();
   });
 
   it('requires authentication for observation', async () => {
     await withServer(async (base) => {
-      const res = await fetch(`${base}/tecp/observation`);
+      const res = await fetchBound(`${base}/tecp/observation`);
       expect(res.status).toBe(401);
     });
   });
 
   it('allows read-only observation for an authenticated valid session', async () => {
     await withServer(async (base) => {
-      const res = await fetch(`${base}/tecp/observation`, {
+      const res = await fetchBound(`${base}/tecp/observation`, {
         headers: { Authorization: `Bearer ${tokenFor({ id: 'viewer-1', role: 'Viewer' })}` },
       });
       expect(res.status).toBe(200);
@@ -93,7 +332,7 @@ describe('TECP Control Center security boundary', () => {
 
   it('fail-closes management when Owner identity is unresolved', async () => {
     await withServer(async (base) => {
-      const res = await fetch(`${base}/tecp/manage/tasks`, {
+      const res = await fetchBound(`${base}/tecp/manage/tasks`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${tokenFor({ id: 'admin-1', role: 'admin' })}`,
@@ -110,7 +349,7 @@ describe('TECP Control Center security boundary', () => {
   it('returns application role admin for the bound Owner session', async () => {
     process.env.TECP_OWNER_USER_ID = 'owner-42';
     await withServer(async (base) => {
-      const res = await fetch(`${base}/tecp/session/owner`, {
+      const res = await fetchBound(`${base}/tecp/session/owner`, {
         headers: { Authorization: `Bearer ${tokenFor({ id: 'owner-42', role: 'admin' })}` },
       });
       expect(res.status).toBe(200);
@@ -123,7 +362,7 @@ describe('TECP Control Center security boundary', () => {
   it('rejects display role Admin even for the bound Owner id', async () => {
     process.env.TECP_OWNER_USER_ID = 'owner-42';
     await withServer(async (base) => {
-      const res = await fetch(`${base}/tecp/session/owner`, {
+      const res = await fetchBound(`${base}/tecp/session/owner`, {
         headers: { Authorization: `Bearer ${tokenFor({ id: 'owner-42', role: 'Admin' })}` },
       });
       expect(res.status).toBe(403);
@@ -134,7 +373,7 @@ describe('TECP Control Center security boundary', () => {
   it('rejects Admin role without Owner identity binding', async () => {
     process.env.TECP_OWNER_USER_ID = 'owner-42';
     await withServer(async (base) => {
-      const res = await fetch(`${base}/tecp/manage/stop`, {
+      const res = await fetchBound(`${base}/tecp/manage/stop`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${tokenFor({ id: 'admin-1', role: 'admin' })}`,
@@ -152,7 +391,7 @@ describe('TECP Control Center security boundary', () => {
     process.env.TECP_OWNER_USER_ID = 'owner-42';
     process.env.TECP_S5_TASK_MANAGER_DATA_DIR = '/tmp/tecp-s5-cc-test-unused';
     await withServer(async (base) => {
-      const res = await fetch(`${base}/tecp/manage/tasks`, {
+      const res = await fetchBound(`${base}/tecp/manage/tasks`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${tokenFor({ id: 'owner-42', role: 'admin' })}`,
@@ -172,7 +411,7 @@ describe('TECP Control Center security boundary', () => {
   });
 
   it('runs the connected offline product workflow through Control Center entrypoints', async () => {
-    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-cc-'));
+    const dir = trackTempRoot(await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-cc-')));
     process.env.TECP_OWNER_USER_ID = 'owner-42';
     process.env.TECP_S5_TASK_MANAGER_DATA_DIR = dir;
     process.env.TECP_S5_OFFLINE_FIXTURE = '1';
@@ -191,7 +430,7 @@ describe('TECP Control Center security boundary', () => {
     };
     try {
       await withServer(async (base) => {
-        const ingest = await fetch(`${base}/tecp/mailbox/ingest`, {
+        const ingest = await fetchBound(`${base}/tecp/mailbox/ingest`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -199,7 +438,7 @@ describe('TECP Control Center security boundary', () => {
             author: 'sepehrraeisi',
             body: JSON.stringify(spec),
           }),
-        });
+        }, 20000);
         expect(ingest.status).toBe(200);
         const ingested = await ingest.json();
         expect(ingested.ok).toBe(true);
@@ -208,7 +447,6 @@ describe('TECP Control Center security boundary', () => {
         expect(ingested.task.pendingOwnerAuthorization).toBe(true);
         expect(ingested.executionAuthorized).toBe(false);
         expect(ingested.mailboxReceiptIsExecutionAuthority).toBe(false);
-        const { createTaskManager } = await import('../../../tecp-task-manager/src/taskManager.js');
         const claimManager = await createTaskManager({ dataDir: dir });
         try {
           const prematureClaim = await claimManager.claim({ taskId: 's5-wf-1', actorId: 'tecp-s5-1' });
@@ -218,11 +456,11 @@ describe('TECP Control Center security boundary', () => {
           await claimManager.close();
         }
 
-        const premature = await fetch(`${base}/tecp/manage/dispatch`, {
+        const premature = await fetchBound(`${base}/tecp/manage/dispatch`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'DISPATCH', decisionId: 'd-pre', taskId: 's5-wf-1' }),
-        });
+        }, 20000);
         const prematureBody = await premature.json();
         expect(premature.status).toBe(400);
         expect(prematureBody.code).toBe('EXECUTION_GRANT_REQUIRED');
@@ -235,7 +473,7 @@ describe('TECP Control Center security boundary', () => {
           maxConcurrentSessions: 5,
         }));
 
-        const unauthorized = await fetch(`${base}/tecp/manage/authorize`, {
+        const unauthorized = await fetchBound(`${base}/tecp/manage/authorize`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${admin}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -244,19 +482,19 @@ describe('TECP Control Center security boundary', () => {
             requestId: 'req-wf-1',
             taskId: 's5-wf-1',
           }),
-        });
+        }, 20000);
         expect(unauthorized.status).toBe(403);
         expect((await unauthorized.json()).code).toBe('ADMIN_ROLE_ALONE_INSUFFICIENT');
 
-        const pendingDispatch = await fetch(`${base}/tecp/manage/dispatch`, {
+        const pendingDispatch = await fetchBound(`${base}/tecp/manage/dispatch`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'DISPATCH', decisionId: 'd-pending', taskId: 's5-wf-1' }),
-        });
+        }, 20000);
         expect(pendingDispatch.status).toBe(400);
         expect((await pendingDispatch.json()).code).toBe('PENDING_OWNER_AUTHORIZATION');
 
-        const authorized = await fetch(`${base}/tecp/manage/authorize`, {
+        const authorized = await fetchBound(`${base}/tecp/manage/authorize`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -265,7 +503,7 @@ describe('TECP Control Center security boundary', () => {
             requestId: 'req-wf-1',
             taskId: 's5-wf-1',
           }),
-        });
+        }, 20000);
         expect(authorized.status).toBe(200);
         expect((await authorized.json()).code).toBe('EXECUTION_AUTHORIZED');
         const authorizedClaimManager = await createTaskManager({ dataDir: dir });
@@ -281,19 +519,19 @@ describe('TECP Control Center security boundary', () => {
         }
 
         await fsp.writeFile(path.join(dir, 'fixture-github-flags.json'), JSON.stringify({ failUnknownOnce: true }));
-        const unknownCorrelate = await fetch(`${base}/tecp/manage/correlate`, {
+        const unknownCorrelate = await fetchBound(`${base}/tecp/manage/correlate`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'CORRELATE', decisionId: 'd-corr-u', taskId: 's5-wf-1' }),
-        });
+        }, 20000);
         expect(unknownCorrelate.status).toBe(400);
         expect((await unknownCorrelate.json()).github.code).toBe('UNKNOWN_OUTCOME');
 
-        const correlated = await fetch(`${base}/tecp/manage/correlate`, {
+        const correlated = await fetchBound(`${base}/tecp/manage/correlate`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'CORRELATE', decisionId: 'd-corr-1', taskId: 's5-wf-1' }),
-        });
+        }, 20000);
         expect(correlated.status).toBe(200);
         const correlation = await correlated.json();
         expect(correlation.ok).toBe(true);
@@ -301,19 +539,19 @@ describe('TECP Control Center security boundary', () => {
         expect(correlation.task.linearCorrelation.externalId).toBeTruthy();
         expect(correlation.externalStateOverridesTecp).toBe(false);
 
-        const dispatched = await fetch(`${base}/tecp/manage/dispatch`, {
+        const dispatched = await fetchBound(`${base}/tecp/manage/dispatch`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'DISPATCH', decisionId: 'd-disp-1', taskId: 's5-wf-1' }),
-        });
+        }, 20000);
         expect(dispatched.status).toBe(200);
         const dispatchBody = await dispatched.json();
         expect(dispatchBody.ok).toBe(true);
         expect(dispatchBody.task.status).toBe('LOCAL_UNPUBLISHED_VERIFIED');
 
-        const observed = await fetch(`${base}/tecp/observation`, {
+        const observed = await fetchBound(`${base}/tecp/observation`, {
           headers: { Authorization: `Bearer ${owner}` },
-        });
+        }, 20000);
         expect(observed.status).toBe(200);
         const observation = await observed.json();
         expect(observation.runtimeAvailable).toBe(true);
@@ -327,7 +565,7 @@ describe('TECP Control Center security boundary', () => {
         expect(bound.status).toBe('LOCAL_UNPUBLISHED_VERIFIED');
         expect(bound.githubCorrelation.externalId).toBeTruthy();
 
-        const pendingDeliver = await fetch(`${base}/tecp/manage/deliver`, {
+        const pendingDeliver = await fetchBound(`${base}/tecp/manage/deliver`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -336,19 +574,19 @@ describe('TECP Control Center security boundary', () => {
             requestId: 'req-wf-1',
             taskId: 's5-wf-1',
           }),
-        });
+        }, 20000);
         expect(pendingDeliver.status).toBe(400);
         expect((await pendingDeliver.json()).code).toBe('OWNER_DECISION_REQUIRED_BEFORE_COMPLETION_DELIVERY');
 
-        const accepted = await fetch(`${base}/tecp/manage/accept`, {
+        const accepted = await fetchBound(`${base}/tecp/manage/accept`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'ACCEPT', decisionId: 'd-acc-1', taskId: 's5-wf-1' }),
-        });
+        }, 20000);
         expect(accepted.status).toBe(200);
         expect((await accepted.json()).task.status).toBe('OWNER_ACCEPTED');
 
-        const delivered = await fetch(`${base}/tecp/manage/deliver`, {
+        const delivered = await fetchBound(`${base}/tecp/manage/deliver`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -358,14 +596,14 @@ describe('TECP Control Center security boundary', () => {
             taskId: 's5-wf-1',
             deliveryId: 'delivery-wf-1',
           }),
-        });
+        }, 20000);
         expect(delivered.status).toBe(200);
         const delivery = await delivered.json();
         expect(delivery.ok).toBe(true);
         expect(delivery.request.result.completed).toBe(true);
         expect(delivery.request.result.confidentialEvidencePublished).toBe(false);
 
-        const replayDeliver = await fetch(`${base}/tecp/manage/deliver`, {
+        const replayDeliver = await fetchBound(`${base}/tecp/manage/deliver`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -375,11 +613,11 @@ describe('TECP Control Center security boundary', () => {
             taskId: 's5-wf-1',
             deliveryId: 'delivery-wf-1',
           }),
-        });
+        }, 20000);
         expect(replayDeliver.status).toBe(200);
         expect((await replayDeliver.json()).code).toBe('IDEMPOTENT_DELIVERY_REPLAY');
 
-        const duplicate = await fetch(`${base}/tecp/mailbox/ingest`, {
+        const duplicate = await fetchBound(`${base}/tecp/mailbox/ingest`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -387,12 +625,12 @@ describe('TECP Control Center security boundary', () => {
             author: 'sepehrraeisi',
             body: JSON.stringify(spec),
           }),
-        });
+        }, 20000);
         expect(duplicate.status).toBe(400);
         expect((await duplicate.json()).code).toBe('REPLAY_REJECTED');
 
         const stopSpec = { ...spec, taskId: 's5-wf-stop', goal: 'controlled stop path' };
-        const stopIngest = await fetch(`${base}/tecp/mailbox/ingest`, {
+        const stopIngest = await fetchBound(`${base}/tecp/mailbox/ingest`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -400,9 +638,9 @@ describe('TECP Control Center security boundary', () => {
             author: 'sepehrraeisi',
             body: JSON.stringify(stopSpec),
           }),
-        });
+        }, 20000);
         expect(stopIngest.status).toBe(200);
-        await fetch(`${base}/tecp/manage/authorize`, {
+        await fetchBound(`${base}/tecp/manage/authorize`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -411,8 +649,8 @@ describe('TECP Control Center security boundary', () => {
             requestId: 'req-wf-stop',
             taskId: 's5-wf-stop',
           }),
-        });
-        const held = await fetch(`${base}/tecp/manage/dispatch`, {
+        }, 20000);
+        const held = await fetchBound(`${base}/tecp/manage/dispatch`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -421,29 +659,29 @@ describe('TECP Control Center security boundary', () => {
             taskId: 's5-wf-stop',
             holdRunning: true,
           }),
-        });
+        }, 20000);
         expect(held.status).toBe(200);
         const heldBody = await held.json();
         expect(heldBody.task.status).toBe('RUNNING');
-        const runningObs = await fetch(`${base}/tecp/observation`, {
+        const runningObs = await fetchBound(`${base}/tecp/observation`, {
           headers: { Authorization: `Bearer ${owner}` },
-        });
+        }, 20000);
         const runningProjection = await runningObs.json();
         const activeSlot = runningProjection.projection.slots.find((slot) => slot.taskId === 's5-wf-stop');
         expect(activeSlot).toBeTruthy();
         expect(['ACTIVE_VERIFIED', 'HISTORICAL_STARTED', 'UNCERTAIN']).toContain(activeSlot.projection);
 
-        const stopped = await fetch(`${base}/tecp/manage/stop`, {
+        const stopped = await fetchBound(`${base}/tecp/manage/stop`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'STOP', decisionId: 'd-stop-1', taskId: 's5-wf-stop' }),
-        });
+        }, 20000);
         expect(stopped.status).toBe(200);
         const stoppedBody = await stopped.json();
         expect(stoppedBody.operation).toBe('CONTROLLED_STOP');
         expect(stoppedBody.recoveryDistinct).toBe(true);
 
-        const recovered = await fetch(`${base}/tecp/manage/recover`, {
+        const recovered = await fetchBound(`${base}/tecp/manage/recover`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -452,10 +690,10 @@ describe('TECP Control Center security boundary', () => {
             taskId: 's5-wf-stop',
             reason: 'OWNER_AUTHORIZED_RECOVERY',
           }),
-        });
+        }, 20000);
         expect([200, 400]).toContain(recovered.status);
 
-        const outOfScope = await fetch(`${base}/tecp/mailbox/ingest`, {
+        const outOfScope = await fetchBound(`${base}/tecp/mailbox/ingest`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -463,7 +701,7 @@ describe('TECP Control Center security boundary', () => {
             author: 'intruder',
             body: JSON.stringify({ ...spec, taskId: 's5-wf-bad' }),
           }),
-        });
+        }, 20000);
         expect(outOfScope.status).toBe(400);
         expect((await outOfScope.json()).code).toBe('UNAUTHORIZED_AUTHOR');
       });
@@ -473,44 +711,32 @@ describe('TECP Control Center security boundary', () => {
         '../../../tecp-task-manager/src/cli.js',
       );
       const cliSpec = { ...spec, taskId: 's5-wf-cli', goal: 'cli mailbox ingest' };
-      const cliResult = await new Promise((resolve) => {
-        const child = spawn(process.execPath, [
-          cli,
-          'mailbox-submit',
-          '--data-dir', dir,
-          '--json',
-          '--request-id', 'req-wf-cli',
-          '--author', 'sepehrraeisi',
-          '--body', JSON.stringify(cliSpec),
-        ], {
-          env: {
-            ...process.env,
-            TECP_TASK_MANAGER_DATA_DIR: dir,
-            TECP_S5_OFFLINE_FIXTURE: '1',
-            TECP_MAILBOX_ALLOWLISTED_AUTHORS: 'sepehrraeisi',
-          },
-        });
-        let stdout = '';
-        child.stdout.on('data', (chunk) => { stdout += chunk; });
-        child.on('close', (code) => resolve({ code, stdout }));
+      const cliResult = await runNodeCli([
+        cli,
+        'mailbox-submit',
+        '--data-dir', dir,
+        '--json',
+        '--request-id', 'req-wf-cli',
+        '--author', 'sepehrraeisi',
+        '--body', JSON.stringify(cliSpec),
+      ], {
+        ...process.env,
+        TECP_TASK_MANAGER_DATA_DIR: dir,
+        TECP_S5_OFFLINE_FIXTURE: '1',
+        TECP_MAILBOX_ALLOWLISTED_AUTHORS: 'sepehrraeisi',
       });
       expect(cliResult.code).toBe(0);
       const cliPayload = JSON.parse(cliResult.stdout);
       expect(cliPayload.ok).toBe(true);
       expect(cliPayload.task.pendingOwnerAuthorization).toBe(true);
 
-      const cliOwner = await new Promise((resolve) => {
-        const child = spawn(process.execPath, [
-          cli,
-          'owner-accept',
-          '--data-dir', dir,
-          '--json',
-          '--task-id', 's5-wf-cli',
-        ], { env: { ...process.env, TECP_TASK_MANAGER_DATA_DIR: dir } });
-        let stdout = '';
-        child.stdout.on('data', (chunk) => { stdout += chunk; });
-        child.on('close', (code) => resolve({ code, stdout }));
-      });
+      const cliOwner = await runNodeCli([
+        cli,
+        'owner-accept',
+        '--data-dir', dir,
+        '--json',
+        '--task-id', 's5-wf-cli',
+      ], { ...process.env, TECP_TASK_MANAGER_DATA_DIR: dir });
       expect(cliOwner.code).toBe(1);
       expect(JSON.parse(cliOwner.stdout).code).toBe('SAME_UID_CLI_IS_NOT_AUTHENTICATED_OWNER_IDENTITY');
     } finally {
@@ -522,10 +748,14 @@ describe('TECP Control Center security boundary', () => {
   }, 30000);
 
   it('fail-closes dispatch when runtime configuration is absent', async () => {
-    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-cc-miss-'));
+    const dir = trackTempRoot(await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-cc-miss-')));
     process.env.TECP_OWNER_USER_ID = 'owner-42';
     process.env.TECP_S5_TASK_MANAGER_DATA_DIR = dir;
     process.env.TECP_MAILBOX_ALLOWLISTED_AUTHORS = 'sepehrraeisi';
+    // Isolated socket boundary keeps grant verification off the live S5 bridge.
+    process.env.TECP_S5_ISOLATED_TEST = '1';
+    process.env.TECP_S5_TEST_ROOT = dir;
+    delete process.env.TECP_S5_BRIDGE_SOCKET;
     delete process.env.TECP_S5_OFFLINE_FIXTURE;
     const owner = tokenFor({ id: 'owner-42', role: 'admin' });
     try {
@@ -536,7 +766,7 @@ describe('TECP Control Center security boundary', () => {
         tasks: [{ taskId: 's5-miss-1' }],
       }));
       await withServer(async (base) => {
-        const deniedIngest = await fetch(`${base}/tecp/mailbox/ingest`, {
+        const deniedIngest = await fetchBound(`${base}/tecp/mailbox/ingest`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -551,10 +781,9 @@ describe('TECP Control Center security boundary', () => {
             }),
             githubIssueId: '9001',
           }),
-        });
+        }, 20000);
         expect(deniedIngest.status).toBe(400);
         expect((await deniedIngest.json()).code).toBe('MAILBOX_INGEST_REQUIRES_ROOT_POLL');
-        const { createS5ProductOrchestrator } = await import('../../../tecp-task-manager/src/taskManager.js');
         const seeded = await createS5ProductOrchestrator({ dataDir: dir }).ingestMailboxRequest({
           requestId: 'req-miss-1',
           author: 'sepehrraeisi',
@@ -570,7 +799,7 @@ describe('TECP Control Center security boundary', () => {
           fromRootPoll: true,
         });
         expect(seeded.ok).toBe(true);
-        const authorized = await fetch(`${base}/tecp/manage/authorize`, {
+        const authorized = await fetchBound(`${base}/tecp/manage/authorize`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -579,22 +808,35 @@ describe('TECP Control Center security boundary', () => {
             requestId: 'req-miss-1',
             taskId: 's5-miss-1',
           }),
-        });
+        }, 20000);
         expect(authorized.status).toBe(400);
         expect((await authorized.json()).ok).toBe(false);
-        const dispatched = await fetch(`${base}/tecp/manage/dispatch`, {
+        const dispatched = await fetchBound(`${base}/tecp/manage/dispatch`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'DISPATCH', decisionId: 'd-miss-d', taskId: 's5-miss-1' }),
-        });
+        }, 20000);
         expect(dispatched.status).toBe(400);
-        expect(['GRANT_VERIFICATION_FAILED', 'PENDING_OWNER_AUTHORIZATION', 'MISSING_RUNTIME_CONFIGURATION', 'BRIDGE_HELPER_ABSENT', 'EXECUTION_GRANT_REQUIRED'])
-          .toContain((await dispatched.json()).code);
-        const observation = await fetch(`${base}/tecp/observation`, {
+        expect([
+          'GRANT_VERIFICATION_FAILED',
+          'PENDING_OWNER_AUTHORIZATION',
+          'MISSING_RUNTIME_CONFIGURATION',
+          'BRIDGE_HELPER_ABSENT',
+          'EXECUTION_GRANT_REQUIRED',
+          'INSTALLATION_BASELINE_MISSING',
+          'DATA_DIR_RUNTIME_MISMATCH',
+        ]).toContain((await dispatched.json()).code);
+        // Drop the isolated coordinator path so observation reports missing runtime.
+        delete process.env.TECP_S5_ISOLATED_TEST;
+        delete process.env.TECP_S5_TEST_ROOT;
+        delete process.env.TECP_S5_BRIDGE_SOCKET;
+        const observation = await fetchBound(`${base}/tecp/observation`, {
           headers: { Authorization: `Bearer ${owner}` },
-        });
+        }, 20000);
         const body = await observation.json();
         expect(body.projection.slots[0].projection).toBe('UNAVAILABLE');
+        expect(body.runtimeAvailable).toBe(false);
+        expect(body.liveBridgeEstablished).toBe(false);
       });
     } finally {
       delete process.env.TECP_MAILBOX_ALLOWLISTED_AUTHORS;
@@ -603,11 +845,11 @@ describe('TECP Control Center security boundary', () => {
   });
 
   it('observes and stops through the isolated S5 coordinator boundary', async () => {
-    const { makeIsolatedRoot, freezeAndSign, logical } = await import('../../../tecp-s5-runtime/test/fixture.mjs');
     const originalIsolated = process.env.TECP_S5_ISOLATED_TEST;
     const originalRoot = process.env.TECP_S5_TEST_ROOT;
     const originalBaseline = process.env.TECP_S5_TEST_BASELINE_SHA;
     const fixture = makeIsolatedRoot();
+    trackTempRoot(fixture.root);
     const spec = {
       taskId: 's5-iso-1',
       goal: 'isolated coordinator observation',
@@ -617,8 +859,6 @@ describe('TECP Control Center security boundary', () => {
       repository: 'sepehrraeisi/TitanGold',
       ownerActorId: 'owner-s5',
     };
-    const { writeInstallationBaseline, installationBaselinePath } = await import('../../../tecp-s5-runtime/src/installationBaseline.js');
-    const { s5RuntimePaths } = await import('../../../tecp-s5-runtime/src/osPrincipal.js');
     writeInstallationBaseline({
       filePath: installationBaselinePath(s5RuntimePaths()),
       sourceCommitSha: fixture.baseline,
@@ -695,8 +935,11 @@ describe('TECP Control Center security boundary', () => {
     const rootCustody = sudoOk && callerUid === 1000;
     if (rootCustody) {
       execFileSync('sudo', ['-n', 'chown', '-R', 'root:root', fixture.root]);
-      execFileSync('sudo', ['-n', 'chmod', '0711', fixture.root]);
-      execFileSync('sudo', ['-n', 'chmod', '0700',
+      execFileSync('sudo', [
+        '-n', 'chmod', '0711', fixture.root,
+      ]);
+      execFileSync('sudo', [
+        '-n', 'chmod', '0700',
         path.join(fixture.root, 'authority'),
         path.join(fixture.root, 'control'),
         path.join(fixture.root, 'task-manager'),
@@ -728,19 +971,22 @@ describe('TECP Control Center security boundary', () => {
           TECP_LINEAR_TEAM_ID: process.env.TECP_LINEAR_TEAM_ID,
           TECP_LINEAR_PROJECT_ID: process.env.TECP_LINEAR_PROJECT_ID,
         };
-        const bridge = rootCustody
-          ? spawn('sudo', ['-n', 'env', ...Object.entries(bridgeEnv).filter(([, value]) => value != null).map(([key, value]) => `${key}=${value}`), 'python3', bridgePath], { stdio: ['ignore', 'pipe', 'pipe'] })
-          : spawn('python3', [bridgePath], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
-        for (let i = 0; i < 50; i += 1) {
-          const present = rootCustody
-            ? spawnSync('sudo', ['-n', 'test', '-S', process.env.TECP_S5_BRIDGE_SOCKET]).status === 0
-            : await fsp.access(process.env.TECP_S5_BRIDGE_SOCKET).then(() => true).catch(() => false);
-          if (present) break;
-          await new Promise((resolve) => setTimeout(resolve, 50));
-        }
+        liveSockets.add(process.env.TECP_S5_BRIDGE_SOCKET);
+        const isolatedBridgeEnv = { ...process.env, ...bridgeEnv };
+        delete isolatedBridgeEnv.NODE_OPTIONS;
+        const bridge = trackChild(rootCustody
+          ? spawn('sudo', ['-n', 'env', '-u', 'NODE_OPTIONS', ...Object.entries(bridgeEnv).filter(([, value]) => value != null).map(([key, value]) => `${key}=${value}`), 'python3', bridgePath], { stdio: ['ignore', 'pipe', 'pipe'] })
+          : spawn('python3', [bridgePath], { env: isolatedBridgeEnv, stdio: ['ignore', 'pipe', 'pipe'] }));
+        const socketReady = rootCustody
+          ? waitForRootSocket(process.env.TECP_S5_BRIDGE_SOCKET)
+          : await waitUntil(async () => {
+            const exists = await fsp.access(process.env.TECP_S5_BRIDGE_SOCKET).then(() => true).catch(() => false);
+            return exists && await socketAccepting(process.env.TECP_S5_BRIDGE_SOCKET);
+          }, { attempts: 80, intervalMs: 50 });
+        expect(socketReady).toBe(true);
         expect(await fsp.access(process.env.TECP_S5_BRIDGE_SOCKET).then(() => true).catch(() => false)).toBe(true);
         try {
-        const ingest = await fetch(`${base}/tecp/mailbox/ingest`, {
+        const ingest = await fetchBound(`${base}/tecp/mailbox/ingest`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -749,19 +995,19 @@ describe('TECP Control Center security boundary', () => {
             body: JSON.stringify(spec),
             githubIssueId: 'forged',
           }),
-        });
+        }, 20000);
         expect(ingest.status).toBe(400);
         expect((await ingest.json()).code).toBe('MAILBOX_INGEST_REQUIRES_ROOT_POLL');
-        const polled = await fetch(`${base}/tecp/mailbox/poll`, {
+        const polled = await fetchBound(`${base}/tecp/mailbox/poll`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({}),
-        });
+        }, 20000);
         expect(polled.status).toBe(200);
         const pollBody = await polled.json();
         expect(pollBody.ok).toBe(true);
         expect(pollBody.ingested[0].task.taskId).toBe('s5-iso-1');
-        const authorized = await fetch(`${base}/tecp/manage/authorize`, {
+        const authorized = await fetchBound(`${base}/tecp/manage/authorize`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -770,11 +1016,11 @@ describe('TECP Control Center security boundary', () => {
             requestId: 'gh-11',
             taskId: 's5-iso-1',
           }),
-        });
+        }, 20000);
         expect(authorized.status).toBe(200);
-        const observation = await fetch(`${base}/tecp/observation`, {
+        const observation = await fetchBound(`${base}/tecp/observation`, {
           headers: { Authorization: `Bearer ${owner}` },
-        });
+        }, 20000);
         expect(observation.status).toBe(200);
         const observed = await observation.json();
         expect(observed.runtimeAvailable).toBe(true);
@@ -782,26 +1028,26 @@ describe('TECP Control Center security boundary', () => {
         expect(observed.projection.slots.every((slot) => slot.resources)).toBe(true);
         expect(observed.projection.slots[0].projection).not.toBe('COMPLETED');
 
-        const correlated = await fetch(`${base}/tecp/manage/correlate`, {
+        const correlated = await fetchBound(`${base}/tecp/manage/correlate`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'CORRELATE', decisionId: 'd-iso-c', taskId: 's5-iso-1' }),
-        });
+        }, 20000);
         expect(correlated.status).toBe(200);
         expect((await correlated.json()).ok).toBe(true);
 
-        const prioritized = await fetch(`${base}/tecp/manage/priority`, {
+        const prioritized = await fetchBound(`${base}/tecp/manage/priority`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'SET_PRIORITY', decisionId: 'd-iso-p', taskId: 's5-iso-1', priority: 4 }),
-        });
+        }, 20000);
         expect(prioritized.status).toBe(200);
 
-        const dispatched = await fetch(`${base}/tecp/manage/dispatch`, {
+        const dispatched = await fetchBound(`${base}/tecp/manage/dispatch`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'DISPATCH', decisionId: 'd-iso-d', taskId: 's5-iso-1' }),
-        });
+        }, 20000);
         const dispatchBody = await dispatched.json();
         expect(dispatchBody.code).not.toBe('DISPATCH_REQUIRES_SLOT_SESSION');
         expect(dispatchBody.launch.invocationBoundaryReached).toBe(true);
@@ -810,45 +1056,40 @@ describe('TECP Control Center security boundary', () => {
         expect(dispatchBody.launch.argv).toEqual(expect.arrayContaining(['run-session', '--operational', 'true']));
         expect(['SLOT_PROCESS_EXITED', 'SLOT_PROCESS_STARTED', 'DISPATCH_PROCESS_STARTED']).toContain(dispatchBody.launch.code);
 
-        const delivered = await fetch(`${base}/tecp/manage/deliver`, {
+        const delivered = await fetchBound(`${base}/tecp/manage/deliver`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'DELIVER', decisionId: 'd-iso-del', taskId: 's5-iso-1', requestId: 'gh-11' }),
-        });
+        }, 20000);
         expect(delivered.status).toBe(400);
         expect((await delivered.json()).ok).toBe(false);
 
-        const stopped = await fetch(`${base}/tecp/manage/stop`, {
+        const stopped = await fetchBound(`${base}/tecp/manage/stop`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'STOP', decisionId: 'd-iso-stop', taskId: 's5-iso-1' }),
-        });
+        }, 20000);
         expect(stopped.status).toBe(200);
         const stoppedBody = await stopped.json();
         expect(stoppedBody.operation).toBe('CONTROLLED_STOP');
         expect(stoppedBody.runtimeBoundary).toBe('S5_COORDINATOR');
         expect(stoppedBody.recoveryDistinct).toBe(true);
 
-        const recovered = await fetch(`${base}/tecp/manage/recover`, {
+        const recovered = await fetchBound(`${base}/tecp/manage/recover`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'RECOVER', decisionId: 'd-iso-r', taskId: 's5-iso-1', reason: 'ISO_RECOVER' }),
-        });
+        }, 20000);
         expect([200, 400]).toContain(recovered.status);
         } finally {
-          try { bridge.kill(); } catch { /* already exited */ }
-          if (rootCustody) {
-            try {
-              const listed = spawnSync('sudo', ['-n', 'bash', '-lc', `lsof -t ${JSON.stringify(process.env.TECP_S5_BRIDGE_SOCKET)} || true`], { encoding: 'utf8' });
-              for (const pid of String(listed.stdout || '').trim().split(/\s+/).filter(Boolean)) {
-                try { execFileSync('sudo', ['-n', 'kill', pid]); } catch { /* already exited */ }
-              }
-            } catch { /* none */ }
-          }
+          killChildProcess(bridge, 'SIGTERM');
+          await waitForChildClose(bridge, 2000);
+          reapIsolatedRootProcesses(fixture.root, 'SIGKILL');
+          liveSockets.delete(process.env.TECP_S5_BRIDGE_SOCKET);
         }
       });
     } finally {
-      try { mock.close(); } catch { /* already closed */ }
+      try { await closeHttpServer(mock); } catch { /* already closed */ }
       delete process.env.TECP_S5_OWNER_SESSION_VERIFY_URL;
       delete process.env.TECP_S5_BRIDGE_SOCKET;
       delete process.env.TECP_S5_BRIDGE_HANDLER;
@@ -885,13 +1126,13 @@ describe('TECP Control Center security boundary', () => {
     );
     expect(source).not.toMatch(/github-issues\.token|linear-api\.key|cursor-api\.key/);
     expect(source).not.toMatch(/readRootCredential|GITHUB_TOKEN|LINEAR_API_KEY/);
-    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-cc-cred-'));
+    const dir = trackTempRoot(await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-cc-cred-')));
     process.env.TECP_OWNER_USER_ID = 'owner-42';
     process.env.TECP_S5_TASK_MANAGER_DATA_DIR = dir;
     const owner = tokenFor({ id: 'owner-42', role: 'admin' });
     try {
       await withServer(async (base) => {
-        const res = await fetch(`${base}/tecp/mailbox/poll`, {
+        const res = await fetchBound(`${base}/tecp/mailbox/poll`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ credential: '/etc/titangold-s5/github-issues.token' }),
@@ -906,17 +1147,17 @@ describe('TECP Control Center security boundary', () => {
 
   it('requires authentication for connection health and keeps refresh read-only', async () => {
     await withServer(async (base) => {
-      const unauth = await fetch(`${base}/tecp/health`);
+      const unauth = await fetchBound(`${base}/tecp/health`);
       expect(unauth.status).toBe(401);
     });
-    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-health-'));
+    const dir = trackTempRoot(await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-health-')));
     process.env.TECP_S5_TASK_MANAGER_DATA_DIR = dir;
     process.env.TECP_S5_OFFLINE_FIXTURE = '1';
     process.env.TECP_MAILBOX_ALLOWLISTED_AUTHORS = 'sepehrraeisi';
     try {
       await withServer(async (base) => {
         const viewer = tokenFor({ id: 'viewer-1', role: 'Viewer' });
-        const health = await fetch(`${base}/tecp/health`, {
+        const health = await fetchBound(`${base}/tecp/health`, {
           headers: { Authorization: `Bearer ${viewer}` },
         });
         expect(health.status).toBe(200);
@@ -932,7 +1173,7 @@ describe('TECP Control Center security boundary', () => {
         expect(serialized.includes('ghp_')).toBe(false);
         expect(serialized.includes('lin_api_')).toBe(false);
 
-        const refreshed = await fetch(`${base}/tecp/health/refresh`, {
+        const refreshed = await fetchBound(`${base}/tecp/health/refresh`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${viewer}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({}),
@@ -946,7 +1187,7 @@ describe('TECP Control Center security boundary', () => {
         expect(refreshedBody.spent).toBe(false);
         expect(refreshedBody.health.records[0].history.length).toBeGreaterThan(0);
 
-        const one = await fetch(`${base}/tecp/health/refresh`, {
+        const one = await fetchBound(`${base}/tecp/health/refresh`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${viewer}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ connectionId: 'tecp-core' }),
@@ -961,12 +1202,12 @@ describe('TECP Control Center security boundary', () => {
 
   it('fail-closes reconnect without Owner identity and never fabricates success', async () => {
     process.env.TECP_OWNER_USER_ID = 'owner-42';
-    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-reconn-'));
+    const dir = trackTempRoot(await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-reconn-')));
     process.env.TECP_S5_TASK_MANAGER_DATA_DIR = dir;
     process.env.TECP_S5_OFFLINE_FIXTURE = '1';
     try {
       await withServer(async (base) => {
-        const admin = await fetch(`${base}/tecp/health/reconnect`, {
+        const admin = await fetchBound(`${base}/tecp/health/reconnect`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${tokenFor({ id: 'admin-1', role: 'admin' })}`,
@@ -976,7 +1217,7 @@ describe('TECP Control Center security boundary', () => {
         });
         expect(admin.status).toBe(403);
 
-        const owner = await fetch(`${base}/tecp/health/reconnect`, {
+        const owner = await fetchBound(`${base}/tecp/health/reconnect`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${tokenFor({ id: 'owner-42', role: 'admin' })}`,
@@ -991,7 +1232,7 @@ describe('TECP Control Center security boundary', () => {
         expect(body.spent).toBe(false);
         expect(body.health.records).toHaveLength(12);
 
-        const github = await fetch(`${base}/tecp/health/reconnect`, {
+        const github = await fetchBound(`${base}/tecp/health/reconnect`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${tokenFor({ id: 'owner-42', role: 'admin' })}`,
@@ -1013,17 +1254,17 @@ describe('TECP Control Center security boundary', () => {
 
   it('sets managementAvailable only for the current bound Owner session', async () => {
     process.env.TECP_OWNER_USER_ID = 'owner-42';
-    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-mgmt-'));
+    const dir = trackTempRoot(await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-mgmt-')));
     process.env.TECP_S5_TASK_MANAGER_DATA_DIR = dir;
     process.env.TECP_S5_OFFLINE_FIXTURE = '1';
     try {
       await withServer(async (base) => {
-        const owner = await fetch(`${base}/tecp/observation`, {
+        const owner = await fetchBound(`${base}/tecp/observation`, {
           headers: { Authorization: `Bearer ${tokenFor({ id: 'owner-42', role: 'admin' })}` },
         });
         expect(owner.status).toBe(200);
         expect((await owner.json()).managementAvailable).toBe(true);
-        const nonOwner = await fetch(`${base}/tecp/observation`, {
+        const nonOwner = await fetchBound(`${base}/tecp/observation`, {
           headers: { Authorization: `Bearer ${tokenFor({ id: '00cfd3f0-4fe7-4da0-bc53-548c72565860', role: 'user' })}` },
         });
         expect(nonOwner.status).toBe(200);
@@ -1036,31 +1277,31 @@ describe('TECP Control Center security boundary', () => {
 
   it('denies Non-Owner mailbox poll and ingest independently of UI visibility', async () => {
     process.env.TECP_OWNER_USER_ID = 'owner-42';
-    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-poll-'));
+    const dir = trackTempRoot(await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-poll-')));
     process.env.TECP_S5_TASK_MANAGER_DATA_DIR = dir;
     process.env.TECP_S5_OFFLINE_FIXTURE = '1';
     try {
       await withServer(async (base) => {
         const nonOwner = tokenFor({ id: '00cfd3f0-4fe7-4da0-bc53-548c72565860', role: 'user' });
-        const poll = await fetch(`${base}/tecp/mailbox/poll`, {
+        const poll = await fetchBound(`${base}/tecp/mailbox/poll`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${nonOwner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({}),
         });
         expect(poll.status).toBe(403);
         expect((await poll.json()).code).toBe('INSUFFICIENT_PERMISSIONS');
-        const ingest = await fetch(`${base}/tecp/mailbox/ingest`, {
+        const ingest = await fetchBound(`${base}/tecp/mailbox/ingest`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${nonOwner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ requestId: 'r1', author: 'sepehrraeisi', body: '{}' }),
         });
         expect(ingest.status).toBe(403);
         expect((await ingest.json()).code).toBe('INSUFFICIENT_PERMISSIONS');
-        const observation = await fetch(`${base}/tecp/observation`, {
+        const observation = await fetchBound(`${base}/tecp/observation`, {
           headers: { Authorization: `Bearer ${nonOwner}` },
         });
         expect(observation.status).toBe(200);
-        const refresh = await fetch(`${base}/tecp/health/refresh`, {
+        const refresh = await fetchBound(`${base}/tecp/health/refresh`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${nonOwner}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({}),
@@ -1075,7 +1316,7 @@ describe('TECP Control Center security boundary', () => {
   it('rejects invalid sessions', async () => {
     mockQuery.mockResolvedValue({ rows: [] });
     await withServer(async (base) => {
-      const res = await fetch(`${base}/tecp/observation`, {
+      const res = await fetchBound(`${base}/tecp/observation`, {
         headers: { Authorization: `Bearer ${tokenFor({ id: 'owner-42', role: 'admin' })}` },
       });
       expect(res.status).toBe(401);
@@ -1098,7 +1339,7 @@ describe('TECP Control Center security boundary', () => {
         ['POST', '/tecp/health/refresh'],
       ];
       for (const [method, route] of routes) {
-        const res = await fetch(`${base}${route}`, {
+        const res = await fetchBound(`${base}${route}`, {
           method,
           headers: { 'Content-Type': 'application/json' },
           body: method === 'POST' ? JSON.stringify({}) : undefined,
@@ -1110,14 +1351,14 @@ describe('TECP Control Center security boundary', () => {
 
   it('denies Non-Owner Owner-session confirmation and management operations while observation and refresh remain available', async () => {
     process.env.TECP_OWNER_USER_ID = 'owner-42';
-    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-nonowner-matrix-'));
+    const dir = trackTempRoot(await fsp.mkdtemp(path.join(os.tmpdir(), 'tecp-s5-nonowner-matrix-')));
     process.env.TECP_S5_TASK_MANAGER_DATA_DIR = dir;
     process.env.TECP_S5_OFFLINE_FIXTURE = '1';
     try {
       await withServer(async (base) => {
         const nonOwner = tokenFor({ id: '00cfd3f0-4fe7-4da0-bc53-548c72565860', role: 'user' });
         const headers = { Authorization: `Bearer ${nonOwner}`, 'Content-Type': 'application/json' };
-        const ownerSession = await fetch(`${base}/tecp/session/owner`, { headers });
+        const ownerSession = await fetchBound(`${base}/tecp/session/owner`, { headers });
         expect(ownerSession.status).toBe(403);
         const denied = [
           ['/tecp/manage/tasks', { action: 'CREATE', decisionId: 'n1', goal: 'denied' }],
@@ -1130,17 +1371,17 @@ describe('TECP Control Center security boundary', () => {
           ['/tecp/mailbox/ingest', { requestId: 'n7', author: 'sepehrraeisi', body: '{}' }],
         ];
         for (const [route, body] of denied) {
-          const res = await fetch(`${base}${route}`, {
+          const res = await fetchBound(`${base}${route}`, {
             method: 'POST',
             headers,
             body: JSON.stringify(body),
           });
           expect(res.status).toBe(403);
         }
-        const observation = await fetch(`${base}/tecp/observation`, { headers });
+        const observation = await fetchBound(`${base}/tecp/observation`, { headers });
         expect(observation.status).toBe(200);
         expect((await observation.json()).managementAvailable).toBe(false);
-        const refresh = await fetch(`${base}/tecp/health/refresh`, {
+        const refresh = await fetchBound(`${base}/tecp/health/refresh`, {
           method: 'POST',
           headers,
           body: JSON.stringify({}),
