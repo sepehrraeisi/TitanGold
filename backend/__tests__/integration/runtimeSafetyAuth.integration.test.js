@@ -17,6 +17,15 @@ function sign(userId) {
   return jwt.sign({ userId }, process.env.JWT_SECRET, { expiresIn: '1h' });
 }
 
+async function persistSession(userId, token) {
+  await query(
+    `INSERT INTO user_sessions (user_id, token, expires_at, last_activity_at)
+     VALUES ($1, $2, NOW() + INTERVAL '1 hour', NOW())
+     ON CONFLICT (token) DO UPDATE SET user_id = EXCLUDED.user_id, expires_at = EXCLUDED.expires_at`,
+    [userId, token],
+  );
+}
+
 async function api(path, { token, method = 'GET', body } = {}) {
   const headers = { 'Content-Type': 'application/json' };
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -40,8 +49,14 @@ suite('Authentication integration matrix', () => {
     const user = await query("SELECT id FROM users WHERE role='user' AND is_active=true LIMIT 1");
     adminId = admin.rows[0]?.id;
     userId = user.rows[0]?.id;
-    if (adminId) adminToken = sign(adminId);
-    if (userId) userToken = sign(userId);
+    if (adminId) {
+      adminToken = sign(adminId);
+      await persistSession(adminId, adminToken);
+    }
+    if (userId) {
+      userToken = sign(userId);
+      await persistSession(userId, userToken);
+    }
   });
 
   it('missing token → 401 on agents list', async () => {
@@ -66,6 +81,7 @@ suite('Authentication integration matrix', () => {
   it('forged elevated JWT role still resolves DB role for user', async () => {
     if (!userId) return;
     const forged = jwt.sign({ userId, role: 'admin' }, process.env.JWT_SECRET, { expiresIn: '1h' });
+    await persistSession(userId, forged);
     const r = await api('/api/v1/ai-agents/order/run', {
       token: forged,
       method: 'POST',

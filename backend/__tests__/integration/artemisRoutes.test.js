@@ -67,6 +67,7 @@ global.fetch = jest.fn(async (url) => {
 
 const { default: app } = await import('../../server.js');
 const { query } = await import('../../database/db.js');
+const { artemisStateResponseSchema } = await import('../../schemas/artemisSchemas.js');
 
 describe('Artemis routes', () => {
   const unique = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -184,6 +185,50 @@ describe('Artemis routes', () => {
       .set('Authorization', `Bearer ${traderToken}`);
     expect(state.status).toBe(200);
     expect(state.body).toHaveProperty('decisionEngine');
+    expect(typeof state.body.overallAccuracy).toBe('number');
+    expect(artemisStateResponseSchema.safeParse(state.body).success).toBe(true);
+  });
+
+  test('GET /state emits numeric overallAccuracy for zero, fractional, and null values', async () => {
+    const original = await query('SELECT overall_accuracy FROM artemis_state ORDER BY created_at DESC LIMIT 1');
+    const previous = original.rows[0]?.overall_accuracy ?? null;
+    try {
+      await query(`UPDATE artemis_state SET overall_accuracy = 0`);
+      const zero = await request(app)
+        .get('/api/v1/artemis/state')
+        .set('Authorization', `Bearer ${traderToken}`);
+      expect(zero.status).toBe(200);
+      expect(zero.body.overallAccuracy).toBe(0);
+      expect(typeof zero.body.overallAccuracy).toBe('number');
+      expect(artemisStateResponseSchema.safeParse(zero.body).success).toBe(true);
+
+      await query(`UPDATE artemis_state SET overall_accuracy = 12.34`);
+      const fractional = await request(app)
+        .get('/api/v1/artemis/state')
+        .set('Authorization', `Bearer ${traderToken}`);
+      expect(fractional.status).toBe(200);
+      expect(fractional.body.overallAccuracy).toBe(12.34);
+      expect(typeof fractional.body.overallAccuracy).toBe('number');
+      expect(artemisStateResponseSchema.safeParse(fractional.body).success).toBe(true);
+
+      await query(`UPDATE artemis_state SET overall_accuracy = NULL`);
+      const absent = await request(app)
+        .get('/api/v1/artemis/state')
+        .set('Authorization', `Bearer ${traderToken}`);
+      expect(absent.status).toBe(200);
+      expect(absent.body.overallAccuracy).toBe(0);
+      expect(artemisStateResponseSchema.safeParse(absent.body).success).toBe(true);
+
+      await query(`UPDATE artemis_state SET overall_accuracy = 'NaN'`);
+      const malformed = await request(app)
+        .get('/api/v1/artemis/state')
+        .set('Authorization', `Bearer ${traderToken}`);
+      expect(malformed.status).toBe(500);
+      expect(malformed.body.overallAccuracy).toBeUndefined();
+      expect(JSON.stringify(malformed.body)).not.toMatch(/NaN/);
+    } finally {
+      await query(`UPDATE artemis_state SET overall_accuracy = $1`, [previous]);
+    }
   });
 
   test('PATCH /state is admin-only', async () => {

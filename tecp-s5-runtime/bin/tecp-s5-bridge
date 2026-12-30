@@ -27,16 +27,45 @@ def isolated_test_boundary():
     )
 
 
+def _realpath(candidate):
+    return os.path.realpath(candidate) if candidate else candidate
+
+
+def _isolated_parent_node(dedicated):
+    """Isolated freeze identity is the launching Node process.execPath."""
+    try:
+        exe = os.path.realpath("/proc/%d/exe" % os.getppid())
+    except OSError:
+        return None
+    if not exe or not os.path.isfile(exe) or not os.access(exe, os.X_OK):
+        return None
+    dedicated_real = _realpath(dedicated) if dedicated and os.path.exists(dedicated) else dedicated
+    if dedicated_real and exe == dedicated_real:
+        return None
+    base = os.path.basename(exe)
+    if base == "node" or base.startswith("node"):
+        return exe
+    return None
+
+
 def node_bin():
+    dedicated = "/usr/local/lib/tecp-s5/node/bin/node"
     configured = os.environ.get("TECP_S5_NODE")
     if configured:
         if not isolated_test_boundary():
             raise SystemExit("TECP_S5_NODE_OVERRIDE_FORBIDDEN")
-        return configured
-    installed = "/usr/local/lib/tecp-s5/node/bin/node"
-    if os.path.exists(installed):
-        return installed
-    return "node"
+        resolved = os.path.abspath(configured)
+        if not os.path.exists(resolved):
+            raise RuntimeError("S5_NODE_BIN_MISSING")
+        return resolved
+    if isolated_test_boundary():
+        isolated = _isolated_parent_node(dedicated)
+        if not isolated:
+            raise RuntimeError("S5_NODE_BIN_MISSING")
+        return isolated
+    if os.path.exists(dedicated):
+        return dedicated
+    raise RuntimeError("S5_NODE_BIN_MISSING")
 
 
 def handler_path():
