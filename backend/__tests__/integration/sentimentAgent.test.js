@@ -10,8 +10,71 @@
  * @jest-environment node
  */
 
-import { describe, test, expect, beforeEach } from '@jest/globals';
-import sentimentAgent from '../../services/agents/sentiment.js';
+import { describe, test, expect, beforeEach, jest } from '@jest/globals';
+
+const mockAxiosGet = jest.fn();
+jest.unstable_mockModule('axios', () => ({
+  default: { get: mockAxiosGet },
+  get: mockAxiosGet,
+}));
+
+const { default: sentimentAgent } = await import('../../services/agents/sentiment.js');
+
+function installSentimentTransportFixtures() {
+  mockAxiosGet.mockImplementation(async (url) => {
+    const target = String(url);
+    if (target.includes('api.twitter.com')) {
+      return {
+        data: {
+          data: [
+            { text: 'Bitcoin looks strong', created_at: '2026-01-07T12:00:00Z', public_metrics: { like_count: 4 } },
+          ],
+        },
+      };
+    }
+    if (target.includes('reddit.com')) {
+      return {
+        data: {
+          data: {
+            children: [
+              {
+                data: {
+                  title: 'Bitcoin looks strong',
+                  selftext: 'bullish momentum',
+                  score: 10,
+                  ups: 10,
+                  num_comments: 2,
+                  subreddit: 'Bitcoin',
+                  created_utc: 1700000000,
+                  url: 'https://example.test/reddit',
+                },
+              },
+            ],
+          },
+        },
+      };
+    }
+    if (target.includes('cryptopanic')) {
+      return {
+        data: {
+          results: [
+            { title: 'Bitcoin ETF news', votes: { positive: 8, negative: 2, neutral: 1 } },
+          ],
+        },
+      };
+    }
+    if (target.includes('newsapi')) {
+      return {
+        data: {
+          articles: [
+            { title: 'Crypto markets rally', description: 'Markets showing strength' },
+          ],
+        },
+      };
+    }
+    throw new Error(`Unexpected live HTTP in sentimentAgent.test.js: ${target}`);
+  });
+}
 
 describe('Sentiment Analysis Agent Integration', () => {
   beforeEach(() => {
@@ -20,6 +83,8 @@ describe('Sentiment Analysis Agent Integration', () => {
     delete process.env.TWITTER_BEARER_TOKEN;
     delete process.env.NEWS_API_KEY;
     delete process.env.CRYPTOPANIC_API_KEY;
+    mockAxiosGet.mockReset();
+    installSentimentTransportFixtures();
   });
 
   describe('Agent Run', () => {
@@ -39,6 +104,7 @@ describe('Sentiment Analysis Agent Integration', () => {
       expect(result.timestamp).toBeDefined();
       expect(result.confidence).toBeGreaterThan(0);
       expect(result.confidence).toBeLessThanOrEqual(1);
+      expect(mockAxiosGet.mock.calls.some(([url]) => String(url).includes('reddit.com'))).toBe(true);
     }, 30000); // 30 second timeout for API calls
 
     test('should return aggregate sentiment score', async () => {
@@ -403,7 +469,7 @@ describe('Sentiment Analysis Agent Integration', () => {
 
       const duration = Date.now() - startTime;
       
-      // Should complete within 10 seconds (even with real API calls)
+      // Should complete within 10 seconds with deterministic transport fixtures
       expect(duration).toBeLessThan(10000);
     }, 30000);
 

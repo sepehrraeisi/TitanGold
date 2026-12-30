@@ -11,9 +11,8 @@
  */
 
 import { jest } from '@jest/globals';
-import trendAgent from '../../services/agents/trend.js';
 
-// Mock MEXC service
+// Mock MEXC service before importing the agent
 jest.unstable_mockModule('../../services/mexc.js', () => {
   class MockMexcService {
     async initializeExchange(userId) {
@@ -58,6 +57,8 @@ jest.unstable_mockModule('../../services/logger.js', () => ({
     error: jest.fn()
   }
 }));
+
+const { default: trendAgent } = await import('../../services/agents/trend.js');
 
 describe('Trend Detection Agent Integration Tests', () => {
   

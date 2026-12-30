@@ -570,8 +570,30 @@ CREATE TRIGGER update_defi_positions_updated_at BEFORE UPDATE ON defi_positions 
 -- those index migrations without inventing a new migration identity during R4.
 -- Later runner migration 20260216_add_priority_error_tracking.sql adds
 -- priority/error columns to telegram_channels (after 055 by numeric order).
--- Production-only account_id (orphan 20260213_add_telegram_accounts.sql) is
--- NOT bootstrapped here — not required by 035–055 and remains OUT_OF_SCOPE.
+-- telegram_accounts and telegram_channels.account_id are part of the
+-- product contract required by telegram-account-metrics and collector
+-- routes. Session strings and account credentials are never seeded here.
+
+CREATE TABLE telegram_accounts (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    phone VARCHAR(50) NOT NULL UNIQUE,
+    label VARCHAR(255),
+    status VARCHAR(50) NOT NULL DEFAULT 'pending_login',
+    session_string TEXT,
+    last_login_at TIMESTAMPTZ,
+    last_used_at TIMESTAMPTZ,
+    last_flood_until TIMESTAMPTZ,
+    is_primary BOOLEAN DEFAULT FALSE,
+    metadata JSONB DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT telegram_accounts_status_check
+        CHECK (status IN ('active', 'disabled', 'flooded', 'error', 'pending_login'))
+);
+
+CREATE INDEX idx_telegram_accounts_status ON telegram_accounts(status);
+CREATE INDEX idx_telegram_accounts_last_used ON telegram_accounts(last_used_at DESC);
+CREATE INDEX idx_telegram_accounts_flood_until ON telegram_accounts(last_flood_until);
 
 CREATE TABLE telegram_channels (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -587,10 +609,12 @@ CREATE TABLE telegram_channels (
     config JSONB,
     last_synced_at TIMESTAMP WITH TIME ZONE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    account_id UUID REFERENCES telegram_accounts(id) ON DELETE SET NULL
 );
 
 CREATE INDEX idx_telegram_channels_active ON telegram_channels(is_active, quality_score DESC);
+CREATE INDEX idx_telegram_channels_account ON telegram_channels(account_id, is_active, quality_score DESC);
 
 CREATE TABLE telegram_messages (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -750,9 +774,66 @@ CREATE INDEX idx_error_logs_created_at ON error_logs(created_at DESC);
 -- INITIAL DATA
 -- ============================================================================
 
+-- Provider pool tables required by Artemis health and provider queries.
+-- No API keys, credentials, or live provider rows are seeded.
+CREATE TABLE system_config (
+    key VARCHAR(255) PRIMARY KEY,
+    value JSONB NOT NULL,
+    description TEXT,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_by UUID REFERENCES users(id) ON DELETE SET NULL
+);
+
+CREATE TABLE api_integrations (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    provider VARCHAR(50) NOT NULL,
+    name VARCHAR(100) NOT NULL,
+    api_key_encrypted TEXT,
+    base_url TEXT,
+    model VARCHAR(100),
+    weight NUMERIC(5,2) DEFAULT 1.0,
+    enabled BOOLEAN DEFAULT TRUE,
+    rate_limit_per_min INTEGER,
+    daily_budget NUMERIC(20,8),
+    monthly_budget NUMERIC(20,8),
+    metadata JSONB,
+    created_by UUID REFERENCES users(id) ON DELETE CASCADE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_api_integrations_provider_name ON api_integrations(provider, name);
+CREATE INDEX idx_api_integrations_created_by ON api_integrations(created_by);
+
+CREATE TABLE api_integration_runtime (
+    integration_id UUID PRIMARY KEY REFERENCES api_integrations(id) ON DELETE CASCADE,
+    status VARCHAR(50) DEFAULT 'healthy',
+    cooldown_until TIMESTAMP,
+    last_error TEXT,
+    fail_count INTEGER DEFAULT 0,
+    success_count INTEGER DEFAULT 0,
+    total_requests INTEGER DEFAULT 0,
+    total_cost NUMERIC(20,8) DEFAULT 0,
+    last_used_at TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+INSERT INTO system_config (key, value, description)
+VALUES (
+  'artemis.decision_engine',
+  '{"strategy": "mixture_of_experts", "quorum": {"type": "percent", "value": 40, "min": 2}, "timeoutMs": 12000, "maxRetries": 2, "maxConcurrency": 6, "providersToUse": ["openrouter", "openai", "deepseek", "gemini"], "degradedMode": "best_effort", "aggregation": {"method": "weighted_vote", "finalSummarizer": true}}'::jsonb,
+  'Artemis Decision Engine configuration'
+);
+
 -- Insert Artemis initial state
 INSERT INTO artemis_state (status, mode, strategy, active_learning) 
 VALUES ('active', 'demo', 'mixture_of_experts', TRUE);
+
+INSERT INTO ai_agents (agent_key, name, type, status, is_enabled)
+SELECT 'sentiment', 'Sentiment Analysis Agent', 'sentiment', 'idle', TRUE
+WHERE NOT EXISTS (
+  SELECT 1 FROM ai_agents WHERE agent_key = 'sentiment'
+);
 
 -- Insert default system settings
 INSERT INTO system_settings (key, value, description) VALUES

@@ -15,12 +15,24 @@ describe('AI Response Validation Integration Tests', () => {
 
         // Ensure test users exist in the database for foreign key constraints (request_logs)
         await query(`
-            INSERT INTO users (id, email, username, password_hash, role)
+            INSERT INTO users (id, email, username, password_hash, role, is_active)
             VALUES 
-                ('00000000-0000-0000-0000-000000000001', 'admin@test.itangold', 'admin_test', 'hashed_pass', 'admin'),
-                ('00000000-0000-0000-0000-000000000002', 'user@test.itangold', 'user_test', 'hashed_pass', 'user')
-            ON CONFLICT (id) DO NOTHING
+                ('00000000-0000-0000-0000-000000000001', 'admin@test.itangold', 'admin_test', 'hashed_pass', 'admin', true),
+                ('00000000-0000-0000-0000-000000000002', 'user@test.itangold', 'user_test', 'hashed_pass', 'user', true)
+            ON CONFLICT (id) DO UPDATE SET role = EXCLUDED.role, is_active = true
         `);
+        await query(
+            `INSERT INTO user_sessions (user_id, token, expires_at, last_activity_at)
+             VALUES ($1, $2, NOW() + INTERVAL '1 hour', NOW()),
+                    ($3, $4, NOW() + INTERVAL '1 hour', NOW())
+             ON CONFLICT (token) DO UPDATE SET token = EXCLUDED.token`,
+            [
+                '00000000-0000-0000-0000-000000000001',
+                adminToken,
+                '00000000-0000-0000-0000-000000000002',
+                normalToken,
+            ],
+        );
 
         // Ensure a test agent exists
         const res = await query(`

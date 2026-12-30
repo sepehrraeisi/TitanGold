@@ -14,7 +14,70 @@
  */
 
 import { describe, it, expect, jest, beforeEach, afterEach } from '@jest/globals';
-import * as registry from '../../../services/agents/registry.js';
+
+const mockAxiosGet = jest.fn();
+jest.unstable_mockModule('axios', () => ({
+  default: { get: mockAxiosGet },
+  get: mockAxiosGet,
+}));
+
+const registry = await import('../../../services/agents/registry.js');
+
+function installSentimentTransportFixtures() {
+  mockAxiosGet.mockImplementation(async (url) => {
+    const target = String(url);
+    if (target.includes('api.twitter.com')) {
+      return {
+        data: {
+          data: [
+            { text: 'Bitcoin looks strong', created_at: '2026-01-07T12:00:00Z', public_metrics: { like_count: 4 } },
+          ],
+        },
+      };
+    }
+    if (target.includes('reddit.com')) {
+      return {
+        data: {
+          data: {
+            children: [
+              {
+                data: {
+                  title: 'Bitcoin looks strong',
+                  selftext: 'bullish momentum',
+                  score: 10,
+                  ups: 10,
+                  num_comments: 2,
+                  subreddit: 'Bitcoin',
+                  created_utc: 1700000000,
+                  url: 'https://example.test/reddit',
+                },
+              },
+            ],
+          },
+        },
+      };
+    }
+    if (target.includes('cryptopanic')) {
+      return {
+        data: {
+          results: [
+            { title: 'Bitcoin ETF news', votes: { positive: 8, negative: 2, neutral: 1 } },
+          ],
+        },
+      };
+    }
+    if (target.includes('newsapi')) {
+      return {
+        data: {
+          articles: [
+            { title: 'Crypto markets rally', description: 'Markets showing strength' },
+          ],
+        },
+      };
+    }
+    throw new Error(`Unexpected live HTTP in registry.test.js: ${target}`);
+  });
+}
 
 // Mock console methods to avoid cluttering test output
 const originalConsoleLog = console.log;
@@ -25,6 +88,12 @@ beforeEach(() => {
   console.log = jest.fn();
   console.error = jest.fn();
   console.warn = jest.fn();
+  mockAxiosGet.mockReset();
+  installSentimentTransportFixtures();
+  delete process.env.TWITTER_API_KEY;
+  delete process.env.TWITTER_BEARER_TOKEN;
+  delete process.env.NEWS_API_KEY;
+  delete process.env.CRYPTOPANIC_API_KEY;
 });
 
 afterEach(() => {
@@ -309,6 +378,7 @@ describe('Agent Registry - Execution', () => {
     expect(technical).toBeDefined();
     expect(risk).toBeDefined();
     expect(sentiment).toBeDefined();
+    expect(mockAxiosGet.mock.calls.some(([url]) => String(url).includes('reddit.com'))).toBe(true);
   });
 
   it('should execute agents with different parameters', async () => {

@@ -5,15 +5,17 @@
 
 import { jest } from '@jest/globals';
 
-// Mock MEXC service
+// Mock the canonical exchange boundary used by volume.js.
+// Preserve MEXC fail-closed private initialization by mocking getDefaultExchange
+// rather than reopening initializeExchange.
 const mockFetchOHLCV = jest.fn();
 const mockInitializeExchange = jest.fn();
 
-jest.unstable_mockModule('../../services/mexc.js', () => ({
-  default: jest.fn().mockImplementation(() => ({
-    initializeExchange: mockInitializeExchange,
+jest.unstable_mockModule('../../services/exchanges/index.js', () => ({
+  getDefaultExchange: () => ({
+    initialize: mockInitializeExchange,
     fetchOHLCV: mockFetchOHLCV
-  }))
+  })
 }));
 
 // Mock logger
@@ -365,26 +367,44 @@ describe('TITANGOLD Volume Analysis Agent - Integration Tests', () => {
     it('should handle MEXC initialization errors', async () => {
       mockInitializeExchange.mockRejectedValue(new Error('MEXC connection failed'));
 
-      await expect(run({ userId, symbol, timeframe })).rejects.toThrow();
+      try {
+        await run({ userId, symbol, timeframe, config: { useCache: false } });
+        throw new Error('Expected volume analysis to fail closed');
+      } catch (error) {
+        expect(error.code).toBe('VOLUME_ANALYSIS_ERROR');
+        expect(error.message).toBeDefined();
+      }
     });
 
     it('should handle insufficient data error', async () => {
       mockFetchOHLCV.mockResolvedValue(generateMockOHLCV(10, 50000)); // Too few candles
 
-      await expect(run({ userId, symbol, timeframe })).rejects.toThrow('Insufficient');
+      try {
+        await run({ userId, symbol, timeframe, config: { useCache: false } });
+        throw new Error('Expected volume analysis to fail closed');
+      } catch (error) {
+        expect(error.code).toBe('VOLUME_ANALYSIS_ERROR');
+        expect(String(error.error || error.message)).toMatch(/Insufficient/);
+      }
     });
 
     it('should handle empty OHLCV data', async () => {
       mockFetchOHLCV.mockResolvedValue([]);
 
-      await expect(run({ userId, symbol, timeframe })).rejects.toThrow();
+      try {
+        await run({ userId, symbol, timeframe, config: { useCache: false } });
+        throw new Error('Expected volume analysis to fail closed');
+      } catch (error) {
+        expect(error.code).toBe('VOLUME_ANALYSIS_ERROR');
+        expect(String(error.error || error.message)).toMatch(/Insufficient|0 candles/);
+      }
     });
 
     it('should provide detailed error information', async () => {
       mockFetchOHLCV.mockRejectedValue(new Error('API rate limit'));
 
       try {
-        await run({ userId, symbol, timeframe });
+        await run({ userId, symbol, timeframe, config: { useCache: false } });
         fail('Should have thrown error');
       } catch (error) {
         expect(error.code).toBe('VOLUME_ANALYSIS_ERROR');
@@ -430,7 +450,7 @@ describe('TITANGOLD Volume Analysis Agent - Integration Tests', () => {
       const result = await run({ userId, symbol, timeframe });
 
       expect(result.metadata.executionTime).toBeDefined();
-      expect(result.metadata.executionTime).toBeGreaterThan(0);
+      expect(result.metadata.executionTime).toBeGreaterThanOrEqual(0);
     });
   });
 
@@ -456,7 +476,7 @@ describe('TITANGOLD Volume Analysis Agent - Integration Tests', () => {
       expect(details.metrics.totalRuns).toBe(2);
       expect(details.metrics.successfulRuns).toBe(2);
       expect(details.metrics.failedRuns).toBe(0);
-      expect(details.metrics.avgExecutionTime).toBeGreaterThan(0);
+      expect(details.metrics.avgExecutionTime).toBeGreaterThanOrEqual(0);
       expect(details.metrics.successRate).toBe(100);
     });
 
@@ -477,7 +497,7 @@ describe('TITANGOLD Volume Analysis Agent - Integration Tests', () => {
 
       expect(result.metadata).toBeDefined();
       expect(result.metadata.dataPoints).toBeGreaterThan(0);
-      expect(result.metadata.executionTime).toBeGreaterThan(0);
+      expect(result.metadata.executionTime).toBeGreaterThanOrEqual(0);
       expect(result.metadata.cacheKey).toBeDefined();
       expect(result.metadata.timestamp).toBeDefined();
       expect(result.metadata.agent_version).toBe('1.0.0');

@@ -3,14 +3,15 @@
  * BACKEND-012: Implement Market Intelligence Agent
  */
 
-import { fetchOnChainMetrics, detectAnomalies, clearCache } from '../../services/onChainAPI.js';
+import { jest } from '@jest/globals';
 
-// Mock axios
-jest.mock('axios');
-import axios from 'axios';
+const mockAxiosGet = jest.fn();
+jest.unstable_mockModule('axios', () => ({
+  default: { get: mockAxiosGet },
+  get: mockAxiosGet
+}));
 
-// Mock logger
-jest.mock('../../services/logger.js', () => ({
+jest.unstable_mockModule('../../services/logger.js', () => ({
   logger: {
     info: jest.fn(),
     warn: jest.fn(),
@@ -18,12 +19,15 @@ jest.mock('../../services/logger.js', () => ({
   }
 }));
 
+const { fetchOnChainMetrics, detectAnomalies, clearCache } = await import('../../services/onChainAPI.js');
+const axios = { get: mockAxiosGet };
+
 describe('On-Chain API Service', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     clearCache();
     
-    axios.get = jest.fn();
+    axios.get = mockAxiosGet;
   });
 
   describe('fetchOnChainMetrics', () => {
@@ -223,7 +227,10 @@ describe('On-Chain API Service', () => {
     it('should handle API errors gracefully', async () => {
       axios.get.mockRejectedValue(new Error('API error'));
 
-      await expect(fetchOnChainMetrics('BTC/USDT', { useCache: false })).rejects.toThrow();
+      const result = await fetchOnChainMetrics('BTC/USDT', { useCache: false });
+      expect(result.symbol).toBe('BTC/USDT');
+      expect(result.metrics).toEqual({});
+      expect(result.sources.coinGecko).toBe(false);
     });
 
     it('should handle missing API keys', async () => {

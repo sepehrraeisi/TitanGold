@@ -104,14 +104,21 @@ describe('healthMonitoring data quality (lazy path)', () => {
   });
 
   it('buildHealthDataQualityView returns null on timeout without throwing', async () => {
+    let mockTimer;
     mockDuplicateSummary.mockImplementation(
-      () => new Promise((resolve) => setTimeout(() => resolve({ duplicateUrlGroups: 99 }), 5000)),
+      () => new Promise((resolve) => {
+        mockTimer = setTimeout(() => resolve({ duplicateUrlGroups: 99 }), 5000);
+      }),
     );
-    const dq = await buildHealthDataQualityView();
-    expect(dq.loaded).toBe(false);
-    expect(dq.duplicateUrlGroups).toBeNull();
-    expect(dq.meta.reason).toBe('timeout');
-    expect(dq.meta.unavailableMetrics).toContain('duplicateUrlGroups');
+    try {
+      const dq = await buildHealthDataQualityView();
+      expect(dq.loaded).toBe(false);
+      expect(dq.duplicateUrlGroups).toBeNull();
+      expect(dq.meta.reason).toBe('timeout');
+      expect(dq.meta.unavailableMetrics).toContain('duplicateUrlGroups');
+    } finally {
+      clearTimeout(mockTimer);
+    }
   }, 10_000);
 });
 

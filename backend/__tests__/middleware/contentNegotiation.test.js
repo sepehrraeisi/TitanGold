@@ -3,7 +3,7 @@
  * Tests JSON and CSV export formats for agent results
  */
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, jest } from '@jest/globals';
 import { contentNegotiation, toCSV } from '../../middleware/contentNegotiation.js';
 
 describe('Content Negotiation Middleware', () => {
@@ -11,17 +11,17 @@ describe('Content Negotiation Middleware', () => {
 
   beforeEach(() => {
     req = {
-      get: vi.fn(),
+      get: jest.fn(),
       params: { id: 'agent-1' }
     };
     
     res = {
-      json: vi.fn(),
-      send: vi.fn(),
-      set: vi.fn()
+      json: jest.fn(),
+      send: jest.fn(),
+      set: jest.fn()
     };
     
-    next = vi.fn();
+    next = jest.fn();
   });
 
   describe('Format Detection', () => {

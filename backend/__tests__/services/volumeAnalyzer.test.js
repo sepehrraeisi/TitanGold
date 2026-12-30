@@ -22,23 +22,30 @@ jest.unstable_mockModule('../../services/logger.js', () => ({
   }
 }));
 
+function expectFiniteNonNegativeInteger(value) {
+  expect(Number.isInteger(value)).toBe(true);
+  expect(value).toBeGreaterThanOrEqual(0);
+}
+
 describe('Volume Analyzer Service', () => {
   
-  // Helper: Generate mock OHLCV data
+  const FIXTURE_BASE_TIME = 1_704_067_200_000;
+
+  // Helper: Generate deterministic OHLCV data
   function generateOHLCV(length, startPrice = 100, trend = 0.001, volumeBase = 1000) {
     const ohlcv = [];
     let price = startPrice;
-    const baseTime = Date.now() - (length * 3600000);
+    const baseTime = FIXTURE_BASE_TIME;
     
     for (let i = 0; i < length; i++) {
-      const randomChange = (Math.random() - 0.5) * price * 0.02;
+      const deterministicSwing = (((i % 7) - 3) / 3) * price * 0.01;
       const trendChange = price * trend;
-      price = Math.max(price + randomChange + trendChange, startPrice * 0.5);
+      price = Math.max(price + deterministicSwing + trendChange, startPrice * 0.5);
       
-      const high = price * (1 + Math.random() * 0.01);
-      const low = price * (1 - Math.random() * 0.01);
+      const high = price * 1.005;
+      const low = price * 0.995;
       const open = i > 0 ? ohlcv[i - 1][4] : price;
-      const volume = volumeBase * (0.8 + Math.random() * 0.4); // ±20% variation
+      const volume = volumeBase;
       
       ohlcv.push([
         baseTime + i * 3600000, // timestamp
@@ -81,7 +88,7 @@ describe('Volume Analyzer Service', () => {
       // Create scenario: price falling but volume increasing on up days
       const ohlcv = [];
       let price = 100;
-      const baseTime = Date.now() - (30 * 3600000);
+      const baseTime = FIXTURE_BASE_TIME;
       
       for (let i = 0; i < 30; i++) {
         const open = price;
@@ -246,7 +253,8 @@ describe('Volume Analyzer Service', () => {
       const result = detectVolumeSpikes(ohlcv);
       
       expect(result.avgVolume).toBeGreaterThan(0);
-      expect(result.avgVolume).toBeCloseTo(1000, -2); // Within order of magnitude
+      expect(result.avgVolume).toBeCloseTo(1000, -2); // Existing tolerance preserved
+      expect(result.avgVolume).toBe(1000); // Independent constant-volume expectation
     });
 
     it('should classify spike severity', () => {
@@ -391,9 +399,44 @@ describe('Volume Analyzer Service', () => {
       const result = analyzeVolume(ohlcv);
       
       expect(result.metadata.dataPoints).toBe(80);
-      expect(result.metadata.executionTime).toBeGreaterThan(0);
+      expectFiniteNonNegativeInteger(result.metadata.executionTime);
       expect(result.metadata.timestamp).toBeDefined();
       expect(result.metadata.version).toBeDefined();
+    });
+
+    it('records a zero-duration executionTime under a frozen clock', () => {
+      const ohlcv = generateOHLCV(80, 100, 0);
+      const spy = jest.spyOn(Date, 'now').mockReturnValue(FIXTURE_BASE_TIME);
+      try {
+        const result = analyzeVolume(ohlcv);
+        expect(result.metadata.executionTime).toBe(0);
+        expectFiniteNonNegativeInteger(result.metadata.executionTime);
+        expect(result.metadata.dataPoints).toBe(80);
+        expect(result.metadata.timestamp).toBeDefined();
+        expect(result.metadata.version).toBeDefined();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('records a positive executionTime under an advancing clock', () => {
+      const ohlcv = generateOHLCV(80, 100, 0);
+      let now = FIXTURE_BASE_TIME;
+      const spy = jest.spyOn(Date, 'now').mockImplementation(() => {
+        const value = now;
+        now += 12;
+        return value;
+      });
+      try {
+        const result = analyzeVolume(ohlcv);
+        expect(result.metadata.executionTime).toBeGreaterThan(0);
+        expectFiniteNonNegativeInteger(result.metadata.executionTime);
+        expect(result.metadata.dataPoints).toBe(80);
+        expect(result.metadata.timestamp).toBeDefined();
+        expect(result.metadata.version).toBeDefined();
+      } finally {
+        spy.mockRestore();
+      }
     });
 
     it('should handle custom options', () => {
@@ -429,7 +472,7 @@ describe('Volume Analyzer Service', () => {
   describe('Edge Cases', () => {
     it('should handle flat market (no price movement)', () => {
       const ohlcv = [];
-      const baseTime = Date.now() - (30 * 3600000);
+      const baseTime = FIXTURE_BASE_TIME;
       
       for (let i = 0; i < 30; i++) {
         ohlcv.push([
@@ -463,14 +506,14 @@ describe('Volume Analyzer Service', () => {
 
     it('should handle extreme volatility', () => {
       const ohlcv = [];
-      const baseTime = Date.now() - (40 * 3600000);
+      const baseTime = FIXTURE_BASE_TIME;
       let price = 100;
       
       for (let i = 0; i < 40; i++) {
-        // Extreme price swings
-        price = price * (0.8 + Math.random() * 0.4);
+        // Extreme deterministic price swings
+        price = price * (i % 2 === 0 ? 1.15 : 0.87);
         const open = price;
-        const close = price * (0.9 + Math.random() * 0.2);
+        const close = price * (i % 3 === 0 ? 0.92 : 1.08);
         const high = Math.max(open, close) * 1.1;
         const low = Math.min(open, close) * 0.9;
         
@@ -480,7 +523,7 @@ describe('Volume Analyzer Service', () => {
           high,
           low,
           close,
-          1000 + Math.random() * 2000
+          1000 + ((i * 137) % 2000)
         ]);
       }
       

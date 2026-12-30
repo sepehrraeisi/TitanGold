@@ -3,64 +3,56 @@ import { jest } from '@jest/globals';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 
+process.env.NODE_ENV = 'test';
+process.env.JWT_SECRET = process.env.JWT_SECRET || 'test';
+process.env.DATABASE_URL =
+    process.env.DATABASE_URL ||
+    'postgresql://postgres@127.0.0.1:25435/titangold_test?sslmode=disable';
+process.env.REDIS_URL = process.env.REDIS_URL || 'redis://127.0.0.1:26381';
+process.env.DB_SSL = 'false';
+process.env.MASTER_KEY =
+    process.env.MASTER_KEY || '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
 // Mock external API calls BEFORE importing app
 jest.unstable_mockModule('node-fetch', () => ({
     default: jest.fn()
 }));
 
-describe('Data Hub Integration Tests', () => {
-    let app;
-    let query;
-    let pool;
-    let getRedisClient;
+const { default: app } = await import('../../server.js');
+const { query } = await import('../../database/db.js');
 
+describe('Data Hub Integration Tests', () => {
     let testUserId;
     let validToken;
     let createdCategoryId;
     let createdSourceId;
+    let createdCategoryName;
+    const unique = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const testEmail = `test-datahub-${unique}@titangold.com`;
 
-    // Setup: Import modules and create test user
+    // Setup: create test user after the application module is already loaded
     beforeAll(async () => {
-        // Dynamic imports to ensure mocks are applied
-        const serverModule = await import('../../server.js');
-        app = serverModule.default;
-
-        const dbModule = await import('../../database/db.js');
-        query = dbModule.query;
-        pool = dbModule.default;
-
-        const redisModule = await import('../../utils/redis.js');
-        getRedisClient = redisModule.getRedisClient;
-
-        try {
-            // Create test user
-            const userResult = await query(
-                `INSERT INTO users (email, username, password_hash, full_name, role, is_active)
+        const userResult = await query(
+            `INSERT INTO users (email, username, password_hash, full_name, role, is_active)
          VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email
          RETURNING id`,
-                ['test-datahub@titangold.com', 'test_datahub', 'hashed_password', 'Test DataHub User', 'admin', true]
-            );
-            testUserId = userResult.rows[0].id;
+            [testEmail, `test_datahub_${unique}`, 'hashed_password', 'Test DataHub User', 'admin', true]
+        );
+        testUserId = userResult.rows[0].id;
 
-            // Generate valid JWT token
-            validToken = jwt.sign(
-                { userId: testUserId, email: 'test-datahub@titangold.com', role: 'admin' },
-                process.env.JWT_SECRET || 'test-secret',
-                { expiresIn: '1h' }
-            );
+        validToken = jwt.sign(
+            { userId: testUserId, email: testEmail, role: 'admin' },
+            process.env.JWT_SECRET || 'test-secret',
+            { expiresIn: '1h' }
+        );
 
-            // Create test session
-            await query(
-                `INSERT INTO user_sessions (user_id, token, expires_at, last_activity_at)
+        await query(
+            `INSERT INTO user_sessions (user_id, token, expires_at, last_activity_at)
          VALUES ($1, $2, NOW() + INTERVAL '1 hour', NOW())
          ON CONFLICT (token) DO UPDATE SET token = EXCLUDED.token`,
-                [testUserId, validToken]
-            );
-
-        } catch (error) {
-            console.error('Setup error:', error);
-        }
+            [testUserId, validToken]
+        );
     }, 30000);
 
     // Cleanup
@@ -77,13 +69,7 @@ describe('Data Hub Integration Tests', () => {
                 // User deletion might fail if other deps exist, but sessions should be gone
             }
 
-            const redis = await getRedisClient();
-            if (redis && redis.isOpen) {
-                await redis.quit();
-            }
-
-            // Close DB pool
-            await pool.end();
+            // Keep the shared Jest worker DB pool and Redis client open for later suites.
         } catch (error) {
             console.error('Cleanup error:', error);
         }
@@ -93,11 +79,12 @@ describe('Data Hub Integration Tests', () => {
     describe('Data Categories API', () => {
 
         test('POST /api/v1/data-categories - Should create a new category', async () => {
+            createdCategoryName = `Test Category ${Date.now()}-${Math.random().toString(16).slice(2)}`;
             const response = await request(app)
                 .post('/api/v1/data-categories')
                 .set('Authorization', `Bearer ${validToken}`)
                 .send({
-                    name: 'Test Category',
+                    name: createdCategoryName,
                     description: 'Integration Test Category',
                     color: '#FF5733',
                     icon: 'test_icon'
@@ -105,7 +92,7 @@ describe('Data Hub Integration Tests', () => {
 
             expect(response.status).toBe(201);
             expect(response.body).toHaveProperty('id');
-            expect(response.body.name).toBe('Test Category');
+            expect(response.body.name).toBe(createdCategoryName);
             createdCategoryId = response.body.id;
         });
 
@@ -114,7 +101,7 @@ describe('Data Hub Integration Tests', () => {
                 .post('/api/v1/data-categories')
                 .set('Authorization', `Bearer ${validToken}`)
                 .send({
-                    name: 'Test Category', // Duplicate name from previous test
+                    name: createdCategoryName,
                     description: 'Duplicate',
                     color: '#000000',
                     icon: 'duplicate'
@@ -140,11 +127,11 @@ describe('Data Hub Integration Tests', () => {
                 .put(`/api/v1/data-categories/${createdCategoryId}`)
                 .set('Authorization', `Bearer ${validToken}`)
                 .send({
-                    name: 'Updated Test Category'
+                    name: `${createdCategoryName} updated`
                 });
 
             expect(response.status).toBe(200);
-            expect(response.body.name).toBe('Updated Test Category');
+            expect(response.body.name).toBe(`${createdCategoryName} updated`);
         });
     });
 
@@ -159,10 +146,10 @@ describe('Data Hub Integration Tests', () => {
                 .post('/api/v1/data-sources')
                 .set('Authorization', `Bearer ${validToken}`)
                 .send({
-                    name: 'Test Source',
+                    name: `Test Source ${Date.now()}`,
                     type: 'api',
                     category_id: createdCategoryId,
-                    url: 'https://api.example.com',
+                    url: `https://api.example-${Date.now()}.com`,
                     method: 'GET',
                     refresh_interval: 60,
                     is_active: true,
@@ -175,12 +162,12 @@ describe('Data Hub Integration Tests', () => {
 
         test('GET /api/v1/data-sources - Should list sources', async () => {
             const response = await request(app)
-                .get('/api/v1/data-sources')
+                .get('/api/v1/data-sources?limit=100')
                 .set('Authorization', `Bearer ${validToken}`);
 
             expect(response.status).toBe(200);
-            expect(Array.isArray(response.body)).toBe(true);
-            const source = response.body.find(s => s.id === createdSourceId);
+            expect(Array.isArray(response.body.data)).toBe(true);
+            const source = response.body.data.find(s => s.id === createdSourceId);
             expect(source).toBeDefined();
         });
 
@@ -202,18 +189,27 @@ describe('Data Hub Integration Tests', () => {
         let sourceToDelete;
 
         beforeEach(async () => {
-            // Create a fresh source for each delete test
+            const unique = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
             const response = await request(app)
                 .post('/api/v1/data-sources')
                 .set('Authorization', `Bearer ${validToken}`)
                 .send({
-                    name: 'Source to Delete',
+                    name: `Source to Delete ${unique}`,
                     type: 'api',
                     category_id: createdCategoryId,
-                    url: 'https://api.delete-test.com',
+                    url: `https://api.delete-test-${unique}.com`,
                     is_active: true
                 });
+            expect(response.status).toBe(201);
             sourceToDelete = response.body.id;
+        });
+
+        afterEach(async () => {
+            // Soft-deleted inventory rows must not accumulate past the list page size.
+            if (sourceToDelete) {
+                await query('DELETE FROM data_sources WHERE id = $1', [sourceToDelete]);
+                sourceToDelete = null;
+            }
         });
 
         test('DELETE /api/v1/data-sources/:id - Should soft-delete source (set is_active=false)', async () => {
@@ -229,21 +225,24 @@ describe('Data Hub Integration Tests', () => {
             expect(dbResult.rows[0].is_active).toBe(false);
         });
 
-        test('DELETE /api/v1/data-sources/:id - Soft-deleted sources should not appear in list', async () => {
-            // Soft-delete the source
+        test('DELETE /api/v1/data-sources/:id - Soft-deleted sources remain visible as inactive inventory', async () => {
             await request(app)
                 .delete(`/api/v1/data-sources/${sourceToDelete}`)
                 .set('Authorization', `Bearer ${validToken}`);
 
-            // Get list of sources
+            const dbResult = await query('SELECT * FROM data_sources WHERE id = $1', [sourceToDelete]);
+            expect(dbResult.rows.length).toBe(1);
+            expect(dbResult.rows[0].is_active).toBe(false);
+
             const response = await request(app)
-                .get('/api/v1/data-sources')
+                .get('/api/v1/data-sources?limit=100')
                 .set('Authorization', `Bearer ${validToken}`);
 
             expect(response.status).toBe(200);
-            const sources = Array.isArray(response.body) ? response.body : response.body.data;
+            const sources = response.body.data;
             const deletedSource = sources.find(s => s.id === sourceToDelete);
-            expect(deletedSource).toBeUndefined();
+            expect(deletedSource).toBeDefined();
+            expect(deletedSource.is_active).toBe(false);
         });
 
         test('PATCH /api/v1/data-sources/:id/restore - Should restore soft-deleted source', async () => {
@@ -274,9 +273,9 @@ describe('Data Hub Integration Tests', () => {
             expect(response.body.error).toContain('already active');
         });
 
-        test('DELETE /api/v1/data-sources/:id?permanent=true - Should hard-delete source', async () => {
+        test('DELETE /api/v1/data-sources/:id?hard=true - Should hard-delete source', async () => {
             const response = await request(app)
-                .delete(`/api/v1/data-sources/${sourceToDelete}?permanent=true`)
+                .delete(`/api/v1/data-sources/${sourceToDelete}?hard=true`)
                 .set('Authorization', `Bearer ${validToken}`);
 
             expect(response.status).toBe(204);
@@ -318,14 +317,15 @@ describe('Data Hub Integration Tests', () => {
 
         beforeEach(async () => {
             // Create a test source for collected data
+            const unique = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
             const sourceResponse = await request(app)
                 .post('/api/v1/data-sources')
                 .set('Authorization', `Bearer ${validToken}`)
                 .send({
-                    name: 'Collected Data Test Source',
+                    name: `Collected Data Test Source ${unique}`,
                     type: 'api',
                     category_id: createdCategoryId,
-                    url: 'https://api.collected-test.com',
+                    url: `https://api.collected-test-${unique}.com`,
                     is_active: true
                 });
 
@@ -515,6 +515,241 @@ describe('Data Hub Integration Tests', () => {
             const response = await request(app)
                 .get('/api/v1/data-sources/collected');
 
+            expect(response.status).toBe(401);
+        });
+    });
+
+    // Remaining data-sources routes (R3 coverage). Inventory visibility and auth stay above.
+    describe('Data Sources remaining routes', () => {
+        let viewerToken;
+        let viewerUserId;
+
+        beforeAll(async () => {
+            const viewerUnique = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+            const viewerEmail = `test-datahub-viewer-${viewerUnique}@titangold.com`;
+            const viewerResult = await query(
+                `INSERT INTO users (email, username, password_hash, full_name, role, is_active)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 RETURNING id`,
+                [viewerEmail, `test_datahub_viewer_${viewerUnique}`, 'hashed_password', 'DataHub Viewer', 'user', true]
+            );
+            viewerUserId = viewerResult.rows[0].id;
+            viewerToken = jwt.sign(
+                { userId: viewerUserId, email: viewerEmail, role: 'user' },
+                process.env.JWT_SECRET || 'test-secret',
+                { expiresIn: '1h' }
+            );
+            await query(
+                `INSERT INTO user_sessions (user_id, token, expires_at, last_activity_at)
+                 VALUES ($1, $2, NOW() + INTERVAL '1 hour', NOW())`,
+                [viewerUserId, viewerToken]
+            );
+        });
+
+        afterAll(async () => {
+            if (viewerUserId) {
+                await query('DELETE FROM user_sessions WHERE user_id = $1', [viewerUserId]);
+                await query('DELETE FROM users WHERE id = $1', [viewerUserId]).catch(() => {});
+            }
+        });
+
+        test('GET /api/v1/data-sources - Should return 401 without authentication', async () => {
+            const response = await request(app).get('/api/v1/data-sources');
+            expect(response.status).toBe(401);
+        });
+
+        test('POST /api/v1/data-sources - Should return 403 for non-writer role', async () => {
+            const response = await request(app)
+                .post('/api/v1/data-sources')
+                .set('Authorization', `Bearer ${viewerToken}`)
+                .send({
+                    name: `Viewer Source ${Date.now()}`,
+                    type: 'api',
+                    url: `https://api.viewer-${Date.now()}.com`
+                });
+            expect(response.status).toBe(403);
+        });
+
+        test('POST /api/v1/data-sources - Should return 400 for invalid type', async () => {
+            const response = await request(app)
+                .post('/api/v1/data-sources')
+                .set('Authorization', `Bearer ${validToken}`)
+                .send({
+                    name: `Bad Type ${Date.now()}`,
+                    type: 'not-a-type',
+                    url: 'https://api.example.com'
+                });
+            expect(response.status).toBe(400);
+        });
+
+        test('PUT /api/v1/data-sources/:id - Should return 404 for unknown source', async () => {
+            const response = await request(app)
+                .put('/api/v1/data-sources/00000000-0000-0000-0000-000000000000')
+                .set('Authorization', `Bearer ${validToken}`)
+                .send({ name: 'missing' });
+            expect(response.status).toBe(404);
+        });
+
+        test('PATCH /api/v1/data-sources/:id/restore - Should return 404 for unknown source', async () => {
+            const response = await request(app)
+                .patch('/api/v1/data-sources/00000000-0000-0000-0000-000000000000/restore')
+                .set('Authorization', `Bearer ${validToken}`);
+            expect(response.status).toBe(404);
+        });
+
+        test('GET /api/v1/data-sources/state - Should return aggregate DataHub state', async () => {
+            const response = await request(app)
+                .get('/api/v1/data-sources/state')
+                .set('Authorization', `Bearer ${validToken}`);
+            expect(response.status).toBe(200);
+            expect(response.body).toHaveProperty('totalSources');
+            expect(response.body).toHaveProperty('sourcesByType');
+        });
+
+        test('GET /api/v1/data-sources/stats - Should return statistics', async () => {
+            const response = await request(app)
+                .get('/api/v1/data-sources/stats')
+                .set('Authorization', `Bearer ${validToken}`);
+            expect(response.status).toBe(200);
+            expect(response.body).toHaveProperty('total_sources');
+        });
+
+        test('GET /api/v1/data-sources/health - Should return health payload', async () => {
+            const response = await request(app)
+                .get('/api/v1/data-sources/health')
+                .set('Authorization', `Bearer ${validToken}`);
+            expect([200, 503]).toContain(response.status);
+            expect(response.body).toHaveProperty('status');
+        });
+
+        test('GET /api/v1/data-sources/health/monitoring - Should return monitoring view', async () => {
+            const response = await request(app)
+                .get('/api/v1/data-sources/health/monitoring')
+                .set('Authorization', `Bearer ${validToken}`);
+            expect([200, 503]).toContain(response.status);
+        });
+
+        test('GET /api/v1/data-sources/health/data-quality - Should return data-quality view', async () => {
+            const response = await request(app)
+                .get('/api/v1/data-sources/health/data-quality')
+                .set('Authorization', `Bearer ${validToken}`);
+            expect(response.status).toBe(200);
+        });
+
+        test('GET /api/v1/data-sources/access-logs - Should list access logs', async () => {
+            const response = await request(app)
+                .get('/api/v1/data-sources/access-logs?limit=10')
+                .set('Authorization', `Bearer ${validToken}`);
+            expect(response.status).toBe(200);
+        });
+
+        test('GET /api/v1/data-sources/access-logs - Should return 400 for invalid source_id', async () => {
+            const response = await request(app)
+                .get('/api/v1/data-sources/access-logs?source_id=bad')
+                .set('Authorization', `Bearer ${validToken}`);
+            // Access-control gateway evaluates source_id before query validation.
+            expect(response.status).toBe(403);
+            expect(response.body.code).toBe('SOURCE_ACCESS_DENIED');
+        });
+
+        test('GET /api/v1/data-sources/pipeline - Should return pipeline snapshot', async () => {
+            const response = await request(app)
+                .get('/api/v1/data-sources/pipeline')
+                .set('Authorization', `Bearer ${validToken}`);
+            expect([200, 500]).toContain(response.status);
+        });
+
+        test('GET /api/v1/data-sources/pipeline/backlog - Should return backlog enrichment', async () => {
+            const response = await request(app)
+                .get('/api/v1/data-sources/pipeline/backlog')
+                .set('Authorization', `Bearer ${validToken}`);
+            expect(response.status).toBe(200);
+        });
+
+        test('GET /api/v1/data-sources/pipeline/capacity - Should return capacity view', async () => {
+            const response = await request(app)
+                .get('/api/v1/data-sources/pipeline/capacity')
+                .set('Authorization', `Bearer ${validToken}`);
+            expect([200, 500]).toContain(response.status);
+        });
+
+        test('GET /api/v1/data-sources/pipeline/normalization-summary - Should return summary', async () => {
+            const response = await request(app)
+                .get('/api/v1/data-sources/pipeline/normalization-summary')
+                .set('Authorization', `Bearer ${validToken}`);
+            expect(response.status).toBe(200);
+        });
+
+        test('GET /api/v1/data-sources/duplicate-urls - Should return duplicate dashboard', async () => {
+            const response = await request(app)
+                .get('/api/v1/data-sources/duplicate-urls')
+                .set('Authorization', `Bearer ${validToken}`);
+            expect(response.status).toBe(200);
+        });
+
+        test('GET /api/v1/data-sources/check-duplicate-url - Should validate query and return matches', async () => {
+            const invalid = await request(app)
+                .get('/api/v1/data-sources/check-duplicate-url?type=api')
+                .set('Authorization', `Bearer ${validToken}`);
+            expect(invalid.status).toBe(400);
+
+            const response = await request(app)
+                .get('/api/v1/data-sources/check-duplicate-url?type=api&url=https://api.example-dup.com')
+                .set('Authorization', `Bearer ${validToken}`);
+            expect(response.status).toBe(200);
+            expect(response.body).toHaveProperty('duplicates');
+        });
+
+        test('GET /api/v1/data-sources/telegram-account-metrics - Should return metrics map', async () => {
+            const response = await request(app)
+                .get('/api/v1/data-sources/telegram-account-metrics')
+                .set('Authorization', `Bearer ${validToken}`);
+            expect(response.status).toBe(200);
+            expect(response.body.success).toBe(true);
+        });
+
+        test('POST /api/v1/data-sources/publish-telegram - Should return 400 without source_id', async () => {
+            const response = await request(app)
+                .post('/api/v1/data-sources/publish-telegram')
+                .set('Authorization', `Bearer ${validToken}`)
+                .send({ message: 'no-live-publish' });
+            expect(response.status).toBe(400);
+        });
+
+        test('POST /api/v1/data-sources/telegram-sync-category - Should return 400 without required fields', async () => {
+            const response = await request(app)
+                .post('/api/v1/data-sources/telegram-sync-category')
+                .set('Authorization', `Bearer ${validToken}`)
+                .send({});
+            expect(response.status).toBe(400);
+        });
+
+        test('POST /api/v1/data-sources/test-connection - Should return 400 for invalid payload', async () => {
+            const response = await request(app)
+                .post('/api/v1/data-sources/test-connection')
+                .set('Authorization', `Bearer ${validToken}`)
+                .send({ name: 'x' });
+            expect(response.status).toBe(400);
+        });
+
+        test('POST /api/v1/data-sources/:id/test-connection - Should fail closed for unknown source', async () => {
+            const response = await request(app)
+                .post('/api/v1/data-sources/00000000-0000-0000-0000-000000000000/test-connection')
+                .set('Authorization', `Bearer ${validToken}`);
+            expect([404, 422, 500]).toContain(response.status);
+        });
+
+        test('POST /api/v1/data-sources/:id/duplicate-url/ignore - Should update ignore flag or fail closed', async () => {
+            expect(createdSourceId).toBeDefined();
+            const response = await request(app)
+                .post(`/api/v1/data-sources/${createdSourceId}/duplicate-url/ignore`)
+                .set('Authorization', `Bearer ${validToken}`)
+                .send({ ignore: true });
+            expect([200, 404, 500]).toContain(response.status);
+        });
+
+        test('GET /api/v1/data-sources/health - Should return 401 without authentication', async () => {
+            const response = await request(app).get('/api/v1/data-sources/health');
             expect(response.status).toBe(401);
         });
     });

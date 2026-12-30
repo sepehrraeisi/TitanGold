@@ -12,25 +12,14 @@ jest.unstable_mockModule('node-fetch', () => ({
     default: jest.fn()
 }));
 
+const { default: app } = await import('../../server.js');
+const { query } = await import('../../database/db.js');
+
 describe('Telegram Collector / Data Hub Integration', () => {
-    let app;
-    let query;
-    let pool;
-    let getRedisClient;
     let testUserId;
     let validToken;
 
     beforeAll(async () => {
-        const serverModule = await import('../../server.js');
-        app = serverModule.default;
-
-        const dbModule = await import('../../database/db.js');
-        query = dbModule.query;
-        pool = dbModule.default;
-
-        const redisModule = await import('../../utils/redis.js');
-        getRedisClient = redisModule.getRedisClient;
-
         try {
             const userResult = await query(
                 `INSERT INTO users (email, username, password_hash, full_name, role, is_active)
@@ -63,9 +52,7 @@ describe('Telegram Collector / Data Hub Integration', () => {
             if (testUserId) {
                 await query('DELETE FROM user_sessions WHERE user_id = $1', [testUserId]);
             }
-            const redis = await getRedisClient();
-            if (redis && redis.isOpen) await redis.quit();
-            await pool.end();
+            // Keep the shared Jest worker DB pool and Redis client open for later suites.
         } catch (error) {
             console.error('Cleanup error:', error);
         }

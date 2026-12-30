@@ -2,6 +2,7 @@
 // Unit Tests: SMA Crossover Example Agent (BACKEND-018)
 // ============================================================================
 
+import { jest } from '@jest/globals';
 import {
   run,
   getDetails,
@@ -10,6 +11,11 @@ import {
   validateConfig,
   healthCheck
 } from '../../../services/agents/sma_crossover_example.js';
+
+function expectFiniteNonNegativeInteger(value) {
+  expect(Number.isInteger(value)).toBe(true);
+  expect(value).toBeGreaterThanOrEqual(0);
+}
 
 describe('SMA Crossover Example Agent (BACKEND-018)', () => {
   // ============================================================================
@@ -90,8 +96,45 @@ describe('SMA Crossover Example Agent (BACKEND-018)', () => {
       expect(result._meta).toBeDefined();
       expect(result._meta.agent_key).toBe('sma_crossover_example');
       expect(result._meta.version).toBe('1.0.0');
-      expect(result._meta.executionTime).toBeGreaterThan(0);
+      expectFiniteNonNegativeInteger(result._meta.executionTime);
       expect(result._meta.timestamp).toBeDefined();
+    });
+
+    it('records a zero-duration executionTime under a frozen clock', async () => {
+      const spy = jest.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+      try {
+        const result = await run({
+          symbol: 'BTCUSDT'
+        });
+        expect(result._meta.executionTime).toBe(0);
+        expectFiniteNonNegativeInteger(result._meta.executionTime);
+        expect(result._meta.agent_key).toBe('sma_crossover_example');
+        expect(result._meta.version).toBe('1.0.0');
+        expect(result._meta.timestamp).toBeDefined();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('records a positive executionTime under an advancing clock', async () => {
+      let now = 1_700_000_000_000;
+      const spy = jest.spyOn(Date, 'now').mockImplementation(() => {
+        const value = now;
+        now += 12;
+        return value;
+      });
+      try {
+        const result = await run({
+          symbol: 'BTCUSDT'
+        });
+        expect(result._meta.executionTime).toBeGreaterThan(0);
+        expectFiniteNonNegativeInteger(result._meta.executionTime);
+        expect(result._meta.agent_key).toBe('sma_crossover_example');
+        expect(result._meta.version).toBe('1.0.0');
+        expect(result._meta.timestamp).toBeDefined();
+      } finally {
+        spy.mockRestore();
+      }
     });
 
     it('should return indicators data', async () => {

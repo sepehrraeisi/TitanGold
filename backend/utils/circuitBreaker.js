@@ -103,14 +103,21 @@ export class CircuitBreaker {
    * @returns {Promise} Result
    */
   async executeWithTimeout(fn) {
-    return Promise.race([
-      fn(),
-      new Promise((_, reject) => {
-        setTimeout(() => {
-          reject(new Error(`Request timeout after ${this.timeout}ms`));
-        }, this.timeout);
-      })
-    ]);
+    let timeoutId;
+    try {
+      return await Promise.race([
+        fn(),
+        new Promise((_, reject) => {
+          timeoutId = setTimeout(() => {
+            reject(new Error(`Request timeout after ${this.timeout}ms`));
+          }, this.timeout);
+        })
+      ]);
+    } finally {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+      }
+    }
   }
   
   /**

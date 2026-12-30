@@ -96,10 +96,18 @@ export default {
   ],
   
   // Setup files
-  // setupFilesAfterEnv: ['<rootDir>/__tests__/setup.js'], // Uncomment if needed
+  setupFilesAfterEnv: ['<rootDir>/__tests__/setup.js'],
   
-  // Maximum number of concurrent workers
+  // Maximum number of concurrent workers.
+  // Default bounded parallel execution: 50% of available CPUs, retaining
+  // at least two workers on the intended GitHub 4-vCPU runner class.
   maxWorkers: '50%',
+
+  // Recycle workers whose idle heap exceeds 128 MB. Coverage workers otherwise
+  // retain multi-gigabyte heaps, and unit workers can remain near 300 MB RSS
+  // under a 256 MB heap limit; native OS teardown of those processes exceeds
+  // Jest 29.7's 500 ms graceful-exit window even after clean JS shutdown.
+  workerIdleMemoryLimit: '128MB',
   
   // Notify on test completion
   notify: false,

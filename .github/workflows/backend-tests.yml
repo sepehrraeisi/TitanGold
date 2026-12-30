@@ -5,16 +5,18 @@ on:
     branches: [ main, develop ]
     paths:
       - 'backend/**'
+      - 'database/schema.sql'
       - '.github/workflows/backend-tests.yml'
   pull_request:
     branches: [ main, develop ]
     paths:
       - 'backend/**'
+      - 'database/schema.sql'
       - '.github/workflows/backend-tests.yml'
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Production runtime is Node 20.19.x.
     strategy:
       fail-fast: false
@@ -37,10 +39,22 @@ jobs:
         ports:
           - 5432:5432
 
+      redis:
+        image: redis:7
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+
     env:
       DATABASE_URL: postgresql://postgres@localhost:5432/titangold_test?sslmode=disable
       DB_SSL: 'false'
       NODE_ENV: test
+      JWT_SECRET: test
+      REDIS_URL: redis://127.0.0.1:6379
 
     steps:
     - name: Checkout code
@@ -57,6 +71,11 @@ jobs:
       run: |
         cd backend
         npm ci
+
+    - name: Install Playwright Chromium
+      run: |
+        cd backend
+        npx playwright install --with-deps chromium
 
     - name: Prepare schema for DB-touching unit tests
       env:
@@ -77,22 +96,240 @@ jobs:
         "
         npm run migrate:up
 
+    - name: Prepare runner diagnostics
+      run: |
+        DIAG_DIR="${RUNNER_TEMP}/backend-ci-diagnostics"
+        mkdir -p "$DIAG_DIR"
+        if [ ! -x /usr/bin/time ]; then
+          sudo apt-get update
+          sudo apt-get install -y time
+        fi
+        cat > "$DIAG_DIR/collect.sh" <<'EOF'
+        #!/usr/bin/env bash
+        set -u
+        DIAG_DIR="${RUNNER_TEMP}/backend-ci-diagnostics"
+        LABEL="${1:-snapshot}"
+        OUT="$DIAG_DIR/${LABEL}.txt"
+        {
+          echo "label=${LABEL}"
+          echo "timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "nproc=$(nproc)"
+          echo "MemTotal_kB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+          echo "MemAvailable_kB=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+          if [ -f /sys/fs/cgroup/memory.max ]; then
+            echo "cgroup_memory_max=$(cat /sys/fs/cgroup/memory.max)"
+          elif [ -f /sys/fs/cgroup/memory/memory.limit_in_bytes ]; then
+            echo "cgroup_memory_limit_in_bytes=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes)"
+          else
+            echo "cgroup_memory_limit=UNAVAILABLE"
+          fi
+          PARENT_HEAP=$(node -e 'process.stdout.write(String(require("v8").getHeapStatistics().heap_size_limit))')
+          echo "parent_heap_size_limit=${PARENT_HEAP}"
+          echo "worker_heap_limits_begin"
+          for pid in $(pgrep -u "$(id -u)" -f 'node|jest' || true); do
+            if [ -r "/proc/${pid}/status" ] && [ -r "/proc/${pid}/cmdline" ]; then
+              cmd=$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)
+              case "$cmd" in
+                *node*|*jest*) ;;
+                *) continue ;;
+              esac
+              rss=$(awk '/^VmRSS:/ {print $2}' "/proc/${pid}/status")
+              hwm=$(awk '/^VmHWM:/ {print $2}' "/proc/${pid}/status")
+              node_opts=""
+              if [ -r "/proc/${pid}/environ" ]; then
+                node_opts=$(tr '\0' '\n' < "/proc/${pid}/environ" 2>/dev/null | awk -F= '/^NODE_OPTIONS=/{print substr($0,14)}' || true)
+              fi
+              worker_heap="$PARENT_HEAP"
+              case "$node_opts" in
+                *max-old-space-size=*)
+                  mb=$(printf '%s\n' "$node_opts" | sed -n 's/.*max-old-space-size=\([0-9][0-9]*\).*/\1/p')
+                  if [ -n "$mb" ]; then
+                    worker_heap=$((mb * 1024 * 1024))
+                  fi
+                  ;;
+              esac
+              echo "pid=${pid} heap_size_limit=${worker_heap} VmRSS_kB=${rss} VmHWM_kB=${hwm} NODE_OPTIONS=${node_opts} cmd=${cmd}"
+            fi
+          done
+          echo "worker_heap_limits_end"
+          if [ -f "$DIAG_DIR/peak-aggregate-rss-kb.txt" ]; then
+            echo "peak_aggregate_rss_kB=$(cat "$DIAG_DIR/peak-aggregate-rss-kb.txt")"
+          fi
+          if [ -f "$DIAG_DIR/worker-heap-during-run.txt" ]; then
+            echo "worker_heap_during_run_begin"
+            cat "$DIAG_DIR/worker-heap-during-run.txt"
+            echo "worker_heap_during_run_end"
+          fi
+          if [ -f "$DIAG_DIR/lifecycle.txt" ]; then
+            echo "lifecycle_begin"
+            cat "$DIAG_DIR/lifecycle.txt"
+            echo "lifecycle_end"
+          fi
+        } > "$OUT"
+        EOF
+        chmod +x "$DIAG_DIR/collect.sh"
+        cat > "$DIAG_DIR/sample.sh" <<'EOF'
+        #!/usr/bin/env bash
+        set -u
+        DIAG_DIR="${RUNNER_TEMP}/backend-ci-diagnostics"
+        peak=$(cat "$DIAG_DIR/peak-aggregate-rss-kb.txt" 2>/dev/null || echo 0)
+        rss=$(ps -u "$(id -u)" -o rss=,comm= | awk '$2 ~ /node|jest/ {s+=$1} END {print s+0}')
+        if [ "$rss" -gt "$peak" ]; then
+          echo "$rss" > "$DIAG_DIR/peak-aggregate-rss-kb.txt"
+          {
+            echo "timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "peak_aggregate_rss_kB=${rss}"
+            PARENT_HEAP=$(node -e 'process.stdout.write(String(require("v8").getHeapStatistics().heap_size_limit))')
+            echo "parent_heap_size_limit=${PARENT_HEAP}"
+            for pid in $(pgrep -u "$(id -u)" -f 'node|jest' || true); do
+              if [ -r "/proc/${pid}/status" ]; then
+                wrss=$(awk '/^VmRSS:/ {print $2}' "/proc/${pid}/status")
+                hwm=$(awk '/^VmHWM:/ {print $2}' "/proc/${pid}/status")
+                node_opts=""
+                if [ -r "/proc/${pid}/environ" ]; then
+                  node_opts=$(tr '\0' '\n' < "/proc/${pid}/environ" 2>/dev/null | awk -F= '/^NODE_OPTIONS=/{print substr($0,14)}' || true)
+                fi
+                worker_heap="$PARENT_HEAP"
+                case "$node_opts" in
+                  *max-old-space-size=*)
+                    mb=$(printf '%s\n' "$node_opts" | sed -n 's/.*max-old-space-size=\([0-9][0-9]*\).*/\1/p')
+                    if [ -n "$mb" ]; then
+                      worker_heap=$((mb * 1024 * 1024))
+                    fi
+                    ;;
+                esac
+                echo "pid=${pid} heap_size_limit=${worker_heap} VmRSS_kB=${wrss} VmHWM_kB=${hwm}"
+              fi
+            done
+            echo "---"
+          } >> "$DIAG_DIR/worker-heap-during-run.txt"
+        fi
+        {
+          echo "timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ) node_jest_count=$(pgrep -c -u "$(id -u)" -f 'node|jest' || true) aggregate_rss_kB=${rss}"
+        } >> "$DIAG_DIR/lifecycle.txt"
+        EOF
+        chmod +x "$DIAG_DIR/sample.sh"
+        echo 0 > "$DIAG_DIR/peak-aggregate-rss-kb.txt"
+        : > "$DIAG_DIR/worker-heap-during-run.txt"
+        : > "$DIAG_DIR/lifecycle.txt"
+        cat > "$DIAG_DIR/print-summary.sh" <<'EOF'
+        #!/usr/bin/env bash
+        set -u
+        DIAG_DIR="${RUNNER_TEMP}/backend-ci-diagnostics"
+        LABEL="${1:-snapshot}"
+        SRC="$DIAG_DIR/${LABEL}.txt"
+        echo "===== backend-ci-resource-summary ${LABEL} ====="
+        if [ ! -f "$SRC" ]; then
+          echo "summary_unavailable=${LABEL}"
+          echo "===== end backend-ci-resource-summary ${LABEL} ====="
+          exit 0
+        fi
+        awk '
+          /^(label|timestamp|nproc|MemTotal_kB|MemAvailable_kB|cgroup_memory_max|cgroup_memory_limit_in_bytes|cgroup_memory_limit|parent_heap_size_limit|peak_aggregate_rss_kB)=/ { print }
+          /^pid=/ {
+            rss=""; hwm=""; heap="";
+            for (i = 1; i <= NF; i++) {
+              if ($i ~ /^VmRSS_kB=/) rss=$i;
+              if ($i ~ /^VmHWM_kB=/) hwm=$i;
+              if ($i ~ /^heap_size_limit=/) heap=$i;
+            }
+            print "worker " heap " " rss " " hwm;
+          }
+        ' "$SRC"
+        echo "===== end backend-ci-resource-summary ${LABEL} ====="
+        EOF
+        chmod +x "$DIAG_DIR/print-summary.sh"
+
+    - name: Collect runner diagnostics before unit tests
+      run: |
+        "$RUNNER_TEMP/backend-ci-diagnostics/collect.sh" before-unit
+        "$RUNNER_TEMP/backend-ci-diagnostics/print-summary.sh" before-unit
+
     - name: Run unit tests
       run: |
-        cd backend
-        npm run test:unit
+        DIAG_DIR="${RUNNER_TEMP}/backend-ci-diagnostics"
+        SAMPLE_PID=""
+        (
+          while true; do
+            "$DIAG_DIR/sample.sh"
+            sleep 1
+          done
+        ) &
+        SAMPLE_PID=$!
+        set +e
+        /usr/bin/time -v -o "$DIAG_DIR/unit-time.txt" bash -lc 'cd backend && npm run test:unit'
+        STATUS=$?
+        set -e
+        kill "$SAMPLE_PID" >/dev/null 2>&1 || true
+        wait "$SAMPLE_PID" >/dev/null 2>&1 || true
+        set +e
+        "$DIAG_DIR/collect.sh" after-unit
+        "$DIAG_DIR/print-summary.sh" after-unit
+        set -e
+        exit "$STATUS"
+
+    - name: Collect runner diagnostics after unit tests
+      if: always()
+      run: |
+        "$RUNNER_TEMP/backend-ci-diagnostics/collect.sh" after-unit-always
+        "$RUNNER_TEMP/backend-ci-diagnostics/print-summary.sh" after-unit-always
 
     - name: Run integration tests
       run: |
-        cd backend
-        npm run test:integration
-      continue-on-error: true
+        DIAG_DIR="${RUNNER_TEMP}/backend-ci-diagnostics"
+        (
+          while true; do
+            "$DIAG_DIR/sample.sh"
+            sleep 1
+          done
+        ) &
+        SAMPLE_PID=$!
+        set +e
+        /usr/bin/time -v -o "$DIAG_DIR/integration-time.txt" bash -lc 'cd backend && npm run test:integration'
+        STATUS=$?
+        set -e
+        kill "$SAMPLE_PID" >/dev/null 2>&1 || true
+        wait "$SAMPLE_PID" >/dev/null 2>&1 || true
+        set +e
+        "$DIAG_DIR/collect.sh" after-integration
+        "$DIAG_DIR/print-summary.sh" after-integration
+        set -e
+        exit "$STATUS"
+
+    - name: Collect runner diagnostics after integration tests
+      if: always()
+      run: |
+        "$RUNNER_TEMP/backend-ci-diagnostics/collect.sh" after-integration-always
+        "$RUNNER_TEMP/backend-ci-diagnostics/print-summary.sh" after-integration-always
 
     - name: Run tests with coverage
       run: |
-        cd backend
-        npm run test:ci
-      continue-on-error: true
+        DIAG_DIR="${RUNNER_TEMP}/backend-ci-diagnostics"
+        (
+          while true; do
+            "$DIAG_DIR/sample.sh"
+            sleep 1
+          done
+        ) &
+        SAMPLE_PID=$!
+        set +e
+        /usr/bin/time -v -o "$DIAG_DIR/coverage-time.txt" bash -lc 'cd backend && npm run test:ci'
+        STATUS=$?
+        set -e
+        kill "$SAMPLE_PID" >/dev/null 2>&1 || true
+        wait "$SAMPLE_PID" >/dev/null 2>&1 || true
+        set +e
+        "$DIAG_DIR/collect.sh" after-coverage
+        echo "coverage_maxWorkers=2" >> "$DIAG_DIR/after-coverage.txt"
+        "$DIAG_DIR/print-summary.sh" after-coverage
+        set -e
+        exit "$STATUS"
+
+    - name: Collect runner diagnostics after coverage
+      if: always()
+      run: |
+        "$RUNNER_TEMP/backend-ci-diagnostics/collect.sh" after-coverage-always
+        "$RUNNER_TEMP/backend-ci-diagnostics/print-summary.sh" after-coverage-always
 
     - name: Upload coverage reports to Codecov
       uses: codecov/codecov-action@v4
@@ -110,3 +347,12 @@ jobs:
         path: backend/coverage/
         retention-days: 30
         if-no-files-found: ignore
+
+    - name: Upload backend CI diagnostics
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: backend-ci-diagnostics-node-${{ matrix.node-version }}
+        path: ${{ runner.temp }}/backend-ci-diagnostics/
+        retention-days: 14
+        if-no-files-found: warn

@@ -7,37 +7,19 @@ import { jest } from '@jest/globals';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 
-describe('DH-ACCESSCONTROL-P2 enforcement', () => {
-    let app;
-    let query;
-    let pool;
-    let getRedisClient;
-    let evaluateSourceAccess;
-    let datahubAutomationService;
-    let telegramPublisherService;
+const { default: app } = await import('../../server.js');
+const { query } = await import('../../database/db.js');
+const { evaluateSourceAccess } = await import('../../services/sourceAccessControlService.js');
+const datahubAutomationService = await import('../../services/datahubAutomationService.js');
+const telegramPublisherService = await import('../../services/telegramPublisherService.js');
 
+describe('DH-ACCESSCONTROL-P2 enforcement', () => {
     let testUserId;
     let validToken;
     let createdSourceId;
     let collectedId;
 
     beforeAll(async () => {
-        const serverModule = await import('../../server.js');
-        app = serverModule.default;
-
-        const dbModule = await import('../../database/db.js');
-        query = dbModule.query;
-        pool = dbModule.default;
-
-        const redisModule = await import('../../utils/redis.js');
-        getRedisClient = redisModule.getRedisClient;
-
-        const aclModule = await import('../../services/sourceAccessControlService.js');
-        evaluateSourceAccess = aclModule.evaluateSourceAccess;
-
-        datahubAutomationService = await import('../../services/datahubAutomationService.js');
-        telegramPublisherService = await import('../../services/telegramPublisherService.js');
-
         const userResult = await query(
             `INSERT INTO users (email, username, password_hash, full_name, role, is_active)
              VALUES ($1, $2, $3, $4, $5, $6)
@@ -93,10 +75,7 @@ describe('DH-ACCESSCONTROL-P2 enforcement', () => {
                 await query('DELETE FROM user_sessions WHERE user_id = $1', [testUserId]);
                 await query('DELETE FROM users WHERE id = $1', [testUserId]);
             }
-            const redis = await getRedisClient();
-            if (redis && redis.isOpen) await redis.quit();
-            await new Promise(resolve => setTimeout(resolve, 500));
-            await pool.end();
+            // Keep the shared Jest worker DB pool and Redis client open for later suites.
         } catch (error) {
             console.error('Cleanup error:', error);
         }
@@ -218,6 +197,11 @@ describe('DH-ACCESSCONTROL-P2 enforcement', () => {
              RETURNING id`,
         );
         const publisherId = pub.rows[0].id;
+        await query(
+            `INSERT INTO datahub_publisher_source_mappings (source_id, publisher_id, is_enabled)
+             VALUES ($1, $2, true)`,
+            [createdSourceId, publisherId],
+        );
 
         await expect(
             telegramPublisherService.runPublisherPublish(
@@ -248,6 +232,11 @@ describe('DH-ACCESSCONTROL-P2 enforcement', () => {
              RETURNING id`,
         );
         const publisherId = pub.rows[0].id;
+        await query(
+            `INSERT INTO datahub_publisher_source_mappings (source_id, publisher_id, is_enabled)
+             VALUES ($1, $2, true)`,
+            [createdSourceId, publisherId],
+        );
 
         const res = await request(app)
             .post(`/api/v1/data-hub/telegram-publishers/${publisherId}/publish`)
@@ -285,6 +274,11 @@ describe('DH-ACCESSCONTROL-P2 enforcement', () => {
              RETURNING id`,
         );
         const publisherId = pub.rows[0].id;
+        await query(
+            `INSERT INTO datahub_publisher_source_mappings (source_id, publisher_id, is_enabled)
+             VALUES ($1, $2, true)`,
+            [createdSourceId, publisherId],
+        );
 
         const res = await request(app)
             .post(`/api/v1/data-hub/telegram-publishers/${publisherId}/publish`)

@@ -42,15 +42,15 @@ describe('Trend Analyzer Service', () => {
     const baseTime = Date.now() - (length * 3600000);
     
     for (let i = 0; i < length; i++) {
-      const randomChange = (Math.random() - 0.5) * price * volatility;
+      const randomChange = (((i % 7) - 3) / 10) * price * volatility;
       const trendChange = price * trend;
       price = Math.max(price + randomChange + trendChange, startPrice * 0.5);
       
-      const high = price * (1 + Math.random() * 0.01);
-      const low = price * (1 - Math.random() * 0.01);
+      const high = price * 1.005;
+      const low = price * 0.995;
       const open = i > 0 ? data[i-1][4] : price;
       const close = price;
-      const volume = Math.random() * 1000000;
+      const volume = 500000 + (i % 11) * 1000;
       
       data.push([baseTime + (i * 3600000), open, high, low, close, volume]);
     }
@@ -327,6 +327,8 @@ describe('Trend Analyzer Service', () => {
 
     test('should detect support bounce', () => {
       const ohlcv = generateOHLCV(50, 100);
+      ohlcv[ohlcv.length - 2][4] = 100;
+      ohlcv[ohlcv.length - 1][4] = 100.5;
       const currentPrice = ohlcv[ohlcv.length - 1][4];
       const trendLines = {
         support: {
@@ -506,7 +508,7 @@ describe('Trend Analyzer Service', () => {
     });
 
     test('should have weak classification for weak trends', () => {
-      const ohlcv = generateOHLCV(100, 100, 0.002); // Very weak trend
+      const ohlcv = generateOHLCV(100, 100, 0, 0.002); // Very weak / low-ADX series
       const result = analyzeTrend(ohlcv);
       
       expect(['weak', 'moderate']).toContain(result.trend.strength);

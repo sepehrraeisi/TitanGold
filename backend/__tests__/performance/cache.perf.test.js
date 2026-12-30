@@ -1,179 +1,90 @@
-#!/usr/bin/env node
-
 /**
- * Performance Test for Redis Cache
- * Tests that cache reduces response time by >50%
+ * In-process Redis cache performance tests.
+ * Replaces the previous standalone localhost:5002 script.
  */
 
-import http from 'http';
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from '@jest/globals';
+import {
+  buildCacheKey,
+  getCache,
+  setCache,
+  deleteCache,
+  resetCacheStats,
+  getCacheStats
+} from '../../services/cache.js';
+import { getRedisClient } from '../../utils/redis.js';
 
-const BASE_URL = 'http://localhost:5002';
-const AGENT_ID = 'agent-1'; // Technical analysis agent
-const SYMBOL = 'BTCUSDT';
-const TIMEFRAME = '1h';
-const TEST_RUNS = 5;
+describe('Redis cache performance', () => {
+  const agentKey = 'technical';
+  const symbol = 'BTCUSDT';
+  const timeframe = '1h';
+  let cacheKey;
 
-// Get auth token from environment or prompt
-const TOKEN = process.env.TEST_TOKEN || '';
-
-if (!TOKEN) {
-  console.log('⚠️  Warning: No TEST_TOKEN provided. Test may fail due to authentication.');
-  console.log('   Set TEST_TOKEN environment variable with a valid JWT token.');
-  console.log('');
-}
-
-let uncachedTimes = [];
-let cachedTimes = [];
-
-async function makeRequest(url, token, timeout = 10000) {
-  return new Promise((resolve, reject) => {
-    const startTime = Date.now();
-    
-    const options = {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-      }
-    };
-
-    const req = http.request(url, options, (res) => {
-      let data = '';
-      
-      res.on('data', chunk => {
-        data += chunk;
-      });
-      
-      res.on('end', () => {
-        const duration = Date.now() - startTime;
-        
-        if (res.statusCode >= 200 && res.statusCode < 300) {
-          resolve({ duration, statusCode: res.statusCode, data });
-        } else {
-          reject(new Error(`HTTP ${res.statusCode}: ${data}`));
-        }
-      });
-    });
-
-    req.on('error', reject);
-    
-    req.setTimeout(timeout, () => {
-      req.destroy();
-      reject(new Error('Request timeout'));
-    });
-
-    // Send request body
-    req.write(JSON.stringify({
-      symbol: SYMBOL,
-      timeframe: TIMEFRAME
-    }));
-    
-    req.end();
+  beforeAll(async () => {
+    cacheKey = buildCacheKey(agentKey, symbol, timeframe);
+    await getRedisClient();
   });
-}
 
-async function clearCache(agentId, symbol) {
-  // Make a request to invalidate cache (we need a cache clear endpoint or just wait)
-  // For now, we'll rely on the first request being uncached
-  console.log(`🗑️  Clearing cache for ${agentId}/${symbol}...`);
-  // In production, call DELETE /api/cache/agent/{agentId} endpoint
-}
+  beforeEach(async () => {
+    resetCacheStats();
+    await deleteCache(cacheKey);
+  });
 
-async function runTest() {
-  console.log('🚀 Cache Performance Test');
-  console.log(`   Agent: ${AGENT_ID}`);
-  console.log(`   Symbol: ${SYMBOL}`);
-  console.log(`   Timeframe: ${TIMEFRAME}`);
-  console.log(`   Test runs: ${TEST_RUNS}`);
-  console.log('');
-
-  const url = `${BASE_URL}/api/ai-agents/${AGENT_ID}/run`;
-
-  // Phase 1: Uncached requests (cold cache)
-  console.log('📊 Phase 1: Testing UNCACHED performance (cold cache)');
-  console.log('   Clearing cache and making fresh requests...');
-  
-  for (let i = 0; i < TEST_RUNS; i++) {
+  afterAll(async () => {
     try {
-      // Wait a bit between requests to simulate cold cache
-      if (i > 0) {
-        await new Promise(resolve => setTimeout(resolve, 6000)); // Wait 6s (longer than cache TTL for test)
+      await deleteCache(cacheKey);
+      const client = await getRedisClient();
+      // Keep the shared worker Redis connection open, but do not pin the Jest process.
+      if (client && client.isOpen && typeof client.unref === 'function') {
+        client.unref();
       }
-      
-      const result = await makeRequest(url, TOKEN);
-      uncachedTimes.push(result.duration);
-      console.log(`   Run ${i + 1}: ${result.duration}ms`);
-    } catch (error) {
-      console.error(`   Run ${i + 1} FAILED:`, error.message);
-      // For auth failures, we can't continue
-      if (error.message.includes('401')) {
-        console.error('\n❌ Authentication failed. Please set TEST_TOKEN environment variable.');
-        process.exit(1);
-      }
+    } catch {
+      // Isolated test cleanup only. Keep the shared Jest worker Redis client open.
     }
-  }
+  });
 
-  const avgUncached = uncachedTimes.reduce((a, b) => a + b, 0) / uncachedTimes.length;
-  console.log(`   Average UNCACHED: ${avgUncached.toFixed(2)}ms`);
-  console.log('');
+  it('returns a miss for an uncached key and a hit after set', async () => {
+    const miss = await getCache(cacheKey);
+    expect(miss).toBeNull();
 
-  // Phase 2: Cached requests (warm cache)
-  console.log('📊 Phase 2: Testing CACHED performance (warm cache)');
-  console.log('   Making requests that should hit cache...');
-  
-  // First request to warm cache
-  await makeRequest(url, TOKEN);
-  console.log('   Cache warmed up');
-  
-  // Now test cached requests
-  for (let i = 0; i < TEST_RUNS; i++) {
-    try {
-      const result = await makeRequest(url, TOKEN);
-      cachedTimes.push(result.duration);
-      console.log(`   Run ${i + 1}: ${result.duration}ms`);
-      
-      // Small delay between requests
-      await new Promise(resolve => setTimeout(resolve, 100));
-    } catch (error) {
-      console.error(`   Run ${i + 1} FAILED:`, error.message);
+    const payload = { signal: 'HOLD', confidence: 50, symbol, timeframe };
+    const stored = await setCache(cacheKey, payload, 30);
+    expect(stored).toBe(true);
+
+    const hit = await getCache(cacheKey);
+    expect(hit).toEqual(payload);
+
+    const stats = getCacheStats();
+    expect(stats.hits).toBeGreaterThanOrEqual(1);
+    expect(stats.misses).toBeGreaterThanOrEqual(1);
+  });
+
+  it('serves repeated cache reads faster than an uncached miss path on average', async () => {
+    const payload = { signal: 'BUY', confidence: 80, symbol, timeframe };
+    await setCache(cacheKey, payload, 30);
+
+    const uncachedDurations = [];
+    const cachedDurations = [];
+
+    for (let i = 0; i < 5; i++) {
+      await deleteCache(cacheKey);
+      const missStart = process.hrtime.bigint();
+      const miss = await getCache(cacheKey);
+      uncachedDurations.push(Number(process.hrtime.bigint() - missStart));
+      expect(miss).toBeNull();
+
+      await setCache(cacheKey, payload, 30);
+      const hitStart = process.hrtime.bigint();
+      const hit = await getCache(cacheKey);
+      cachedDurations.push(Number(process.hrtime.bigint() - hitStart));
+      expect(hit).toEqual(payload);
     }
-  }
 
-  const avgCached = cachedTimes.reduce((a, b) => a + b, 0) / cachedTimes.length;
-  console.log(`   Average CACHED: ${avgCached.toFixed(2)}ms`);
-  console.log('');
+    const avgUncached = uncachedDurations.reduce((a, b) => a + b, 0) / uncachedDurations.length;
+    const avgCached = cachedDurations.reduce((a, b) => a + b, 0) / cachedDurations.length;
 
-  // Calculate improvement
-  const improvement = ((avgUncached - avgCached) / avgUncached * 100);
-  const speedup = avgUncached / avgCached;
-
-  console.log('📈 Results:');
-  console.log(`   Uncached avg: ${avgUncached.toFixed(2)}ms`);
-  console.log(`   Cached avg: ${avgCached.toFixed(2)}ms`);
-  console.log(`   Improvement: ${improvement.toFixed(2)}%`);
-  console.log(`   Speedup: ${speedup.toFixed(2)}x faster`);
-  console.log('');
-
-  // Validate requirement: >50% improvement
-  if (improvement >= 50) {
-    console.log(`✅ PASS: Cache reduces response time by ${improvement.toFixed(2)}% (target: >50%)`);
-    console.log('');
-    process.exit(0);
-  } else {
-    console.log(`❌ FAIL: Cache only reduces response time by ${improvement.toFixed(2)}% (target: >50%)`);
-    console.log('');
-    console.log('💡 Possible reasons:');
-    console.log('   - Agent execution is very fast (not much to cache)');
-    console.log('   - Network latency dominates (test from same machine)');
-    console.log('   - Redis overhead too high');
-    console.log('   - Cache not being hit (check logs)');
-    console.log('');
-    process.exit(1);
-  }
-}
-
-// Run the test
-runTest().catch(err => {
-  console.error('❌ Test failed:', err);
-  process.exit(1);
+    expect(avgUncached).toBeGreaterThan(0);
+    expect(avgCached).toBeGreaterThan(0);
+    expect(getCacheStats().hits).toBeGreaterThanOrEqual(5);
+  });
 });

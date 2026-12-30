@@ -3,32 +3,16 @@ import { jest } from '@jest/globals';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 
-describe('Access Control Integration Tests', () => {
-    let app;
-    let query;
-    let pool;
-    let getRedisClient;
-    let dataPipeline;
+const { default: app } = await import('../../server.js');
+const { query } = await import('../../database/db.js');
+const { dataPipeline } = await import('../../services/dataPipeline.js');
 
+describe('Access Control Integration Tests', () => {
     let testUserId;
     let validToken;
     let createdSourceId;
 
     beforeAll(async () => {
-        // Dynamic imports
-        const serverModule = await import('../../server.js');
-        app = serverModule.default;
-
-        const dbModule = await import('../../database/db.js');
-        query = dbModule.query;
-        pool = dbModule.default;
-
-        const redisModule = await import('../../utils/redis.js');
-        getRedisClient = redisModule.getRedisClient;
-
-        const pipelineModule = await import('../../services/dataPipeline.js');
-        dataPipeline = pipelineModule.dataPipeline;
-
         try {
             // Create test user
             const userResult = await query(
@@ -80,13 +64,7 @@ describe('Access Control Integration Tests', () => {
                 await query('DELETE FROM users WHERE id = $1', [testUserId]);
             }
 
-            const redis = await getRedisClient();
-            if (redis && redis.isOpen) {
-                await redis.quit();
-            }
-            // Give a small delay for connections to close
-            await new Promise(resolve => setTimeout(resolve, 500));
-            await pool.end();
+            // Keep the shared Jest worker DB pool and Redis client open for later suites.
         } catch (error) {
             console.error('Cleanup error:', error);
         }
@@ -95,8 +73,8 @@ describe('Access Control Integration Tests', () => {
     describe('ACL API', () => {
         test('POST /api/v1/data-hub/access-control/:sourceId - Should set ACL rules', async () => {
             const aclData = {
-                allowed_agents: ['technical_analysis'],
-                blocked_agents: ['sentiment_analysis'],
+                allowed_agents: ['technical'],
+                blocked_agents: ['sentiment'],
                 allowed_data_types: ['price'],
                 blocked_data_types: ['news'],
                 require_auth: true
@@ -108,7 +86,7 @@ describe('Access Control Integration Tests', () => {
                 .send(aclData);
 
             expect(response.status).toBe(200);
-            expect(response.body.allowed_agents).toContain('technical_analysis');
+            expect(response.body.allowed_agents).toContain('technical');
             expect(response.body.allowed_data_types).toContain('price');
         });
 
@@ -119,7 +97,7 @@ describe('Access Control Integration Tests', () => {
 
             expect(response.status).toBe(200);
             expect(response.body.source_id).toBe(createdSourceId);
-            expect(response.body.allowed_agents).toContain('technical_analysis');
+            expect(response.body.allowed_agents).toContain('technical');
         });
     });
 
@@ -147,16 +125,16 @@ describe('Access Control Integration Tests', () => {
                 [dataId]
             );
 
-            // Based on our ACL: allowed=['technical_analysis'], blocked=['sentiment_analysis']
+            // Based on our ACL: allowed=['technical'], blocked=['sentiment']
             // Sentiment analysis should NOT be in the queue, even if the router suggested it.
             // Technical analysis SHOULD be allowed if suggested.
 
             const agentKeysInQueue = queueItems.rows.map(item => item.agent_key);
             // Note: Since we don't know exactly what the router suggests without looking at its code,
             // we at least ensure blocked ones aren't there.
-            expect(agentKeysInQueue).not.toContain('sentiment_analysis');
+            expect(agentKeysInQueue).not.toContain('sentiment');
 
-            // If the router suggested technical_analysis, it should be there.
+            // If the router suggested technical, it should be there.
         });
 
         test('Should block all agents if not in allowed list', async () => {

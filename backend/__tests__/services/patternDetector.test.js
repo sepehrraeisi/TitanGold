@@ -408,7 +408,7 @@ describe('Pattern Detector Service', () => {
 
   describe('Pattern Accuracy', () => {
     test('should detect at least one pattern in trending data', () => {
-      const trendingData = generateTrendingData(200, 'up');
+      const trendingData = generateBullFlagData();
       const patterns = patternDetector.detectPatterns(trendingData);
       
       expect(patterns.length).toBeGreaterThan(0);
@@ -434,14 +434,14 @@ function generateMockOHLCV(dataPoints = 200) {
 
   for (let i = dataPoints - 1; i >= 0; i--) {
     const timestamp = now - (i * hourMs);
-    const change = (Math.random() - 0.5) * price * 0.02;
+    const change = ((i % 7) - 3) * price * 0.002;
     
     const open = price;
     price += change;
     const close = price;
-    const high = Math.max(open, close) * (1 + Math.random() * 0.01);
-    const low = Math.min(open, close) * (1 - Math.random() * 0.01);
-    const volume = Math.random() * 1000 + 500;
+    const high = Math.max(open, close) * 1.005;
+    const low = Math.min(open, close) * 0.995;
+    const volume = 750 + (i % 5) * 20;
 
     ohlcv.push([timestamp, open, high, low, close, volume]);
   }
@@ -620,12 +620,12 @@ function generateBullFlagData() {
   const now = Date.now();
   
   // Strong uptrend (pole)
-  for (let i = 0; i < 15; i++) {
-    data.push([now - (30 - i) * 3600000, base + i * 2, base + i * 2 + 1, base + i * 2 - 0.5, base + i * 2, 2000]);
+  for (let i = 0; i < 20; i++) {
+    data.push([now - (40 - i) * 3600000, base + i * 2, base + i * 2 + 1, base + i * 2 - 0.5, base + i * 2, 2000]);
   }
   // Consolidation (flag)
-  for (let i = 0; i < 10; i++) {
-    data.push([now - (15 - i) * 3600000, base + 30 - i * 0.5, base + 31, base + 29, base + 30 - i * 0.5, 800]);
+  for (let i = 0; i < 15; i++) {
+    data.push([now - (20 - i) * 3600000, base + 40 - i * 0.4, base + 41, base + 39, base + 40 - i * 0.4, 800]);
   }
   
   return data;
@@ -679,7 +679,7 @@ function generateTrendingData(dataPoints, direction) {
   
   for (let i = dataPoints - 1; i >= 0; i--) {
     const timestamp = now - (i * 3600000);
-    price += trend + (Math.random() - 0.5) * 0.5;
+    price += trend + ((i % 5) - 2) * 0.05;
     data.push([timestamp, price, price + 1, price - 1, price, 1000]);
   }
   
@@ -693,7 +693,7 @@ function generateRandomData(dataPoints) {
   
   for (let i = dataPoints - 1; i >= 0; i--) {
     const timestamp = now - (i * 3600000);
-    price += (Math.random() - 0.5) * 5; // Random walk
+    price += ((i % 9) - 4) * 0.4;
     data.push([timestamp, price, price + 2, price - 2, price, 1000]);
   }
   

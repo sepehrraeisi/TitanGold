@@ -17,6 +17,7 @@
 
 import { describe, it, expect, beforeAll, afterAll, jest } from '@jest/globals';
 import crypto from 'crypto';
+import http from 'http';
 import { query } from '../../database/db.js';
 import { webhookDispatcher } from '../../services/webhookDispatcher.js';
 
@@ -24,6 +25,8 @@ describe('Webhook System (API-008)', () => {
   let testUserId;
   let testWebhookId;
   let testSecret;
+  let webhookServer;
+  let webhookUrl;
 
   // Setup test user
   beforeAll(async () => {
@@ -31,10 +34,19 @@ describe('Webhook System (API-008)', () => {
     const userResult = await query(
       `INSERT INTO users (email, username, password_hash, is_verified, is_active)
        VALUES ($1, $2, $3, true, true)
+       ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email
        RETURNING id`,
       ['webhook-test@titangold.com', 'webhook-test-user', 'hash']
     );
     testUserId = userResult.rows[0].id;
+
+    webhookServer = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise((resolve) => webhookServer.listen(0, '127.0.0.1', resolve));
+    const { port } = webhookServer.address();
+    webhookUrl = `http://127.0.0.1:${port}/webhooks`;
   });
 
   // Cleanup
@@ -43,6 +55,9 @@ describe('Webhook System (API-008)', () => {
     await query('DELETE FROM webhook_deliveries WHERE webhook_id IN (SELECT id FROM webhooks WHERE user_id = $1)', [testUserId]);
     await query('DELETE FROM webhooks WHERE user_id = $1', [testUserId]);
     await query('DELETE FROM users WHERE id = $1', [testUserId]);
+    if (webhookServer) {
+      await new Promise((resolve, reject) => webhookServer.close((err) => err ? reject(err) : resolve()));
+    }
   });
 
   // ============================================================================
@@ -163,7 +178,7 @@ describe('Webhook System (API-008)', () => {
       const payload = JSON.stringify({ event: 'test', data: {} });
       const secret = 'test-secret';
 
-      const signature = webhookDispatcher.generateSignature(payload, secret);
+      const signature = webhookDispatcher.generateSignature(secret, payload);
 
       expect(signature).toBeTruthy();
       expect(typeof signature).toBe('string');
@@ -174,8 +189,8 @@ describe('Webhook System (API-008)', () => {
       const payload = JSON.stringify({ event: 'test', data: {} });
       const secret = 'test-secret';
 
-      const signature = webhookDispatcher.generateSignature(payload, secret);
-      const isValid = webhookDispatcher.verifySignature(payload, signature, secret);
+      const signature = webhookDispatcher.generateSignature(secret, payload);
+      const isValid = webhookDispatcher.verifySignature(secret, payload, signature);
 
       expect(isValid).toBe(true);
     });
@@ -184,8 +199,8 @@ describe('Webhook System (API-008)', () => {
       const payload = JSON.stringify({ event: 'test', data: {} });
       const secret = 'test-secret';
 
-      const signature = webhookDispatcher.generateSignature(payload, secret);
-      const isValid = webhookDispatcher.verifySignature(payload, 'wrong-signature', secret);
+      const signature = webhookDispatcher.generateSignature(secret, payload);
+      const isValid = webhookDispatcher.verifySignature(secret, payload, 'wrong-signature');
 
       expect(isValid).toBe(false);
     });
@@ -194,10 +209,10 @@ describe('Webhook System (API-008)', () => {
       const payload = JSON.stringify({ event: 'test', data: {} });
       const secret = 'test-secret';
 
-      const signature = webhookDispatcher.generateSignature(payload, secret);
+      const signature = webhookDispatcher.generateSignature(secret, payload);
 
       const tamperedPayload = JSON.stringify({ event: 'hacked', data: {} });
-      const isValid = webhookDispatcher.verifySignature(tamperedPayload, signature, secret);
+      const isValid = webhookDispatcher.verifySignature(secret, tamperedPayload, signature);
 
       expect(isValid).toBe(false);
     });
@@ -206,13 +221,23 @@ describe('Webhook System (API-008)', () => {
       const payload = JSON.stringify({ event: 'test', data: {} });
       const secret = 'test-secret';
 
-      const signature = webhookDispatcher.generateSignature(payload, secret);
+      const signature = webhookDispatcher.generateSignature(secret, payload);
 
       // Even with almost matching signature, should reject
       const almostMatch = signature.slice(0, -1) + (signature.endsWith('a') ? 'b' : 'a');
-      const isValid = webhookDispatcher.verifySignature(payload, almostMatch, secret);
+      const isValid = webhookDispatcher.verifySignature(secret, payload, almostMatch);
 
       expect(isValid).toBe(false);
+    });
+
+    it('should fail closed on valid-hex unequal-length signatures', () => {
+      const payload = JSON.stringify({ event: 'test', data: {} });
+      const secret = 'test-secret';
+      const signature = webhookDispatcher.generateSignature(secret, payload);
+
+      expect(webhookDispatcher.verifySignature(secret, payload, signature.slice(0, 32))).toBe(false);
+      expect(webhookDispatcher.verifySignature(secret, payload, `${signature}aa`)).toBe(false);
+      expect(webhookDispatcher.verifySignature(secret, payload, 'abcd')).toBe(false);
     });
   });
 
@@ -230,22 +255,22 @@ describe('Webhook System (API-008)', () => {
     });
 
     it('should create delivery record', async () => {
-      const deliveryId = await webhookDispatcher.dispatch(
+      await webhookDispatcher.dispatch(
         testWebhookId,
-        'https://httpbin.org/status/200',
+        webhookUrl,
         testSecret,
         'agent.completed',
         { test: 'data' }
       );
 
-      expect(deliveryId).toBeTruthy();
-
-      // Check delivery record
+      // deliverWebhook records the attempt and does not return the delivery id
       const result = await query(
         `SELECT id, webhook_id, event_type, succeeded, attempt_count
          FROM webhook_deliveries
-         WHERE id = $1`,
-        [deliveryId]
+         WHERE webhook_id = $1 AND event_type = $2
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [testWebhookId, 'agent.completed']
       );
 
       expect(result.rows.length).toBe(1);
@@ -264,7 +289,7 @@ describe('Webhook System (API-008)', () => {
       // Dispatch webhook
       await webhookDispatcher.dispatch(
         testWebhookId,
-        'https://httpbin.org/status/200',
+        webhookUrl,
         testSecret,
         'agent.completed',
         { test: 'data' }
@@ -395,20 +420,20 @@ describe('Webhook System (API-008)', () => {
     });
 
     it('should store response status', async () => {
-      const deliveryId = await webhookDispatcher.dispatch(
+      await webhookDispatcher.dispatch(
         testWebhookId,
-        'https://httpbin.org/status/200',
+        webhookUrl,
         testSecret,
         'agent.completed',
         { test: 'data' }
       );
 
-      // Wait for async delivery
-      await new Promise(resolve => setTimeout(resolve, 2000));
-
       const result = await query(
-        `SELECT response_status, succeeded FROM webhook_deliveries WHERE id = $1`,
-        [deliveryId]
+        `SELECT response_status, succeeded FROM webhook_deliveries
+         WHERE webhook_id = $1
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [testWebhookId]
       );
 
       if (result.rows.length > 0) {

@@ -1,16 +1,14 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { validateResponse } from '../../middleware/validation.js';
+import { describe, it, expect, jest, beforeEach } from '@jest/globals';
 import { z } from 'zod';
 
-// Mock logger
-vi.mock('../../services/logger.js', () => ({
+jest.unstable_mockModule('../../services/logger.js', () => ({
     logger: {
-        error: vi.fn(),
+        error: jest.fn(),
     },
 }));
 
-// To access the mock inside tests, we need to import it
-import { logger } from '../../services/logger.js';
+const { validateResponse } = await import('../../middleware/validation.js');
+const { logger } = await import('../../services/logger.js');
 
 describe('Response Validation Middleware', () => {
     const schema = z.object({
@@ -24,17 +22,17 @@ describe('Response Validation Middleware', () => {
     let jsonSpy;
 
     beforeEach(() => {
-        vi.clearAllMocks();
+        jest.clearAllMocks();
         mockReq = {
             originalUrl: '/test',
             method: 'GET',
         };
-        jsonSpy = vi.fn();
+        jsonSpy = jest.fn();
         mockRes = {
             statusCode: 200,
             json: jsonSpy,
         };
-        mockNext = vi.fn();
+        mockNext = jest.fn();
 
         // Simulate environment
         process.env.NODE_ENV = 'development';

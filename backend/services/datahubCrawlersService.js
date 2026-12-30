@@ -780,15 +780,16 @@ export async function runCrawler(
         return executeWebsiteCrawl(crawler, { dryRun });
     };
 
+    let timeoutHandle;
     try {
         const stats = await Promise.race([
             runWithTimeout(),
-            new Promise((_, reject) =>
-                setTimeout(
+            new Promise((_, reject) => {
+                timeoutHandle = setTimeout(
                     () => reject(new Error('Crawler run timeout')),
                     crawler.timeout_ms,
-                ),
-            ),
+                );
+            }),
         ]);
 
         await query(
@@ -841,5 +842,7 @@ export async function runCrawler(
         err.code = error.code;
         err.details = error.details;
         throw err;
+    } finally {
+        clearTimeout(timeoutHandle);
     }
 }

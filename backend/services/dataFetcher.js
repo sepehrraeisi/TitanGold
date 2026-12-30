@@ -195,21 +195,26 @@ export class DataFetcherService {
             this.decryptSourceCredentials(tempSource);
 
             // Enforce 10s timeout
+            let timeoutHandle;
             const timeoutPromise = new Promise((_, reject) => {
-                setTimeout(() => reject(new Error('Connection timed out (10s limit)')), 10000);
+                timeoutHandle = setTimeout(() => reject(new Error('Connection timed out (10s limit)')), 10000);
             });
 
-            // Race the fetch against the timeout
-            const rawData = await Promise.race([
-                this.fetchRawData(tempSource),
-                timeoutPromise
-            ]);
+            try {
+                // Race the fetch against the timeout
+                const rawData = await Promise.race([
+                    this.fetchRawData(tempSource),
+                    timeoutPromise
+                ]);
 
-            // Slice data to max 3 items
-            const dataArray = Array.isArray(rawData) ? rawData : [rawData];
-            const sampleData = dataArray.slice(0, 3);
+                // Slice data to max 3 items
+                const dataArray = Array.isArray(rawData) ? rawData : [rawData];
+                const sampleData = dataArray.slice(0, 3);
 
-            return { success: true, message: 'Connection test successful', data: sampleData };
+                return { success: true, message: 'Connection test successful', data: sampleData };
+            } finally {
+                clearTimeout(timeoutHandle);
+            }
 
         } catch (error) {
             logger.warn(`Test connection failed: ${error.message}`);

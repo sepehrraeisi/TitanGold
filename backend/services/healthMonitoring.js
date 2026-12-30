@@ -19,12 +19,13 @@ const PERFORMANCE_QUERY_TIMEOUT_MS = 1500;
 let dataQualityBackgroundRefresh = null;
 
 function raceWithTimeout(promise, timeoutMs, label = 'operation') {
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => {
-      setTimeout(() => reject(new Error(`${label}_timeout`)), timeoutMs);
-    }),
-  ]);
+  let timeoutHandle;
+  const timeoutPromise = new Promise((_, reject) => {
+    timeoutHandle = setTimeout(() => reject(new Error(`${label}_timeout`)), timeoutMs);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    clearTimeout(timeoutHandle);
+  });
 }
 
 /**
