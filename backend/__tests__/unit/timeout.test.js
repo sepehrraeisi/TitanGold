@@ -1,28 +1,49 @@
-import { jest } from '@jest/globals';
-
 /**
  * Unit tests for agent execution timeout
  * Tests BACKEND-001: Add Agent Execution Timeout
  */
 
+const ownedTimers = new Set();
+
+function ownTimeout(callback, ms) {
+  const handle = setTimeout(callback, ms);
+  ownedTimers.add(handle);
+  return handle;
+}
+
+function clearOwnedTimers() {
+  for (const handle of ownedTimers) {
+    clearTimeout(handle);
+  }
+  ownedTimers.clear();
+}
+
 // Mock the withTimeout function behavior
 function withTimeout(promise, ms, errorMessage = 'Operation timed out', agentKey = 'unknown') {
+  let timeoutHandle;
   const timeoutPromise = new Promise((_, reject) => {
-    setTimeout(() => {
+    timeoutHandle = ownTimeout(() => {
       const timeoutError = new Error(errorMessage);
       timeoutError.isTimeout = true;
       timeoutError.agentKey = agentKey;
       reject(timeoutError);
     }, ms);
   });
-  return Promise.race([promise, timeoutPromise]);
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    clearTimeout(timeoutHandle);
+    ownedTimers.delete(timeoutHandle);
+  });
 }
 
 describe('Agent Execution Timeout (BACKEND-001)', () => {
+  afterEach(() => {
+    clearOwnedTimers();
+  });
+
   describe('withTimeout function', () => {
     test('should resolve when promise completes within timeout', async () => {
       const fastPromise = new Promise(resolve => {
-        setTimeout(() => resolve('success'), 100);
+        ownTimeout(() => resolve('success'), 100);
       });
 
       const result = await withTimeout(fastPromise, 1000, 'Should not timeout', 'test-agent');
@@ -31,7 +52,7 @@ describe('Agent Execution Timeout (BACKEND-001)', () => {
 
     test('should timeout when promise takes too long', async () => {
       const slowPromise = new Promise(resolve => {
-        setTimeout(() => resolve('too late'), 2000);
+        ownTimeout(() => resolve('too late'), 2000);
       });
 
       await expect(
@@ -41,7 +62,7 @@ describe('Agent Execution Timeout (BACKEND-001)', () => {
 
     test('should set isTimeout flag on timeout error', async () => {
       const slowPromise = new Promise(resolve => {
-        setTimeout(() => resolve('too late'), 2000);
+        ownTimeout(() => resolve('too late'), 2000);
       });
 
       try {
@@ -54,7 +75,7 @@ describe('Agent Execution Timeout (BACKEND-001)', () => {
 
     test('should include agentKey in timeout error', async () => {
       const slowPromise = new Promise(resolve => {
-        setTimeout(() => resolve('too late'), 2000);
+        ownTimeout(() => resolve('too late'), 2000);
       });
 
       try {
@@ -67,7 +88,7 @@ describe('Agent Execution Timeout (BACKEND-001)', () => {
 
     test('should use default timeout message', async () => {
       const slowPromise = new Promise(resolve => {
-        setTimeout(() => resolve('too late'), 2000);
+        ownTimeout(() => resolve('too late'), 2000);
       });
 
       await expect(
@@ -77,7 +98,7 @@ describe('Agent Execution Timeout (BACKEND-001)', () => {
 
     test('should handle rejected promises correctly', async () => {
       const failingPromise = new Promise((_, reject) => {
-        setTimeout(() => reject(new Error('Promise failed')), 100);
+        ownTimeout(() => reject(new Error('Promise failed')), 100);
       });
 
       await expect(
@@ -119,7 +140,7 @@ describe('Agent Execution Timeout (BACKEND-001)', () => {
   describe('Timeout behavior with different agent types', () => {
     test('should timeout technical agent', async () => {
       const longRunningAgent = new Promise(resolve => {
-        setTimeout(() => resolve({ signal: 'BUY' }), 5000);
+        ownTimeout(() => resolve({ signal: 'BUY' }), 5000);
       });
 
       await expect(
@@ -129,7 +150,7 @@ describe('Agent Execution Timeout (BACKEND-001)', () => {
 
     test('should timeout risk agent', async () => {
       const longRunningAgent = new Promise(resolve => {
-        setTimeout(() => resolve({ risk_level: 'high' }), 5000);
+        ownTimeout(() => resolve({ risk_level: 'high' }), 5000);
       });
 
       await expect(
@@ -139,7 +160,7 @@ describe('Agent Execution Timeout (BACKEND-001)', () => {
 
     test('should timeout arbitrage agent', async () => {
       const longRunningAgent = new Promise(resolve => {
-        setTimeout(() => resolve({ opportunities: [] }), 5000);
+        ownTimeout(() => resolve({ opportunities: [] }), 5000);
       });
 
       await expect(
@@ -151,7 +172,7 @@ describe('Agent Execution Timeout (BACKEND-001)', () => {
   describe('Error response format', () => {
     test('timeout error should be distinguishable from other errors', async () => {
       const slowPromise = new Promise(resolve => {
-        setTimeout(() => resolve('result'), 5000);
+        ownTimeout(() => resolve('result'), 5000);
       });
 
       try {
@@ -172,7 +193,7 @@ describe('Agent Execution Timeout (BACKEND-001)', () => {
   describe('Timeout precision', () => {
     test('should timeout close to specified duration', async () => {
       const slowPromise = new Promise(resolve => {
-        setTimeout(() => resolve('result'), 5000);
+        ownTimeout(() => resolve('result'), 5000);
       });
 
       const startTime = Date.now();

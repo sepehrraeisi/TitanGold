@@ -38,6 +38,7 @@ class SchedulerService {
         this.intervals = new Map();
         this.jobs = new Map();
         this.inFlight = new Set();
+        this.maintenanceTimeout = null;
         this.emergencyStopSeparation = false;
         this._lastKillLogAt = 0;
         this._status = buildEmptyStatus();
@@ -119,6 +120,7 @@ class SchedulerService {
             await this.publishStatus();
         } catch (error) {
             this.isRunning = false;
+            this.clearMaintenanceTimeout();
             logger.error('Failed to start scheduler:', error);
             throw error;
         }
@@ -134,6 +136,7 @@ class SchedulerService {
         this.isRunning = true;
 
         // Stop Live-adjacent / auto-decision intervals only
+        this.clearMaintenanceTimeout();
         for (const key of ['artemis', 'training', 'maintenance']) {
             if (this.intervals.has(key)) {
                 clearInterval(this.intervals.get(key));
@@ -208,9 +211,17 @@ class SchedulerService {
         await this.publishStatus();
     }
 
+    clearMaintenanceTimeout() {
+        if (this.maintenanceTimeout != null) {
+            clearTimeout(this.maintenanceTimeout);
+            this.maintenanceTimeout = null;
+        }
+    }
+
     async stop() {
         this.isRunning = false;
         this.telegramBackgroundArmed = false;
+        this.clearMaintenanceTimeout();
         this.intervals.forEach((intervalId) => {
             clearInterval(intervalId);
         });
@@ -784,10 +795,12 @@ class SchedulerService {
 
     startMaintenanceScheduler() {
         if (!this.config.maintenance.enabled) {
+            this.clearMaintenanceTimeout();
             logger.info('Maintenance Scheduler is disabled');
             return;
         }
         if (this.intervals.has('maintenance')) return;
+        this.clearMaintenanceTimeout();
 
         const intervalId = setInterval(async () => {
             if (!this.isRunning || !this.config.maintenance.enabled || this.emergencyStopSeparation) return;
@@ -803,7 +816,8 @@ class SchedulerService {
         this.intervals.set('maintenance', intervalId);
         logger.info(`Maintenance Scheduler started (interval: ${this.config.maintenance.interval / (1000 * 60 * 60)}h)`);
 
-        setTimeout(() => {
+        this.maintenanceTimeout = setTimeout(() => {
+            this.maintenanceTimeout = null;
             if (this.isRunning && this.config.maintenance.autoRun && !this.emergencyStopSeparation) {
                 maintenanceService.runFullSiteMaintenance();
             }

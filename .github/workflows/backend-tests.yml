@@ -212,10 +212,38 @@ jobs:
         echo 0 > "$DIAG_DIR/peak-aggregate-rss-kb.txt"
         : > "$DIAG_DIR/worker-heap-during-run.txt"
         : > "$DIAG_DIR/lifecycle.txt"
+        cat > "$DIAG_DIR/print-summary.sh" <<'EOF'
+        #!/usr/bin/env bash
+        set -u
+        DIAG_DIR="${RUNNER_TEMP}/backend-ci-diagnostics"
+        LABEL="${1:-snapshot}"
+        SRC="$DIAG_DIR/${LABEL}.txt"
+        echo "===== backend-ci-resource-summary ${LABEL} ====="
+        if [ ! -f "$SRC" ]; then
+          echo "summary_unavailable=${LABEL}"
+          echo "===== end backend-ci-resource-summary ${LABEL} ====="
+          exit 0
+        fi
+        awk '
+          /^(label|timestamp|nproc|MemTotal_kB|MemAvailable_kB|cgroup_memory_max|cgroup_memory_limit_in_bytes|cgroup_memory_limit|parent_heap_size_limit|peak_aggregate_rss_kB)=/ { print }
+          /^pid=/ {
+            rss=""; hwm=""; heap="";
+            for (i = 1; i <= NF; i++) {
+              if ($i ~ /^VmRSS_kB=/) rss=$i;
+              if ($i ~ /^VmHWM_kB=/) hwm=$i;
+              if ($i ~ /^heap_size_limit=/) heap=$i;
+            }
+            print "worker " heap " " rss " " hwm;
+          }
+        ' "$SRC"
+        echo "===== end backend-ci-resource-summary ${LABEL} ====="
+        EOF
+        chmod +x "$DIAG_DIR/print-summary.sh"
 
     - name: Collect runner diagnostics before unit tests
       run: |
         "$RUNNER_TEMP/backend-ci-diagnostics/collect.sh" before-unit
+        "$RUNNER_TEMP/backend-ci-diagnostics/print-summary.sh" before-unit
 
     - name: Run unit tests
       run: |
@@ -236,6 +264,7 @@ jobs:
         wait "$SAMPLE_PID" >/dev/null 2>&1 || true
         set +e
         "$DIAG_DIR/collect.sh" after-unit
+        "$DIAG_DIR/print-summary.sh" after-unit
         set -e
         exit "$STATUS"
 
@@ -243,6 +272,7 @@ jobs:
       if: always()
       run: |
         "$RUNNER_TEMP/backend-ci-diagnostics/collect.sh" after-unit-always
+        "$RUNNER_TEMP/backend-ci-diagnostics/print-summary.sh" after-unit-always
 
     - name: Run integration tests
       run: |
@@ -262,6 +292,7 @@ jobs:
         wait "$SAMPLE_PID" >/dev/null 2>&1 || true
         set +e
         "$DIAG_DIR/collect.sh" after-integration
+        "$DIAG_DIR/print-summary.sh" after-integration
         set -e
         exit "$STATUS"
 
@@ -269,6 +300,7 @@ jobs:
       if: always()
       run: |
         "$RUNNER_TEMP/backend-ci-diagnostics/collect.sh" after-integration-always
+        "$RUNNER_TEMP/backend-ci-diagnostics/print-summary.sh" after-integration-always
 
     - name: Run tests with coverage
       run: |
@@ -289,6 +321,7 @@ jobs:
         set +e
         "$DIAG_DIR/collect.sh" after-coverage
         echo "coverage_maxWorkers=2" >> "$DIAG_DIR/after-coverage.txt"
+        "$DIAG_DIR/print-summary.sh" after-coverage
         set -e
         exit "$STATUS"
 
@@ -296,6 +329,7 @@ jobs:
       if: always()
       run: |
         "$RUNNER_TEMP/backend-ci-diagnostics/collect.sh" after-coverage-always
+        "$RUNNER_TEMP/backend-ci-diagnostics/print-summary.sh" after-coverage-always
 
     - name: Upload coverage reports to Codecov
       uses: codecov/codecov-action@v4

@@ -223,8 +223,9 @@ function sendError(res, code, message, status = 400, details = null) {
  * @returns {Promise} Promise that rejects on timeout
  */
 async function withTimeout(promise, ms, errorMessage = 'Operation timed out', agentKey = 'unknown') {
+  let timeoutHandle;
   const timeoutPromise = new Promise((_, reject) => {
-    setTimeout(() => {
+    timeoutHandle = setTimeout(() => {
       const timeoutError = new Error(errorMessage);
       timeoutError.isTimeout = true;
       timeoutError.agentKey = agentKey;
@@ -232,7 +233,11 @@ async function withTimeout(promise, ms, errorMessage = 'Operation timed out', ag
       reject(timeoutError);
     }, ms);
   });
-  return Promise.race([promise, timeoutPromise]);
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    clearTimeout(timeoutHandle);
+  }
 }
 
 // 3) Input Validation

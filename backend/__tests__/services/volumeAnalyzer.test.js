@@ -22,6 +22,11 @@ jest.unstable_mockModule('../../services/logger.js', () => ({
   }
 }));
 
+function expectFiniteNonNegativeInteger(value) {
+  expect(Number.isInteger(value)).toBe(true);
+  expect(value).toBeGreaterThanOrEqual(0);
+}
+
 describe('Volume Analyzer Service', () => {
   
   const FIXTURE_BASE_TIME = 1_704_067_200_000;
@@ -394,9 +399,44 @@ describe('Volume Analyzer Service', () => {
       const result = analyzeVolume(ohlcv);
       
       expect(result.metadata.dataPoints).toBe(80);
-      expect(result.metadata.executionTime).toBeGreaterThan(0);
+      expectFiniteNonNegativeInteger(result.metadata.executionTime);
       expect(result.metadata.timestamp).toBeDefined();
       expect(result.metadata.version).toBeDefined();
+    });
+
+    it('records a zero-duration executionTime under a frozen clock', () => {
+      const ohlcv = generateOHLCV(80, 100, 0);
+      const spy = jest.spyOn(Date, 'now').mockReturnValue(FIXTURE_BASE_TIME);
+      try {
+        const result = analyzeVolume(ohlcv);
+        expect(result.metadata.executionTime).toBe(0);
+        expectFiniteNonNegativeInteger(result.metadata.executionTime);
+        expect(result.metadata.dataPoints).toBe(80);
+        expect(result.metadata.timestamp).toBeDefined();
+        expect(result.metadata.version).toBeDefined();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('records a positive executionTime under an advancing clock', () => {
+      const ohlcv = generateOHLCV(80, 100, 0);
+      let now = FIXTURE_BASE_TIME;
+      const spy = jest.spyOn(Date, 'now').mockImplementation(() => {
+        const value = now;
+        now += 12;
+        return value;
+      });
+      try {
+        const result = analyzeVolume(ohlcv);
+        expect(result.metadata.executionTime).toBeGreaterThan(0);
+        expectFiniteNonNegativeInteger(result.metadata.executionTime);
+        expect(result.metadata.dataPoints).toBe(80);
+        expect(result.metadata.timestamp).toBeDefined();
+        expect(result.metadata.version).toBeDefined();
+      } finally {
+        spy.mockRestore();
+      }
     });
 
     it('should handle custom options', () => {

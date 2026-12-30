@@ -76,11 +76,17 @@ router.get('/ready', validateResponse(readinessResponseSchema), async (req, res)
 
   let allReady = true;
 
-  const withTimeout = (promise, ms, label) =>
-    Promise.race([
-      promise,
-      new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} timeout after ${ms}ms`)), ms)),
-    ]);
+  const withTimeout = async (promise, ms, label) => {
+    let timeoutHandle;
+    const timeoutPromise = new Promise((_, reject) => {
+      timeoutHandle = setTimeout(() => reject(new Error(`${label} timeout after ${ms}ms`)), ms);
+    });
+    try {
+      return await Promise.race([promise, timeoutPromise]);
+    } finally {
+      clearTimeout(timeoutHandle);
+    }
+  };
 
   const runDatabase = async () => {
     const result = await query('SELECT 1 as health');
