@@ -49,7 +49,7 @@ export const authenticate = async (req, res, next) => {
 
     try {
       const sessionResult = await query(
-        'SELECT token FROM user_sessions WHERE token = $1 AND expires_at > NOW() LIMIT 1',
+        'SELECT id, user_id, token FROM user_sessions WHERE token = $1 AND expires_at > NOW() LIMIT 1',
         [token],
       );
 
@@ -68,6 +68,14 @@ export const authenticate = async (req, res, next) => {
         return sanitizeAuthFailure(res, 403, 'USER_DISABLED', 'Account is disabled');
       }
 
+      if (
+        sessionResult.rows.length === 0
+        || String(sessionResult.rows[0].user_id) !== String(user.id)
+        || (decoded.sid && String(sessionResult.rows[0].id) !== String(decoded.sid))
+      ) {
+        return sanitizeAuthFailure(res, 401, 'SESSION_INVALID', 'Session invalid');
+      }
+
       req.user = {
         id: user.id,
         email: user.email,
@@ -78,12 +86,10 @@ export const authenticate = async (req, res, next) => {
       };
       req.authResolutionFailed = false;
 
-      if (sessionResult.rows.length > 0) {
-        await query(
-          'UPDATE user_sessions SET last_activity_at = NOW() WHERE token = $1',
-          [token],
-        ).catch(() => {});
-      }
+      await query(
+        'UPDATE user_sessions SET last_activity_at = NOW() WHERE token = $1 AND user_id = $2',
+        [token, user.id],
+      ).catch(() => {});
 
       return next();
     } catch (dbError) {

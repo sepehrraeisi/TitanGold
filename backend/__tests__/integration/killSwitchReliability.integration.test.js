@@ -30,6 +30,12 @@ suite('Kill Switch reliability integration', () => {
     const admin = await query("SELECT id FROM users WHERE role='admin' AND is_active=true LIMIT 1");
     if (!admin.rows[0]) throw new Error('No admin user for integration tests');
     token = jwt.sign({ userId: admin.rows[0].id }, process.env.JWT_SECRET, { expiresIn: '1h' });
+    await query(
+      `INSERT INTO user_sessions (user_id, token, expires_at, last_activity_at)
+       VALUES ($1, $2, NOW() + INTERVAL '1 hour', NOW())
+       ON CONFLICT (token) DO UPDATE SET user_id = EXCLUDED.user_id, expires_at = EXCLUDED.expires_at`,
+      [admin.rows[0].id, token],
+    );
     headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
   });
 
@@ -95,6 +101,12 @@ suite('Kill Switch reliability integration', () => {
     const user = await query("SELECT id FROM users WHERE role='user' AND is_active=true LIMIT 1");
     if (!user.rows[0]) return;
     const userToken = jwt.sign({ userId: user.rows[0].id }, process.env.JWT_SECRET, { expiresIn: '1h' });
+    await query(
+      `INSERT INTO user_sessions (user_id, token, expires_at, last_activity_at)
+       VALUES ($1, $2, NOW() + INTERVAL '1 hour', NOW())
+       ON CONFLICT (token) DO UPDATE SET user_id = EXCLUDED.user_id, expires_at = EXCLUDED.expires_at`,
+      [user.rows[0].id, userToken],
+    );
     const res = await fetch(`${BASE}/api/v1/settings/execution-runtime/kill-switch`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },

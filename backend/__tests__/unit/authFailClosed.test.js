@@ -53,7 +53,7 @@ describe('authenticate fail-closed', () => {
     const userId = '11111111-1111-1111-1111-111111111111';
     const token = jwt.sign({ userId, role: 'admin' }, process.env.JWT_SECRET);
     mockQuery
-      .mockResolvedValueOnce({ rows: [{ token }] })
+      .mockResolvedValueOnce({ rows: [{ token, user_id: userId }] })
       .mockResolvedValueOnce({
         rows: [{ id: userId, email: 'u@test.com', username: 'u', full_name: 'U', role: 'user', is_active: true }],
       })
@@ -83,7 +83,7 @@ describe('authenticate fail-closed', () => {
     const userId = '11111111-1111-1111-1111-111111111111';
     const token = jwt.sign({ userId }, process.env.JWT_SECRET);
     mockQuery
-      .mockResolvedValueOnce({ rows: [{ token }] })
+      .mockResolvedValueOnce({ rows: [{ token, user_id: userId }] })
       .mockResolvedValueOnce({
         rows: [{ id: userId, email: 'u@test.com', username: 'u', full_name: 'U', role: 'user', is_active: false }],
       });
@@ -93,6 +93,75 @@ describe('authenticate fail-closed', () => {
     await authenticate(req, res, next);
     expect(res.statusCode).toBe(403);
     expect(res.body.code).toBe('USER_DISABLED');
+  });
+
+  it('rejects a valid JWT with no unexpired session row', async () => {
+    const userId = '11111111-1111-1111-1111-111111111111';
+    const token = jwt.sign({ userId }, process.env.JWT_SECRET);
+    mockQuery
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({
+        rows: [{ id: userId, email: 'u@test.com', username: 'u', full_name: 'U', role: 'user', is_active: true }],
+      });
+
+    const { req, res } = mockReqRes({ authorization: `Bearer ${token}` });
+    const next = jest.fn();
+    await authenticate(req, res, next);
+    expect(res.statusCode).toBe(401);
+    expect(res.body.code).toBe('SESSION_INVALID');
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('rejects a valid JWT whose session belongs to another user', async () => {
+    const userId = '11111111-1111-1111-1111-111111111111';
+    const token = jwt.sign({ userId }, process.env.JWT_SECRET);
+    mockQuery
+      .mockResolvedValueOnce({ rows: [{ token, user_id: '22222222-2222-2222-2222-222222222222' }] })
+      .mockResolvedValueOnce({
+        rows: [{ id: userId, email: 'u@test.com', username: 'u', full_name: 'U', role: 'user', is_active: true }],
+      });
+
+    const { req, res } = mockReqRes({ authorization: `Bearer ${token}` });
+    const next = jest.fn();
+    await authenticate(req, res, next);
+    expect(res.statusCode).toBe(401);
+    expect(res.body.code).toBe('SESSION_INVALID');
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('rejects a valid JWT whose session is expired', async () => {
+    const userId = '11111111-1111-1111-1111-111111111111';
+    const token = jwt.sign({ userId }, process.env.JWT_SECRET);
+    mockQuery
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({
+        rows: [{ id: userId, email: 'u@test.com', username: 'u', full_name: 'U', role: 'user', is_active: true }],
+      });
+
+    const { req, res } = mockReqRes({ authorization: `Bearer ${token}` });
+    const next = jest.fn();
+    await authenticate(req, res, next);
+    expect(res.statusCode).toBe(401);
+    expect(res.body.code).toBe('SESSION_INVALID');
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('rejects a valid JWT after the session is revoked', async () => {
+    const userId = '11111111-1111-1111-1111-111111111111';
+    const token = jwt.sign({ userId }, process.env.JWT_SECRET);
+    mockQuery
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({
+        rows: [{ id: userId, email: 'u@test.com', username: 'u', full_name: 'U', role: 'user', is_active: true }],
+      });
+
+    const { req, res } = mockReqRes({ authorization: `Bearer ${token}` });
+    const next = jest.fn();
+    await authenticate(req, res, next);
+    expect(res.statusCode).toBe(401);
+    expect(res.body.code).toBe('SESSION_INVALID');
+    expect(JSON.stringify(res.body)).not.toContain(token);
+    expect(next).not.toHaveBeenCalled();
   });
 
   it('authorize fails closed when auth resolution failed', () => {

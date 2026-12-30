@@ -5,7 +5,7 @@ import Login from './components/Login.tsx';
 import { LanguageProvider } from './context/LanguageContext.tsx';
 import { AppProvider, useAppContext } from './context/AppContext.tsx';
 import { checkSession, login } from './services/api.ts';
-import { loginWithBackend, checkSessionStorage, logoutUser } from './services/api-auth.ts';
+import { loginWithBackend, checkSessionStorage, logoutUser, getAuthToken } from './services/api-auth.ts';
 import LoadingScreen from './components/LoadingScreen.tsx';
 import ErrorBoundary from './components/ErrorBoundary.tsx';
 import { PreferencesMigrationManager } from './components/PreferencesMigration.tsx';
@@ -68,8 +68,13 @@ const AppContent: React.FC = () => {
 
   useEffect(() => {
     const handleAuthExpired = () => {
-      logoutUser();
-      setUser(null);
+      const token = getAuthToken();
+      void logoutUser().finally(() => {
+        const current = getAuthToken();
+        if (!current || current === token) {
+          setUser(null);
+        }
+      });
     };
 
     window.addEventListener('titan_auth_expired', handleAuthExpired);
@@ -116,8 +121,13 @@ const AppContent: React.FC = () => {
 
   const handleLogout = () => {
     console.log('👋 Logging out...');
-    logoutUser(); // Clear session storage
-    setUser(null);
+    const token = getAuthToken();
+    void logoutUser().finally(() => {
+      const current = getAuthToken();
+      if (!current || current === token) {
+        setUser(null);
+      }
+    });
   };
 
   if (isLoading) {

@@ -41,17 +41,26 @@ test.describe('Real username/password login', () => {
     expect(loginConsoleErrors).toEqual([]);
   });
 
-  test('logout and re-login cycle clears and restores authenticated session', async ({ page, context }) => {
+  test('logout and re-login cycle clears and restores authenticated session', async ({ page, context, request }) => {
     await performRealLogin(page, context);
+    const previousToken = await page.evaluate(() => localStorage.getItem('titan_token'));
+    expect(previousToken).toBeTruthy();
 
-    await page.evaluate(() => {
-      localStorage.removeItem('titan_token');
-      localStorage.removeItem('titan_user');
-      sessionStorage.removeItem('titan_token');
-      sessionStorage.removeItem('titan_user');
-    });
-    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.getByRole('button').filter({ hasText: /@titangold\.test/ }).click();
+    const logoutResponse = page.waitForResponse(
+      (response) =>
+        response.url().includes('/api/v1/auth/logout') &&
+        response.request().method() === 'POST',
+      { timeout: 20_000 },
+    );
+    await page.getByRole('button', { name: /logout|خروج/i }).click();
+    expect((await logoutResponse).status()).toBe(200);
     await waitForLoginForm(page);
+
+    const revoked = await request.get('/api/v1/auth/me', {
+      headers: { Authorization: `Bearer ${previousToken}` },
+    });
+    expect(revoked.status()).toBe(401);
 
     const secondLogin = await submitLoginAndAwaitResponse(page, loginUser!, loginPassword!);
     expect(secondLogin.status()).toBe(200);
@@ -59,6 +68,7 @@ test.describe('Real username/password login', () => {
 
     const token = await page.evaluate(() => localStorage.getItem('titan_token'));
     expect(token).toBeTruthy();
+    expect(token).not.toBe(previousToken);
   });
 
   test('wrong password shows safe generic error', async ({ page, context, request, baseURL }) => {

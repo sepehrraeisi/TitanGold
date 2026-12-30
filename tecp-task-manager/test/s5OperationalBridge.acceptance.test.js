@@ -15,6 +15,8 @@ import { createLinearLiveTransport } from '../src/linearLiveTransport.js';
 import { handleBridgeRequest } from '../../tecp-s5-runtime/src/externalBridgeBroker.js';
 import { buildLaunchArgv, launchAuthorizedSlotSession } from '../../tecp-s5-runtime/src/slotSessionLauncher.js';
 import { archiveEvidenceCustody, acceptedEvidenceStores } from '../../tecp-s5-runtime/src/evidenceCustody.js';
+import { readFileSync } from 'node:fs';
+import { buildFrozenPrestartManifest, hashFrozenManifest, verifyFrozenPrestartManifest } from '../../tecp-s5-runtime/src/frozenManifest.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -257,6 +259,9 @@ test('product defaults reach GitHub, Linear, mailbox, and launcher boundaries', 
     sourceTreeDigest: 'c'.repeat(64),
   });
   freezeAndSign(fixture, [{ taskId: spec.taskId, fileAllowlist: [logical('s5-ops/e2e-001.txt')] }]);
+  const frozen = JSON.parse(readFileSync(path.join(fixture.root, 'control', 'frozen-prestart-manifest.json'), 'utf8'));
+  assert.equal(frozen.nodeBinPath, process.execPath);
+  assert.equal(typeof frozen.nodeBinBytes, 'number');
   await import('node:fs').then(({ chmodSync }) => chmodSync(path.join(fixture.root, 'wrapper', 'tecp-s5-exec'), 0o755));
   writeInstallationBaseline({
     filePath: installationBaselinePath(s5RuntimePaths()),
@@ -292,6 +297,7 @@ test('product defaults reach GitHub, Linear, mailbox, and launcher boundaries', 
     TECP_OWNER_USER_ID: 'owner-42',
   };
   delete env.TECP_S5_OFFLINE_FIXTURE;
+  assert.equal(env.TECP_S5_NODE, undefined);
   const previous = { ...process.env };
   Object.assign(process.env, env);
   const sessionVerifier = await startOwnerSessionVerifier();
@@ -1385,4 +1391,36 @@ test('acceptance findings R01-R06 fail closed under adversarial fixtures', async
     mock.close();
     sessionVerifier.close();
   }
+});
+
+test('frozen manifest denies Node identity mismatch and other field tampering', async () => {
+  const fixture = makeIsolatedRoot();
+  writeInstallationBaseline({
+    filePath: installationBaselinePath(s5RuntimePaths()),
+    sourceCommitSha: fixture.baseline,
+    sourceTreeDigest: 'c'.repeat(64),
+  });
+  freezeAndSign(fixture, [{ taskId: 'tecp-s5-e2e-001', fileAllowlist: [logical('s5-ops/e2e-001.txt')] }]);
+  const manifestPath = path.join(fixture.root, 'control', 'frozen-prestart-manifest.json');
+  const original = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const expected = hashFrozenManifest(original);
+  const matching = verifyFrozenPrestartManifest(expected);
+  assert.equal(matching.ok, true, matching.code);
+
+  original.nodeBinPath = '/usr/local/lib/tecp-s5/node/bin/node';
+  original.nodeBinBytes = 1;
+  await fsp.writeFile(manifestPath, `${JSON.stringify(original, null, 2)}\n`);
+  const mismatched = verifyFrozenPrestartManifest(expected);
+  assert.equal(mismatched.ok, false);
+  assert.equal(mismatched.code, 'DENY_FROZEN_MANIFEST_MISMATCH');
+
+  freezeAndSign(fixture, [{ taskId: 'tecp-s5-e2e-001', fileAllowlist: [logical('s5-ops/e2e-001.txt')] }]);
+  const restored = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const restoredHash = hashFrozenManifest(restored);
+  restored.rule01Sha256 = '0'.repeat(64);
+  await fsp.writeFile(manifestPath, `${JSON.stringify(restored, null, 2)}\n`);
+  const tampered = verifyFrozenPrestartManifest(restoredHash);
+  assert.equal(tampered.ok, false);
+  assert.equal(tampered.code, 'DENY_FROZEN_MANIFEST_MISMATCH');
+  assert.equal(buildFrozenPrestartManifest().nodeBinPath, process.execPath);
 });

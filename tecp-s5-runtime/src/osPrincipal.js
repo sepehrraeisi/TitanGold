@@ -97,6 +97,24 @@ function isolatedBaselineSha(root) {
   return process.env.TECP_S5_TEST_BASELINE_SHA || null;
 }
 
+function resolveAuthorizedNodeBin({ isolated }) {
+  if (isolated) {
+    const configured = process.env.TECP_S5_NODE;
+    const candidate = typeof configured === 'string' && configured.length > 0
+      ? configured
+      : process.execPath;
+    const resolved = path.resolve(candidate);
+    if (!existsSync(resolved)) {
+      throw new Error('S5_NODE_BIN_MISSING');
+    }
+    return resolved;
+  }
+  if (!existsSync(S5_NODE_BIN)) {
+    throw new Error('S5_NODE_BIN_MISSING');
+  }
+  return S5_NODE_BIN;
+}
+
 function liveBasePaths() {
   return {
     isolated: false,
@@ -134,7 +152,7 @@ function liveBasePaths() {
     sessionPrincipalsPath: path.join(S5_SESSION_META_DIR, 'principals.json'),
     sessionTrustPub: path.join(S5_SESSION_META_DIR, 'owner-ed25519.pub.pem'),
     sessionTrustKid: path.join(S5_SESSION_META_DIR, 'kid.txt'),
-    nodeBin: S5_NODE_BIN,
+    nodeBin: resolveAuthorizedNodeBin({ isolated: false }),
     preflightModePath: S5_PREFLIGHT_MODE_PATH,
     controlCenterEndpointPath: S5_CONTROL_CENTER_ENDPOINT_PATH,
     sessionInstructionDir: S5_SESSION_INSTRUCTION_DIR,
@@ -184,7 +202,11 @@ function applyRootPreflightOverlay(base) {
 export function s5RuntimePaths() {
   const root = isolatedRoot();
   if (!root) {
-    return Object.freeze(applyRootPreflightOverlay(liveBasePaths()));
+    const live = applyRootPreflightOverlay(liveBasePaths());
+    if (typeof live.nodeBin !== 'string' || !path.isAbsolute(live.nodeBin) || !existsSync(live.nodeBin)) {
+      throw new Error('S5_NODE_BIN_MISSING');
+    }
+    return Object.freeze(live);
   }
   const slots = S5_SLOT_BINDINGS.map((slot) => Object.freeze({
     ...slot,
@@ -226,7 +248,7 @@ export function s5RuntimePaths() {
     sessionPrincipalsPath: path.join(root, 'session-meta', 'principals.json'),
     sessionTrustPub: path.join(root, 'session-meta', 'owner-ed25519.pub.pem'),
     sessionTrustKid: path.join(root, 'session-meta', 'kid.txt'),
-    nodeBin: process.env.TECP_S5_NODE || process.execPath,
+    nodeBin: resolveAuthorizedNodeBin({ isolated: true }),
     preflightModePath: path.join(root, 'authority', 'preflight-mode.json'),
     controlCenterEndpointPath: path.join(root, 'control', 'control-center-endpoint'),
     sessionInstructionDir: path.join(root, 'control', 'session-instructions'),

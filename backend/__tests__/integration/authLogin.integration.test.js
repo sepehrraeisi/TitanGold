@@ -6,6 +6,7 @@ import { describe, expect, it, beforeAll, afterAll } from '@jest/globals';
 import request from 'supertest';
 import bcrypt from 'bcrypt';
 import crypto from 'crypto';
+import jwt from 'jsonwebtoken';
 import dotenv from 'dotenv';
 import app from '../../server.js';
 import { query } from '../../database/db.js';
@@ -115,5 +116,160 @@ describe('Auth login integration', () => {
     expect(response.status).toBe(401);
     const body = JSON.stringify(response.body);
     expect(body).not.toMatch(/user_not_found|account_disabled|unsupported_hash/);
+  });
+
+  it('same-second dual login issues distinct tokens and both sessions authenticate', async () => {
+    const first = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ username: FIXTURE_USERNAME, password: fixturePassword });
+    const second = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ username: FIXTURE_USERNAME, password: fixturePassword });
+
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(first.body.token).not.toBe(second.body.token);
+    expect(first.body.refreshToken).not.toBe(second.body.refreshToken);
+    expect(jwt.decode(first.body.token).jti).toEqual(expect.any(String));
+    expect(jwt.decode(second.body.token).jti).toEqual(expect.any(String));
+    expect(jwt.decode(first.body.token).jti).not.toBe(jwt.decode(second.body.token).jti);
+    expect(jwt.decode(first.body.token).sid).toEqual(expect.any(String));
+    expect(jwt.decode(second.body.token).sid).not.toBe(jwt.decode(first.body.token).sid);
+
+    const meFirst = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${first.body.token}`);
+    const meSecond = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${second.body.token}`);
+    expect(meFirst.status).toBe(200);
+    expect(meSecond.status).toBe(200);
+  });
+
+  it('logout invalidates only the presented session', async () => {
+    const first = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ username: FIXTURE_USERNAME, password: fixturePassword });
+    const second = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ username: FIXTURE_USERNAME, password: fixturePassword });
+
+    const logout = await request(app)
+      .post('/api/v1/auth/logout')
+      .set('Authorization', `Bearer ${first.body.token}`);
+    expect(logout.status).toBe(200);
+
+    const revoked = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${first.body.token}`);
+    expect(revoked.status).toBe(401);
+    expect(revoked.body.code).toBe('SESSION_INVALID');
+
+    const remaining = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${second.body.token}`);
+    expect(remaining.status).toBe(200);
+  });
+
+  it('refresh rotates credentials, rejects replay, and cannot resurrect a logged-out session', async () => {
+    const login = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ username: FIXTURE_USERNAME, password: fixturePassword });
+    expect(login.status).toBe(200);
+
+    const refreshed = await request(app)
+      .post('/api/v1/auth/refresh')
+      .send({ refreshToken: login.body.refreshToken });
+    expect(refreshed.status).toBe(200);
+    expect(refreshed.body.token).not.toBe(login.body.token);
+    expect(refreshed.body.refreshToken).not.toBe(login.body.refreshToken);
+
+    const replay = await request(app)
+      .post('/api/v1/auth/refresh')
+      .send({ refreshToken: login.body.refreshToken });
+    expect(replay.status).toBe(401);
+
+    const oldAccess = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${login.body.token}`);
+    expect(oldAccess.status).toBe(401);
+
+    const newAccess = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${refreshed.body.token}`);
+    expect(newAccess.status).toBe(200);
+
+    await request(app)
+      .post('/api/v1/auth/logout')
+      .set('Authorization', `Bearer ${refreshed.body.token}`);
+
+    const afterLogout = await request(app)
+      .post('/api/v1/auth/refresh')
+      .send({ refreshToken: refreshed.body.refreshToken });
+    expect(afterLogout.status).toBe(401);
+  });
+
+  it('refresh against an expired session fails closed', async () => {
+    const login = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ username: FIXTURE_USERNAME, password: fixturePassword });
+    expect(login.status).toBe(200);
+
+    await query(
+      `UPDATE user_sessions SET expires_at = NOW() - INTERVAL '1 minute' WHERE token = $1`,
+      [login.body.token],
+    );
+
+    const expiredAccess = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${login.body.token}`);
+    expect(expiredAccess.status).toBe(401);
+    expect(expiredAccess.body.code).toBe('SESSION_INVALID');
+
+    const expiredRefresh = await request(app)
+      .post('/api/v1/auth/refresh')
+      .send({ refreshToken: login.body.refreshToken });
+    expect(expiredRefresh.status).toBe(401);
+  });
+
+  it('concurrent refresh and logout cannot leave a usable session', async () => {
+    const login = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ username: FIXTURE_USERNAME, password: fixturePassword });
+    expect(login.status).toBe(200);
+
+    const [refresh, logout] = await Promise.all([
+      request(app)
+        .post('/api/v1/auth/refresh')
+        .send({ refreshToken: login.body.refreshToken }),
+      request(app)
+        .post('/api/v1/auth/logout')
+        .set('Authorization', `Bearer ${login.body.token}`),
+    ]);
+
+    expect([200, 401]).toContain(refresh.status);
+    expect([200, 401]).toContain(logout.status);
+
+    const originalAccess = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${login.body.token}`);
+    expect(originalAccess.status).toBe(401);
+
+    if (refresh.status === 200) {
+      const rotatedAccess = await request(app)
+        .get('/api/v1/auth/me')
+        .set('Authorization', `Bearer ${refresh.body.token}`);
+      expect(rotatedAccess.status).toBe(401);
+
+      const rotatedRefresh = await request(app)
+        .post('/api/v1/auth/refresh')
+        .send({ refreshToken: refresh.body.refreshToken });
+      expect(rotatedRefresh.status).toBe(401);
+    }
+
+    const replayOriginalRefresh = await request(app)
+      .post('/api/v1/auth/refresh')
+      .send({ refreshToken: login.body.refreshToken });
+    expect(replayOriginalRefresh.status).toBe(401);
   });
 });

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import express from 'express';
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
@@ -20,23 +21,47 @@ function logLoginRejection(reason, username) {
   });
 }
 
-// Generate JWT token
-const generateToken = (userId) => {
+const issueJwt = (payload, expiresIn) => {
+  const jti = crypto.randomUUID();
   return jwt.sign(
-    { userId },
+    { ...payload, jti },
     process.env.JWT_SECRET,
-    { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
+    { expiresIn }
+  );
+};
+
+// Generate JWT token
+const generateToken = (userId, sessionId) => {
+  const payload = { userId };
+  if (sessionId) payload.sid = sessionId;
+  return issueJwt(
+    payload,
+    process.env.JWT_EXPIRES_IN || '7d'
   );
 };
 
 // Generate refresh token
-const generateRefreshToken = (userId) => {
-  return jwt.sign(
-    { userId, type: 'refresh' },
-    process.env.JWT_SECRET,
-    { expiresIn: process.env.REFRESH_TOKEN_EXPIRES_IN || '30d' }
+const generateRefreshToken = (userId, sessionId) => {
+  const payload = { userId, type: 'refresh' };
+  if (sessionId) payload.sid = sessionId;
+  return issueJwt(
+    payload,
+    process.env.REFRESH_TOKEN_EXPIRES_IN || '30d'
   );
 };
+
+async function persistNewSession({ userId, req, ttlMs }) {
+  const sessionId = crypto.randomUUID();
+  const token = generateToken(userId, sessionId);
+  const refreshToken = generateRefreshToken(userId, sessionId);
+  const expiresAt = new Date(Date.now() + ttlMs);
+  await query(
+    `INSERT INTO user_sessions (id, user_id, token, refresh_token, expires_at, ip_address, user_agent)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [sessionId, userId, token, refreshToken, expiresAt, req.ip, req.headers['user-agent']]
+  );
+  return { token, refreshToken, sessionId };
+}
 
 // ============================================================================
 // REGISTER
@@ -87,17 +112,11 @@ router.post('/register', validateBody(registerBodySchema), validateResponse(auth
       return user;
     });
 
-    // Generate tokens
-    const token = generateToken(result.id);
-    const refreshToken = generateRefreshToken(result.id);
-
-    // Save session
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
-    await query(
-      `INSERT INTO user_sessions (user_id, token, refresh_token, expires_at, ip_address, user_agent)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [result.id, token, refreshToken, expiresAt, req.ip, req.headers['user-agent']]
-    );
+    const { token, refreshToken } = await persistNewSession({
+      userId: result.id,
+      req,
+      ttlMs: 7 * 24 * 60 * 60 * 1000,
+    });
 
     res.status(201).json({
       user: toPublicAuthUser(result),
@@ -155,17 +174,11 @@ router.post('/login', validateBody(loginBodySchema), validateResponse(authRespon
       return res.status(401).json({ error: LOGIN_FAILURE });
     }
 
-    // Generate tokens
-    const token = generateToken(user.id);
-    const refreshToken = generateRefreshToken(user.id);
-
-    // Save session
-    const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000); // 30 days
-    await query(
-      `INSERT INTO user_sessions (user_id, token, refresh_token, expires_at, ip_address, user_agent)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [user.id, token, refreshToken, expiresAt, req.ip, req.headers['user-agent']]
-    );
+    const { token, refreshToken } = await persistNewSession({
+      userId: user.id,
+      req,
+      ttlMs: 30 * 24 * 60 * 60 * 1000,
+    });
 
     // Update last login
     await query(
@@ -188,12 +201,50 @@ router.post('/login', validateBody(loginBodySchema), validateResponse(authRespon
 // LOGOUT
 // ============================================================================
 
-router.post('/logout', authenticate, async (req, res) => {
+router.post('/logout', async (req, res) => {
   try {
-    await query(
-      'DELETE FROM user_sessions WHERE token = $1',
-      [req.token]
+    const token = req.headers.authorization?.split(' ')[1];
+    if (!token) {
+      return res.status(401).json({ error: 'No token provided', code: 'UNAUTHENTICATED' });
+    }
+
+    let decoded;
+    try {
+      decoded = jwt.verify(token, process.env.JWT_SECRET);
+    } catch (error) {
+      if (error.name === 'TokenExpiredError') {
+        return res.status(401).json({ error: 'Token expired', code: 'TOKEN_EXPIRED' });
+      }
+      return res.status(401).json({ error: 'Invalid token', code: 'INVALID_TOKEN' });
+    }
+
+    const userId = decoded.userId || decoded.id;
+    if (!userId) {
+      return res.status(401).json({ error: 'Invalid token', code: 'INVALID_TOKEN' });
+    }
+
+    const userResult = await query(
+      'SELECT id, is_active FROM users WHERE id = $1 LIMIT 1',
+      [userId],
     );
+    if (userResult.rows.length === 0) {
+      return res.status(401).json({ error: 'Invalid token', code: 'USER_NOT_FOUND' });
+    }
+    if (!userResult.rows[0].is_active) {
+      return res.status(403).json({ error: 'Account is disabled', code: 'USER_DISABLED' });
+    }
+
+    if (decoded.sid) {
+      await query(
+        'DELETE FROM user_sessions WHERE id = $1 AND user_id = $2',
+        [decoded.sid, userResult.rows[0].id],
+      );
+    } else {
+      await query(
+        'DELETE FROM user_sessions WHERE token = $1 AND user_id = $2',
+        [token, userResult.rows[0].id],
+      );
+    }
 
     res.json({ message: 'Logged out successfully' });
   } catch (error) {
@@ -221,34 +272,66 @@ router.post('/refresh', async (req, res) => {
       return res.status(400).json({ error: 'Invalid token type' });
     }
 
-    // Check if session exists
-    const sessionResult = await query(
-      'SELECT user_id FROM user_sessions WHERE refresh_token = $1',
-      [refreshToken]
-    );
-
-    if (sessionResult.rows.length === 0) {
+    const decodedUserId = decoded.userId || decoded.id;
+    if (!decodedUserId) {
       return res.status(401).json({ error: 'Invalid refresh token' });
     }
 
-    const userId = sessionResult.rows[0].user_id;
+    const rotated = await transaction(async (client) => {
+      const sessionResult = await client.query(
+        `SELECT id, user_id, expires_at
+         FROM user_sessions
+         WHERE refresh_token = $1
+         FOR UPDATE`,
+        [refreshToken]
+      );
 
-    // Generate new tokens
-    const newToken = generateToken(userId);
-    const newRefreshToken = generateRefreshToken(userId);
+      if (sessionResult.rows.length === 0) {
+        return { ok: false };
+      }
 
-    // Update session
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-    await query(
-      `UPDATE user_sessions 
-       SET token = $1, refresh_token = $2, expires_at = $3, last_activity_at = NOW()
-       WHERE refresh_token = $4`,
-      [newToken, newRefreshToken, expiresAt, refreshToken]
-    );
+      const session = sessionResult.rows[0];
+      if (String(session.user_id) !== String(decodedUserId)) {
+        return { ok: false };
+      }
+      if (decoded.sid && String(session.id) !== String(decoded.sid)) {
+        return { ok: false };
+      }
+      if (!session.expires_at || new Date(session.expires_at).getTime() <= Date.now()) {
+        return { ok: false };
+      }
+
+      const userResult = await client.query(
+        'SELECT id, is_active FROM users WHERE id = $1 LIMIT 1',
+        [session.user_id]
+      );
+      if (userResult.rows.length === 0 || userResult.rows[0].is_active === false) {
+        return { ok: false };
+      }
+
+      const newToken = generateToken(session.user_id, session.id);
+      const newRefreshToken = generateRefreshToken(session.user_id, session.id);
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      const updateResult = await client.query(
+        `UPDATE user_sessions
+         SET token = $1, refresh_token = $2, expires_at = $3, last_activity_at = NOW()
+         WHERE refresh_token = $4 AND expires_at > NOW()
+         RETURNING user_id`,
+        [newToken, newRefreshToken, expiresAt, refreshToken]
+      );
+      if (updateResult.rows.length === 0) {
+        return { ok: false };
+      }
+      return { ok: true, token: newToken, refreshToken: newRefreshToken };
+    });
+
+    if (!rotated.ok) {
+      return res.status(401).json({ error: 'Invalid refresh token' });
+    }
 
     res.json({
-      token: newToken,
-      refreshToken: newRefreshToken
+      token: rotated.token,
+      refreshToken: rotated.refreshToken
     });
   } catch (error) {
     logger.error('Refresh token error:', error);

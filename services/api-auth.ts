@@ -220,13 +220,28 @@ export const checkSessionStorage = async (): Promise<User | null> => {
 };
 
 /**
- * Logout user and clear session
+ * Logout user: revoke the presented server session, then clear client storage
+ * even if the network call fails.
  */
-export const logoutUser = (): void => {
-  sessionStorage.removeItem('titan_token');
-  sessionStorage.removeItem('titan_user');
-  localStorage.removeItem('titan_token');
-  localStorage.removeItem('titan_user');
+export const logoutUser = async (): Promise<void> => {
+  const token = storedToken();
+  try {
+    if (token && !token.startsWith('dev-token-')) {
+      await fetch(`${BACKEND_API_URL}/v1/auth/logout`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+    }
+  } catch {
+    // Client storage must still be cleared if logout cannot reach the server.
+  } finally {
+    // Bind cleanup to the captured token so a later login cannot be wiped.
+    if (storedToken() === token || storedToken() == null) {
+      clearStoredSession();
+    }
+  }
 };
 
 /**

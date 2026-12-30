@@ -22,6 +22,17 @@ import {
 
 const router = express.Router();
 
+function normalizeOverallAccuracy(value) {
+  if (value === null || value === undefined) {
+    return { ok: true, value: 0 };
+  }
+  const numeric = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(numeric)) {
+    return { ok: false };
+  }
+  return { ok: true, value: numeric };
+}
+
 // Helper: log decision to system_logs table for observability
 async function logDecision(level, message, metadata = {}) {
   try {
@@ -163,13 +174,23 @@ router.get('/state', authenticateStrict, requireCapability(CAP.AI_AGENT_READ), v
       logger.warn('⚠️ Failed to fetch decision stats:', e);
     }
 
+    const accuracy = normalizeOverallAccuracy(
+      Object.prototype.hasOwnProperty.call(artemisState, 'overall_accuracy')
+        ? artemisState.overall_accuracy
+        : null,
+    );
+    if (!accuracy.ok) {
+      logger.error('Failed to fetch Artemis state: malformed overall_accuracy');
+      return res.status(500).json({ error: 'Failed to fetch Artemis state' });
+    }
+
     // Build full state object
     const fullState = {
       status: artemisState.status || 'active',
       mode: userMode, // 🎯 Use per-user mode from user_preferences, not global artemis_state
       strategy: artemisState.strategy || 'mixture_of_experts',
       activeLearning: artemisState.active_learning !== false,
-      overallAccuracy: artemisState.overall_accuracy || 0,
+      overallAccuracy: accuracy.value,
       totalDecisions: artemisState.total_decisions || decisionStats.total,
       successfulDecisions: artemisState.successful_decisions || decisionStats.successful,
       config: artemisState.config || {},

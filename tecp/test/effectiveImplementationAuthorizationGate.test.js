@@ -922,19 +922,46 @@ test('HIST-05 historical fixture cannot authorize current live DLP-011 re-execut
   assertDeny(gateDeny, GATE_DECISIONS.DENY_CANONICAL_CLOSED);
 });
 
-test('HIST-06 live Rule02 keeps DLP-011 closed; Snapshot TECP_IMPLEMENTATION_AUTHORIZED remains NO*', () => {
+test('HIST-06 live Rule02 keeps DLP-011 closed; Snapshot exact-slice eligibility is not operational YES', () => {
   const live = loadLiveWorkspaceRule02Text();
   assert.match(live, /TECP_DLP011_STATUS = CLOSED \/ FROZEN \/ VERIFIED/);
   assert.match(live, /TECP_DLP011_IMPLEMENTATION_AUTHORIZED = CONSUMED \/ NON-ACTIVE/);
   assert.match(live, /\*\*IMPLEMENTATION_AUTHORIZED = CONSUMED \/ NON-ACTIVE\*\*/);
   const parsed = parseRule02(live);
-  assert.match(String(parsed.tecp.TECP_IMPLEMENTATION_AUTHORIZED), /^NO\b/);
-  // Historical fixture must not equal live text and must not flip Snapshot to operational YES.
+  const snapshotAuth = String(parsed.tecp.TECP_IMPLEMENTATION_AUTHORIZED);
+  // Successor invariant: exact-slice eligibility may be YES; operational YES remains forbidden.
+  assert.match(snapshotAuth, /^YES \/ EXACT_22_PATH_S5_REMAINING_ENGINEERING_CLOSURE_ONLY/);
+  assert.match(snapshotAuth, /CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO/);
+  assert.match(snapshotAuth, /CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO/);
+  assert.equal(snapshotAuth.includes('OPERATIONAL_YES'), false);
+  assert.match(live, /D3_GITHUB_E2E_REDIS_TOPOLOGY = TRACKED_UNWAIVED_DEBT/);
+  assert.match(live, /D6_S2_GATE = TRACKED_UNWAIVED_DEBT \/ 3_ENOBUFS_PLUS_18_HISTORICAL_LIVE_SLICE_MISMATCHES/);
+  assert.match(live, /D7_TYPESCRIPT_DEBT = TRACKED_UNWAIVED/);
+  // Historical fixture must not equal live text and must not restore DLP-011 implementation.
   assert.notEqual(digestRule02(live), HISTORICAL_RULE02_SHA256);
-  assert.equal(parsed.tecp.TECP_IMPLEMENTATION_AUTHORIZED.includes('YES'), false);
   // Compatibility alias still resolves to historical pin, never live closeout.
   assert.equal(digestRule02(loadWorkspaceRule02Text()), HISTORICAL_RULE02_SHA256);
   assert.notEqual(digestRule02(loadWorkspaceRule02Text()), digestRule02(live));
+  const unauthorized = validateGovernance(parsed, {
+    sliceId: parsed?.tecp?.TECP_AUTHORIZED_SLICE || 'TECP-S5-BACKEND-CI-CORRECTION',
+    authorityClass: 'ENGINEERING_CONTROL_PLANE',
+    riskTier: 'Tier 3',
+    requestedPaths: ['backend/server.js'],
+    operationClass: 'IMPLEMENT',
+    requiresDeploy: false,
+    requiresProductionMutation: false,
+  });
+  assert.equal(unauthorized.allowed, false);
+  const improperlyActivated = validateGovernance(parsed, {
+    sliceId: 'TECP-DLP-011-DISPOSABLE-MERGE-EFFECTIVENESS-AUTHORIZATION-GATE',
+    authorityClass: 'ENGINEERING_CONTROL_PLANE',
+    riskTier: 'Tier 3',
+    requestedPaths: ['App.tsx'],
+    operationClass: 'IMPLEMENT',
+    requiresDeploy: false,
+    requiresProductionMutation: false,
+  });
+  assert.equal(improperlyActivated.allowed, false);
 });
 
 test('HIST-07 foreign historical governance revision cannot silently substitute', () => {
