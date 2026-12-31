@@ -73,6 +73,80 @@ function assertDeny(result, decision) {
   assertNoSecrets(result);
 }
 
+const EFFECTIVE_IMPLEMENTATION_AUTHORIZATION =
+  'YES / EXACT_SLICE_ONLY / EFFECTIVE_AFTER_THIS_GOVERNANCE_PR_MERGES';
+const DURABLE_SNAPSHOT_PRIMARY_TOKENS = Object.freeze(['YES', 'NO', 'CONSUMED']);
+
+function snapshotPrimaryToken(value) {
+  const text = String(value);
+  const separator = text.indexOf(' / ');
+  return (separator === -1 ? text : text.slice(0, separator)).trim();
+}
+
+function replaceCurrentSnapshotAuthorization(live, nextSnapshotAuth) {
+  const parsed = parseRule02(live);
+  const current = String(parsed.tecp.TECP_IMPLEMENTATION_AUTHORIZED);
+  return live.replaceAll(
+    `TECP_IMPLEMENTATION_AUTHORIZED = ${current}`,
+    `TECP_IMPLEMENTATION_AUTHORIZED = ${nextSnapshotAuth}`,
+  );
+}
+
+function replaceCurrentAwpAuthorization(live, nextAwpAuth) {
+  const parsed = parseRule02(live);
+  const current = String(parsed.tecp.implementationAuthorizationState.activeWorkPackage);
+  return live
+    .replaceAll(`IMPLEMENTATION_AUTHORIZED = ${current}`, `IMPLEMENTATION_AUTHORIZED = ${nextAwpAuth}`)
+    .replaceAll(
+      `TECP005_IMPLEMENTATION_AUTHORIZED = ${current}`,
+      `TECP005_IMPLEMENTATION_AUTHORIZED = ${nextAwpAuth}`,
+    );
+}
+
+function assertDurableHist06Rule02Invariant(live) {
+  assert.match(live, /TECP_DLP011_STATUS = CLOSED \/ FROZEN \/ VERIFIED/);
+  assert.match(live, /TECP_DLP011_IMPLEMENTATION_AUTHORIZED = CONSUMED \/ NON-ACTIVE/);
+  assert.match(live, /\*\*IMPLEMENTATION_AUTHORIZED = CONSUMED \/ NON-ACTIVE\*\*/);
+  const parsed = parseRule02(live);
+  const snapshotAuth = String(parsed.tecp.TECP_IMPLEMENTATION_AUTHORIZED);
+  const primary = snapshotPrimaryToken(snapshotAuth);
+  // Structural primary-token check is not a substitute for the security invariants below.
+  assert.equal(
+    DURABLE_SNAPSHOT_PRIMARY_TOKENS.includes(primary),
+    true,
+    `malformed or inconsistent snapshot primary token: ${primary}`,
+  );
+  assert.equal(
+    snapshotAuth.includes('OPERATIONAL_YES'),
+    false,
+    'snapshot token must not contain OPERATIONAL_YES',
+  );
+  assert.match(live, /CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED = NO/);
+  assert.equal(
+    /CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED\s*=\s*YES/.test(snapshotAuth),
+    false,
+    'snapshot must not claim CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=YES',
+  );
+  if (primary === 'YES') {
+    // YES is parser eligibility only. Authentic activation and current execution remain distinct.
+    assert.match(snapshotAuth, /CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO/);
+    assert.match(snapshotAuth, /CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO/);
+    assert.match(snapshotAuth, /REQUIRES_DISTINCT_OWNER_IMPLEMENTATION_INSTRUCTION/);
+  }
+  if (primary === 'CONSUMED' || primary === 'NO') {
+    const awp = String(parsed.tecp.implementationAuthorizationState.activeWorkPackage || '');
+    assert.notEqual(
+      awp,
+      EFFECTIVE_IMPLEMENTATION_AUTHORIZATION,
+      'CONSUMED or NO snapshot must not leave reusable effective YES authority',
+    );
+  }
+  assert.match(live, /D3_GITHUB_E2E_REDIS_TOPOLOGY = TRACKED_UNWAIVED_DEBT/);
+  assert.match(live, /D6_S2_GATE = TRACKED_UNWAIVED_DEBT \/ 3_ENOBUFS_PLUS_18_HISTORICAL_LIVE_SLICE_MISMATCHES/);
+  assert.match(live, /D7_TYPESCRIPT_DEBT = TRACKED_UNWAIVED/);
+  return parsed;
+}
+
 test('TB-01 public factory forgery is sealed (canonical source)', () => {
   assert.throws(
     () => createTestOnlyAttestedCanonicalRule02Source({
@@ -922,22 +996,11 @@ test('HIST-05 historical fixture cannot authorize current live DLP-011 re-execut
   assertDeny(gateDeny, GATE_DECISIONS.DENY_CANONICAL_CLOSED);
 });
 
-test('HIST-06 live Rule02 keeps DLP-011 closed; Snapshot exact-slice eligibility is not operational YES', () => {
+test('HIST-06 live Rule02 keeps DLP-011 closed; Snapshot eligibility is not operational YES', () => {
   const live = loadLiveWorkspaceRule02Text();
-  assert.match(live, /TECP_DLP011_STATUS = CLOSED \/ FROZEN \/ VERIFIED/);
-  assert.match(live, /TECP_DLP011_IMPLEMENTATION_AUTHORIZED = CONSUMED \/ NON-ACTIVE/);
-  assert.match(live, /\*\*IMPLEMENTATION_AUTHORIZED = CONSUMED \/ NON-ACTIVE\*\*/);
-  const parsed = parseRule02(live);
-  const snapshotAuth = String(parsed.tecp.TECP_IMPLEMENTATION_AUTHORIZED);
-  // Successor invariant: exact-slice eligibility may be YES; operational YES remains forbidden.
-  assert.match(snapshotAuth, /^YES \/ EXACT_22_PATH_S5_REMAINING_ENGINEERING_CLOSURE_ONLY/);
-  assert.match(snapshotAuth, /CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO/);
-  assert.match(snapshotAuth, /CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO/);
-  assert.equal(snapshotAuth.includes('OPERATIONAL_YES'), false);
-  assert.match(live, /D3_GITHUB_E2E_REDIS_TOPOLOGY = TRACKED_UNWAIVED_DEBT/);
-  assert.match(live, /D6_S2_GATE = TRACKED_UNWAIVED_DEBT \/ 3_ENOBUFS_PLUS_18_HISTORICAL_LIVE_SLICE_MISMATCHES/);
-  assert.match(live, /D7_TYPESCRIPT_DEBT = TRACKED_UNWAIVED/);
+  const parsed = assertDurableHist06Rule02Invariant(live);
   // Historical fixture must not equal live text and must not restore DLP-011 implementation.
+  assert.equal(digestRule02(loadHistoricalActivationRule02Text()), HISTORICAL_RULE02_SHA256);
   assert.notEqual(digestRule02(live), HISTORICAL_RULE02_SHA256);
   // Compatibility alias still resolves to historical pin, never live closeout.
   assert.equal(digestRule02(loadWorkspaceRule02Text()), HISTORICAL_RULE02_SHA256);
@@ -962,6 +1025,109 @@ test('HIST-06 live Rule02 keeps DLP-011 closed; Snapshot exact-slice eligibility
     requiresProductionMutation: false,
   });
   assert.equal(improperlyActivated.allowed, false);
+});
+
+test('HIST-06 durable invariant remains valid across CONSUMED closeout without pinning snapshot labels', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const consumed = replaceCurrentAwpAuthorization(
+    replaceCurrentSnapshotAuthorization(
+      live,
+      'CONSUMED / NON-ACTIVE / HIST06_SUCCESSOR_COMPLETE / NON-REUSABLE / CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO / CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO',
+    ),
+    'CONSUMED / NON-ACTIVE',
+  );
+  const parsed = assertDurableHist06Rule02Invariant(consumed);
+  assert.equal(snapshotPrimaryToken(parsed.tecp.TECP_IMPLEMENTATION_AUTHORIZED), 'CONSUMED');
+  const hist06Mutation = validateGovernance(parsed, {
+    sliceId: parsed.tecp.TECP_AUTHORIZED_SLICE,
+    authorityClass: 'ENGINEERING_CONTROL_PLANE',
+    riskTier: 'Tier 3',
+    requestedPaths: ['tecp/test/effectiveImplementationAuthorizationGate.test.js'],
+    operationClass: 'IMPLEMENT',
+    requiresDeploy: false,
+    requiresProductionMutation: false,
+  });
+  assert.equal(hist06Mutation.allowed, false);
+});
+
+test('HIST-06 durable invariant remains valid across legitimate NO snapshot', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const closed = replaceCurrentAwpAuthorization(
+    replaceCurrentSnapshotAuthorization(
+      live,
+      'NO / NO_ACTIVE_IMPLEMENTATION_EXECUTION / CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO / CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO',
+    ),
+    'NO / NO_ACTIVE_IMPLEMENTATION_EXECUTION',
+  );
+  const parsed = assertDurableHist06Rule02Invariant(closed);
+  assert.equal(snapshotPrimaryToken(parsed.tecp.TECP_IMPLEMENTATION_AUTHORIZED), 'NO');
+});
+
+test('HIST-06 durable invariant rejects forged operational YES', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const forged = replaceCurrentSnapshotAuthorization(
+    live,
+    'YES / OPERATIONAL_YES / CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=YES',
+  );
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(forged),
+    /OPERATIONAL_YES|CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=YES|CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO|CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO|REQUIRES_DISTINCT_OWNER_IMPLEMENTATION_INSTRUCTION/,
+  );
+});
+
+test('HIST-06 durable invariant rejects YES eligibility without distinct Owner instruction', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const missingInstruction = replaceCurrentSnapshotAuthorization(
+    live,
+    'YES / EXACT_SLICE_ELIGIBILITY / CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO / CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO',
+  );
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(missingInstruction),
+    /REQUIRES_DISTINCT_OWNER_IMPLEMENTATION_INSTRUCTION/,
+  );
+});
+
+test('HIST-06 durable invariant rejects YES eligibility that claims current execution authority', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const executionYes = replaceCurrentSnapshotAuthorization(
+    live,
+    'YES / EXACT_SLICE_ELIGIBILITY / REQUIRES_DISTINCT_OWNER_IMPLEMENTATION_INSTRUCTION / CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=YES / CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO',
+  );
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(executionYes),
+    /CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO/,
+  );
+});
+
+test('HIST-06 durable invariant rejects CONSUMED snapshot that leaves reusable YES authority', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const inconsistent = replaceCurrentSnapshotAuthorization(
+    live,
+    'CONSUMED / NON-ACTIVE / NON-REUSABLE / CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO / CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO',
+  );
+  const parsed = parseRule02(inconsistent);
+  const awp = String(parsed.tecp.implementationAuthorizationState.activeWorkPackage);
+  if (awp === EFFECTIVE_IMPLEMENTATION_AUTHORIZATION) {
+    assert.throws(
+      () => assertDurableHist06Rule02Invariant(inconsistent),
+      /reusable effective YES authority/,
+    );
+  } else {
+    const forced = replaceCurrentAwpAuthorization(inconsistent, EFFECTIVE_IMPLEMENTATION_AUTHORIZATION);
+    assert.throws(
+      () => assertDurableHist06Rule02Invariant(forced),
+      /reusable effective YES authority/,
+    );
+  }
+});
+
+test('HIST-06 durable invariant rejects malformed snapshot primary token', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const malformed = replaceCurrentSnapshotAuthorization(live, 'MAYBE / UNKNOWN_SNAPSHOT_TOKEN');
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(malformed),
+    /malformed or inconsistent snapshot primary token/,
+  );
 });
 
 test('HIST-07 foreign historical governance revision cannot silently substitute', () => {
