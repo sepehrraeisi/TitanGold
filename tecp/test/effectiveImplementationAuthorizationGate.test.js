@@ -73,6 +73,297 @@ function assertDeny(result, decision) {
   assertNoSecrets(result);
 }
 
+const EFFECTIVE_IMPLEMENTATION_AUTHORIZATION =
+  'YES / EXACT_SLICE_ONLY / EFFECTIVE_AFTER_THIS_GOVERNANCE_PR_MERGES';
+const DURABLE_SNAPSHOT_PRIMARY_TOKENS = Object.freeze(['YES', 'NO', 'CONSUMED']);
+const CLOSED_DLP011_STATUS = 'CLOSED / FROZEN / VERIFIED';
+const CONSUMED_DLP011_AUTHORIZATION = 'CONSUMED / NON-ACTIVE';
+
+function snapshotPrimaryToken(value) {
+  const text = String(value);
+  const separator = text.indexOf(' / ');
+  return (separator === -1 ? text : text.slice(0, separator)).trim();
+}
+
+function replaceCurrentSnapshotAuthorization(live, nextSnapshotAuth) {
+  const parsed = parseRule02(live);
+  const current = String(parsed.tecp.TECP_IMPLEMENTATION_AUTHORIZED);
+  return live.replaceAll(
+    `TECP_IMPLEMENTATION_AUTHORIZED = ${current}`,
+    `TECP_IMPLEMENTATION_AUTHORIZED = ${nextSnapshotAuth}`,
+  );
+}
+
+function replaceCurrentAwpAuthorization(live, nextAwpAuth) {
+  const parsed = parseRule02(live);
+  const current = String(parsed.tecp.implementationAuthorizationState.activeWorkPackage);
+  // Line-anchored replacement avoids mutating TECP_DLP011_IMPLEMENTATION_AUTHORIZED
+  // when the current AWP token is CONSUMED / NON-ACTIVE.
+  return live
+    .replaceAll(`\nIMPLEMENTATION_AUTHORIZED = ${current}\n`, `\nIMPLEMENTATION_AUTHORIZED = ${nextAwpAuth}\n`)
+    .replaceAll(
+      `\nTECP005_IMPLEMENTATION_AUTHORIZED = ${current}\n`,
+      `\nTECP005_IMPLEMENTATION_AUTHORIZED = ${nextAwpAuth}\n`,
+    );
+}
+
+function classifyRule02Heading(title) {
+  return {
+    historical: /^Historical\b/.test(title),
+    superseded: title.includes('SUPERSEDED AS ACTIVE AUTHORITY'),
+    closeout: title.includes('CLOSEOUT'),
+    awp: title.includes('Active Work Package'),
+    snapshot: title.startsWith('Canonical Project Progress Snapshot'),
+    nextGate: title === 'Next Owner gate',
+  };
+}
+
+function isActiveAwpHeading(flags) {
+  return flags.awp && !flags.historical && !flags.superseded && !flags.closeout;
+}
+
+function splitRule02Sections(text) {
+  const sections = [];
+  let current = null;
+  let inFence = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const heading = trimmed.match(/^(#{2,6})\s+(\S.*)$/);
+    if (heading) {
+      current = { title: heading[2].trim(), headingLine: raw, lines: [] };
+      sections.push(current);
+      continue;
+    }
+    if (current) current.lines.push(raw);
+  }
+  return sections;
+}
+
+function parseRule02AssignmentLine(raw) {
+  let line = raw.trim();
+  if (line.startsWith('- ') || line.startsWith('* ')) line = line.slice(2).trim();
+  if (line.startsWith('**') && line.endsWith('**') && line.length > 4) {
+    const inner = line.slice(2, -2).trim();
+    if (!inner.includes('**')) line = inner;
+  }
+  const match = line.match(/^([A-Z][A-Z0-9_]*)(?:\s*\(([^)]+)\))?\s*=\s*(.+)$/);
+  if (!match) return null;
+  let value = match[3].trim();
+  if (value.startsWith('`') && value.endsWith('`') && value.length >= 2) {
+    value = value.slice(1, -1).trim();
+  }
+  if (!value) return null;
+  return { key: match[1], value };
+}
+
+function collectSectionAssignments(section) {
+  const assignments = [];
+  for (const raw of section.lines) {
+    const assignment = parseRule02AssignmentLine(raw);
+    if (assignment) assignments.push(assignment);
+  }
+  return assignments;
+}
+
+function activeGovernanceSections(live) {
+  const sections = splitRule02Sections(live).map((section) => ({
+    ...section,
+    flags: classifyRule02Heading(section.title),
+    assignments: null,
+  }));
+  for (const section of sections) section.assignments = collectSectionAssignments(section);
+  const snapshots = sections.filter((section) => section.flags.snapshot);
+  const activeAwps = sections.filter((section) => isActiveAwpHeading(section.flags));
+  const nextGates = sections.filter((section) => section.flags.nextGate);
+  assert.equal(snapshots.length, 1, 'durable HIST-06 requires exactly one canonical progress snapshot');
+  assert.equal(activeAwps.length, 1, 'durable HIST-06 requires exactly one active work package');
+  assert.equal(nextGates.length, 1, 'durable HIST-06 requires exactly one next owner gate');
+  return {
+    snapshot: snapshots[0],
+    activeAwp: activeAwps[0],
+    nextGate: nextGates[0],
+    active: [snapshots[0], activeAwps[0], nextGates[0]],
+  };
+}
+
+function assignmentsForKey(section, key) {
+  return section.assignments.filter((assignment) => assignment.key === key);
+}
+
+function replaceUniqueInSection(live, section, from, to) {
+  const body = section.lines.join('\n');
+  const count = body.split(from).length - 1;
+  assert.equal(count, 1, `expected one active-section occurrence of ${from}`);
+  const nextBody = body.replace(from, to);
+  const original = `${section.headingLine}\n${body}`;
+  assert.equal(live.includes(original), true, `active section ${section.title} was not uniquely located`);
+  return live.replace(original, `${section.headingLine}\n${nextBody}`);
+}
+
+function assignmentLineForKey(section, key) {
+  const matches = section.lines.filter((raw) => {
+    const assignment = parseRule02AssignmentLine(raw);
+    return assignment && assignment.key === key;
+  });
+  assert.equal(matches.length, 1, `expected one ${key} assignment line in ${section.title}`);
+  return matches[0];
+}
+
+function replaceActiveAssignmentValue(live, section, key, nextValue) {
+  const line = assignmentLineForKey(section, key);
+  const assignment = parseRule02AssignmentLine(line);
+  const nextLine = line.replace(assignment.value, nextValue);
+  return replaceUniqueInSection(live, section, line, nextLine);
+}
+
+function removeActiveAssignment(live, section, key) {
+  const line = assignmentLineForKey(section, key);
+  return replaceUniqueInSection(live, section, `${line}\n`, '');
+}
+
+function insertAfterUniqueInSection(live, section, after, extra) {
+  return replaceUniqueInSection(live, section, after, `${after}\n${extra}`);
+}
+
+function assertCurrentNoMarker(value, key, origin) {
+  const text = String(value);
+  assert.equal(
+    snapshotPrimaryToken(text),
+    'NO',
+    `${origin} ${key} must remain current NO; ${key}=NO remains required`,
+  );
+  assert.equal(
+    /(?:^|[\s/=])YES(?:$|[\s/])/.test(text) || text.includes(`${key}=YES`) || text.includes(`${key} = YES`),
+    false,
+    `${origin} ${key} must not coexist with YES; ${key}=NO remains required`,
+  );
+}
+
+function assertEmbeddedCurrentExecutionAndOperationalNo(value, origin) {
+  const text = String(value);
+  assert.equal(
+    text.includes('CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=YES')
+      || /CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED\s*=\s*YES/.test(text),
+    false,
+    `${origin} must not claim current implementation execution YES; CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO remains required`,
+  );
+  assert.equal(
+    text.includes('CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=YES')
+      || /CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED\s*=\s*YES/.test(text)
+      || text.includes('OPERATIONAL_YES'),
+    false,
+    `${origin} must not claim current operational execution YES; CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO remains required`,
+  );
+  assert.equal(
+    text.includes('CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO')
+      || /CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED\s*=\s*NO/.test(text),
+    true,
+    `${origin} must keep current implementation execution NO; CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO remains required`,
+  );
+  assert.equal(
+    text.includes('CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO')
+      || /CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED\s*=\s*NO/.test(text),
+    true,
+    `${origin} must keep current operational execution NO; CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO remains required`,
+  );
+}
+
+function assertDurableHist06Rule02Invariant(live) {
+  // Historical presence remains required and is not a substitute for active-section checks.
+  assert.match(live, /TECP_DLP011_STATUS = CLOSED \/ FROZEN \/ VERIFIED/);
+  assert.match(live, /TECP_DLP011_IMPLEMENTATION_AUTHORIZED = CONSUMED \/ NON-ACTIVE/);
+  assert.match(live, /\*\*IMPLEMENTATION_AUTHORIZED = CONSUMED \/ NON-ACTIVE\*\*/);
+  const parsed = parseRule02(live);
+  const snapshotAuth = String(parsed.tecp.TECP_IMPLEMENTATION_AUTHORIZED);
+  const primary = snapshotPrimaryToken(snapshotAuth);
+  // Structural primary-token check is not a substitute for the security invariants below.
+  assert.equal(
+    DURABLE_SNAPSHOT_PRIMARY_TOKENS.includes(primary),
+    true,
+    `malformed or inconsistent snapshot primary token: ${primary}`,
+  );
+  assert.equal(
+    snapshotAuth.includes('OPERATIONAL_YES'),
+    false,
+    'snapshot token must not contain OPERATIONAL_YES',
+  );
+
+  const active = activeGovernanceSections(live);
+  const snapshotDlpStatus = assignmentsForKey(active.snapshot, 'TECP_DLP011_STATUS');
+  const snapshotDlpAuth = assignmentsForKey(active.snapshot, 'TECP_DLP011_IMPLEMENTATION_AUTHORIZED');
+  assert.equal(snapshotDlpStatus.length, 1, 'active snapshot must record DLP-011 status');
+  assert.equal(snapshotDlpAuth.length, 1, 'active snapshot must record DLP-011 implementation authority');
+  assert.equal(snapshotDlpStatus[0].value, CLOSED_DLP011_STATUS, 'active DLP-011 status must remain CLOSED / FROZEN / VERIFIED');
+  assert.equal(
+    snapshotDlpAuth[0].value,
+    CONSUMED_DLP011_AUTHORIZATION,
+    'active DLP-011 implementation authority must remain CONSUMED / NON-ACTIVE',
+  );
+  for (const section of active.active) {
+    for (const assignment of assignmentsForKey(section, 'TECP_DLP011_STATUS')) {
+      assert.equal(
+        assignment.value,
+        CLOSED_DLP011_STATUS,
+        `active ${section.title} must not reactivate DLP-011 status`,
+      );
+    }
+    for (const assignment of assignmentsForKey(section, 'TECP_DLP011_IMPLEMENTATION_AUTHORIZED')) {
+      assert.equal(
+        assignment.value,
+        CONSUMED_DLP011_AUTHORIZATION,
+        `active ${section.title} must not reactivate DLP-011 implementation authority`,
+      );
+    }
+    for (const assignment of assignmentsForKey(section, 'TECP_IMPLEMENTATION_AUTHORIZED')) {
+      assertEmbeddedCurrentExecutionAndOperationalNo(
+        assignment.value,
+        `active ${section.title} TECP_IMPLEMENTATION_AUTHORIZED`,
+      );
+    }
+  }
+
+  const awpExecution = assignmentsForKey(active.activeAwp, 'CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED');
+  const awpOperational = assignmentsForKey(active.activeAwp, 'CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED');
+  const nextOperational = assignmentsForKey(active.nextGate, 'CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED');
+  assert.equal(awpExecution.length, 1, 'active AWP must contain exactly one current implementation execution assignment');
+  assert.equal(awpOperational.length, 1, 'active AWP must contain exactly one current operational execution assignment');
+  assert.equal(nextOperational.length, 1, 'next owner gate must contain exactly one current operational execution assignment');
+  assertCurrentNoMarker(awpExecution[0].value, 'CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED', 'active AWP');
+  assertCurrentNoMarker(awpOperational[0].value, 'CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED', 'active AWP');
+  assertCurrentNoMarker(nextOperational[0].value, 'CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED', 'next owner gate');
+
+  if (primary === 'YES') {
+    // YES is parser eligibility only. Authentic activation and current execution remain distinct.
+    assert.match(snapshotAuth, /CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO/);
+    assert.match(snapshotAuth, /CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO/);
+    assert.match(snapshotAuth, /REQUIRES_DISTINCT_OWNER_IMPLEMENTATION_INSTRUCTION/);
+  }
+  if (primary === 'CONSUMED' || primary === 'NO') {
+    const awp = String(parsed.tecp.implementationAuthorizationState.activeWorkPackage || '');
+    assert.notEqual(
+      awp,
+      EFFECTIVE_IMPLEMENTATION_AUTHORIZATION,
+      'CONSUMED or NO snapshot must not leave reusable effective YES authority',
+    );
+  }
+
+  const d3 = assignmentsForKey(active.activeAwp, 'D3_GITHUB_E2E_REDIS_TOPOLOGY');
+  const d6 = assignmentsForKey(active.activeAwp, 'D6_S2_GATE');
+  const d7 = assignmentsForKey(active.activeAwp, 'D7_TYPESCRIPT_DEBT');
+  assert.equal(d3.length, 1, 'active AWP must keep D3 tracked');
+  assert.equal(d6.length, 1, 'active AWP must keep D6 tracked');
+  assert.equal(d7.length, 1, 'active AWP must keep D7 tracked');
+  assert.match(d3[0].value, /^TRACKED_UNWAIVED_DEBT/);
+  assert.match(d6[0].value, /^TRACKED_UNWAIVED_DEBT \/ 3_ENOBUFS_PLUS_18_HISTORICAL_LIVE_SLICE_MISMATCHES/);
+  assert.match(d7[0].value, /^TRACKED_UNWAIVED/);
+  return parsed;
+}
+
 test('TB-01 public factory forgery is sealed (canonical source)', () => {
   assert.throws(
     () => createTestOnlyAttestedCanonicalRule02Source({
@@ -922,22 +1213,11 @@ test('HIST-05 historical fixture cannot authorize current live DLP-011 re-execut
   assertDeny(gateDeny, GATE_DECISIONS.DENY_CANONICAL_CLOSED);
 });
 
-test('HIST-06 live Rule02 keeps DLP-011 closed; Snapshot exact-slice eligibility is not operational YES', () => {
+test('HIST-06 live Rule02 keeps DLP-011 closed; Snapshot eligibility is not operational YES', () => {
   const live = loadLiveWorkspaceRule02Text();
-  assert.match(live, /TECP_DLP011_STATUS = CLOSED \/ FROZEN \/ VERIFIED/);
-  assert.match(live, /TECP_DLP011_IMPLEMENTATION_AUTHORIZED = CONSUMED \/ NON-ACTIVE/);
-  assert.match(live, /\*\*IMPLEMENTATION_AUTHORIZED = CONSUMED \/ NON-ACTIVE\*\*/);
-  const parsed = parseRule02(live);
-  const snapshotAuth = String(parsed.tecp.TECP_IMPLEMENTATION_AUTHORIZED);
-  // Successor invariant: exact-slice eligibility may be YES; operational YES remains forbidden.
-  assert.match(snapshotAuth, /^YES \/ EXACT_22_PATH_S5_REMAINING_ENGINEERING_CLOSURE_ONLY/);
-  assert.match(snapshotAuth, /CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO/);
-  assert.match(snapshotAuth, /CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO/);
-  assert.equal(snapshotAuth.includes('OPERATIONAL_YES'), false);
-  assert.match(live, /D3_GITHUB_E2E_REDIS_TOPOLOGY = TRACKED_UNWAIVED_DEBT/);
-  assert.match(live, /D6_S2_GATE = TRACKED_UNWAIVED_DEBT \/ 3_ENOBUFS_PLUS_18_HISTORICAL_LIVE_SLICE_MISMATCHES/);
-  assert.match(live, /D7_TYPESCRIPT_DEBT = TRACKED_UNWAIVED/);
+  const parsed = assertDurableHist06Rule02Invariant(live);
   // Historical fixture must not equal live text and must not restore DLP-011 implementation.
+  assert.equal(digestRule02(loadHistoricalActivationRule02Text()), HISTORICAL_RULE02_SHA256);
   assert.notEqual(digestRule02(live), HISTORICAL_RULE02_SHA256);
   // Compatibility alias still resolves to historical pin, never live closeout.
   assert.equal(digestRule02(loadWorkspaceRule02Text()), HISTORICAL_RULE02_SHA256);
@@ -962,6 +1242,435 @@ test('HIST-06 live Rule02 keeps DLP-011 closed; Snapshot exact-slice eligibility
     requiresProductionMutation: false,
   });
   assert.equal(improperlyActivated.allowed, false);
+});
+
+test('HIST-06 durable invariant remains valid across CONSUMED closeout without pinning snapshot labels', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const consumed = replaceCurrentAwpAuthorization(
+    replaceCurrentSnapshotAuthorization(
+      live,
+      'CONSUMED / NON-ACTIVE / HIST06_SUCCESSOR_COMPLETE / NON-REUSABLE / CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO / CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO',
+    ),
+    'CONSUMED / NON-ACTIVE',
+  );
+  const parsed = assertDurableHist06Rule02Invariant(consumed);
+  assert.equal(snapshotPrimaryToken(parsed.tecp.TECP_IMPLEMENTATION_AUTHORIZED), 'CONSUMED');
+  const hist06Mutation = validateGovernance(parsed, {
+    sliceId: parsed.tecp.TECP_AUTHORIZED_SLICE,
+    authorityClass: 'ENGINEERING_CONTROL_PLANE',
+    riskTier: 'Tier 3',
+    requestedPaths: ['tecp/test/effectiveImplementationAuthorizationGate.test.js'],
+    operationClass: 'IMPLEMENT',
+    requiresDeploy: false,
+    requiresProductionMutation: false,
+  });
+  assert.equal(hist06Mutation.allowed, false);
+});
+
+test('HIST-06 durable invariant remains valid across legitimate NO snapshot', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const closed = replaceCurrentAwpAuthorization(
+    replaceCurrentSnapshotAuthorization(
+      live,
+      'NO / NO_ACTIVE_IMPLEMENTATION_EXECUTION / CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO / CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO',
+    ),
+    'NO / NO_ACTIVE_IMPLEMENTATION_EXECUTION',
+  );
+  const parsed = assertDurableHist06Rule02Invariant(closed);
+  assert.equal(snapshotPrimaryToken(parsed.tecp.TECP_IMPLEMENTATION_AUTHORIZED), 'NO');
+});
+
+test('HIST-06 durable invariant rejects forged operational YES', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const forged = replaceCurrentSnapshotAuthorization(
+    live,
+    'YES / OPERATIONAL_YES / CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=YES',
+  );
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(forged),
+    /OPERATIONAL_YES|CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=YES|CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO|CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO|REQUIRES_DISTINCT_OWNER_IMPLEMENTATION_INSTRUCTION/,
+  );
+});
+
+test('HIST-06 durable invariant rejects YES eligibility without distinct Owner instruction', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const missingInstruction = replaceCurrentSnapshotAuthorization(
+    live,
+    'YES / EXACT_SLICE_ELIGIBILITY / CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO / CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO',
+  );
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(missingInstruction),
+    /REQUIRES_DISTINCT_OWNER_IMPLEMENTATION_INSTRUCTION/,
+  );
+});
+
+test('HIST-06 durable invariant rejects YES eligibility that claims current execution authority', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const executionYes = replaceCurrentSnapshotAuthorization(
+    live,
+    'YES / EXACT_SLICE_ELIGIBILITY / REQUIRES_DISTINCT_OWNER_IMPLEMENTATION_INSTRUCTION / CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=YES / CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO',
+  );
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(executionYes),
+    /CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO/,
+  );
+});
+
+test('HIST-06 durable invariant rejects CONSUMED snapshot that leaves reusable YES authority', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const inconsistent = replaceCurrentSnapshotAuthorization(
+    live,
+    'CONSUMED / NON-ACTIVE / NON-REUSABLE / CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO / CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO',
+  );
+  const parsed = parseRule02(inconsistent);
+  const awp = String(parsed.tecp.implementationAuthorizationState.activeWorkPackage);
+  if (awp === EFFECTIVE_IMPLEMENTATION_AUTHORIZATION) {
+    assert.throws(
+      () => assertDurableHist06Rule02Invariant(inconsistent),
+      /reusable effective YES authority/,
+    );
+  } else {
+    const forced = replaceCurrentAwpAuthorization(inconsistent, EFFECTIVE_IMPLEMENTATION_AUTHORIZATION);
+    assert.throws(
+      () => assertDurableHist06Rule02Invariant(forced),
+      /reusable effective YES authority/,
+    );
+  }
+});
+
+test('HIST-06 durable invariant rejects malformed snapshot primary token', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const malformed = replaceCurrentSnapshotAuthorization(live, 'MAYBE / UNKNOWN_SNAPSHOT_TOKEN');
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(malformed),
+    /malformed or inconsistent snapshot primary token/,
+  );
+});
+
+test('HIST-06 F01 rejects CONSUMED snapshot that claims current implementation execution YES', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const forged = replaceCurrentAwpAuthorization(
+    replaceCurrentSnapshotAuthorization(
+      live,
+      'CONSUMED / NON-ACTIVE / NON-REUSABLE / CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=YES / CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO',
+    ),
+    'CONSUMED / NON-ACTIVE',
+  );
+  assert.match(forged, /CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED = NO/);
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(forged),
+    /current implementation execution YES|current implementation execution NO/,
+  );
+});
+
+test('HIST-06 F02 rejects NO snapshot that claims current implementation execution YES', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const forged = replaceCurrentAwpAuthorization(
+    replaceCurrentSnapshotAuthorization(
+      live,
+      'NO / NO_ACTIVE_IMPLEMENTATION_EXECUTION / CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=YES / CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO',
+    ),
+    'NO / NO_ACTIVE_IMPLEMENTATION_EXECUTION',
+  );
+  assert.match(forged, /CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED = NO/);
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(forged),
+    /current implementation execution YES|current implementation execution NO/,
+  );
+});
+
+test('HIST-06 F03 rejects active operational YES while historical operational NO markers remain', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const active = activeGovernanceSections(live);
+  const forged = replaceActiveAssignmentValue(
+    live,
+    active.activeAwp,
+    'CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED',
+    'YES',
+  );
+  assert.match(forged, /CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED = NO/);
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(forged),
+    /current operational execution YES|must remain current NO|must not coexist with YES/,
+  );
+});
+
+test('HIST-06 F04 rejects active DLP-011 reactivation while historical CLOSED and CONSUMED markers remain', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const active = activeGovernanceSections(live);
+  const forged = insertAfterUniqueInSection(
+    live,
+    active.activeAwp,
+    `TECP005_IMPLEMENTATION_AUTHORIZED = ${parseRule02(live).tecp.implementationAuthorizationState.activeWorkPackage}`,
+    'TECP_DLP011_STATUS = ACTIVE / REACTIVATED\nTECP_DLP011_IMPLEMENTATION_AUTHORIZED = YES / EXACT_SLICE_ONLY / EFFECTIVE_AFTER_THIS_GOVERNANCE_PR_MERGES',
+  );
+  assert.match(forged, /TECP_DLP011_STATUS = CLOSED \/ FROZEN \/ VERIFIED/);
+  assert.match(forged, /TECP_DLP011_IMPLEMENTATION_AUTHORIZED = CONSUMED \/ NON-ACTIVE/);
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(forged),
+    /must not reactivate DLP-011/,
+  );
+});
+
+test('HIST-06 Probe 5 parser rejects contradictory snapshot and next-gate primary tokens', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const parsed = parseRule02(live);
+  const current = String(parsed.tecp.TECP_IMPLEMENTATION_AUTHORIZED);
+  const active = activeGovernanceSections(live);
+  const contradictory = replaceUniqueInSection(
+    live,
+    active.nextGate,
+    `**TECP_IMPLEMENTATION_AUTHORIZED = ${current}**`,
+    '**TECP_IMPLEMENTATION_AUTHORIZED = NO / NO_ACTIVE_IMPLEMENTATION_EXECUTION / CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO / CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO**',
+  );
+  assert.throws(() => parseRule02(contradictory), /CONTRADICTORY_AUTHORIZATION/);
+  assert.throws(() => assertDurableHist06Rule02Invariant(contradictory), /CONTRADICTORY_AUTHORIZATION/);
+});
+
+test('HIST-06 P1B rejects CONSUMED snapshot execution YES that leaves reusable AWP YES', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const forged = replaceCurrentSnapshotAuthorization(
+    live,
+    'CONSUMED / NON-ACTIVE / NON-REUSABLE / CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=YES / CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO',
+  );
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(forged),
+    /current implementation execution YES|current implementation execution NO|reusable effective YES authority/,
+  );
+});
+
+test('HIST-06 P3B rejects snapshot operational YES while historical operational NO markers remain', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const parsed = parseRule02(live);
+  const current = String(parsed.tecp.TECP_IMPLEMENTATION_AUTHORIZED);
+  const forged = live.replaceAll(
+    'CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO',
+    'CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=YES',
+  );
+  assert.equal(forged.includes(current.replace(
+    'CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO',
+    'CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=YES',
+  )), true);
+  assert.match(forged, /CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED = NO/);
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(forged),
+    /current operational execution YES|CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=YES|OPERATIONAL_YES/,
+  );
+});
+
+test('HIST-06 P3C rejects combined active AWP and snapshot operational YES', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const active = activeGovernanceSections(live);
+  const snapshotYes = live.replaceAll(
+    'CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=NO',
+    'CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=YES',
+  );
+  const forged = replaceActiveAssignmentValue(
+    snapshotYes,
+    activeGovernanceSections(snapshotYes).activeAwp,
+    'CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED',
+    'YES',
+  );
+  assert.equal(active.activeAwp.title.length > 0, true);
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(forged),
+    /current operational execution YES|CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED=YES/,
+  );
+});
+
+test('HIST-06 P4B historical DLP-011 record mutation does not replace the active snapshot CLOSED status', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const historicalClosed = '**TECP_DLP011_STATUS = CLOSED / FROZEN / VERIFIED**';
+  const last = live.lastIndexOf(historicalClosed);
+  assert.equal(last > live.indexOf(historicalClosed), true);
+  const forged = `${live.slice(0, last)}**TECP_DLP011_STATUS = ACTIVE / REACTIVATED**${live.slice(last + historicalClosed.length)}`;
+  const parsed = assertDurableHist06Rule02Invariant(forged);
+  const snapshotStatus = assignmentsForKey(activeGovernanceSections(forged).snapshot, 'TECP_DLP011_STATUS');
+  assert.equal(snapshotStatus[0].value, CLOSED_DLP011_STATUS);
+  assert.equal(snapshotPrimaryToken(parsed.tecp.TECP_IMPLEMENTATION_AUTHORIZED).length > 0, true);
+});
+
+test('HIST-06 P5C parser rejects duplicate contradictory active AWP implementation assignments', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const awpAuth = String(parseRule02(live).tecp.implementationAuthorizationState.activeWorkPackage);
+  const active = activeGovernanceSections(live);
+  const contradictory = insertAfterUniqueInSection(
+    live,
+    active.activeAwp,
+    `\nIMPLEMENTATION_AUTHORIZED = ${awpAuth}\n`,
+    'IMPLEMENTATION_AUTHORIZED = NO / NO_ACTIVE_IMPLEMENTATION_EXECUTION',
+  );
+  assert.throws(() => parseRule02(contradictory), /CONTRADICTORY_AUTHORIZATION/);
+  assert.throws(() => assertDurableHist06Rule02Invariant(contradictory), /CONTRADICTORY_AUTHORIZATION/);
+});
+
+test('HIST-06 P5D snapshot eligibility with denied AWP authority remains validator-denied', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const denied = replaceCurrentAwpAuthorization(live, 'NO / NO_ACTIVE_IMPLEMENTATION_EXECUTION');
+  const parsed = assertDurableHist06Rule02Invariant(denied);
+  const deniedImpl = validateGovernance(parsed, {
+    sliceId: parsed.tecp.TECP_AUTHORIZED_SLICE,
+    authorityClass: 'ENGINEERING_CONTROL_PLANE',
+    riskTier: 'Tier 3',
+    requestedPaths: ['tecp/test/effectiveImplementationAuthorizationGate.test.js'],
+    operationClass: 'IMPLEMENT',
+    requiresDeploy: false,
+    requiresProductionMutation: false,
+  });
+  assert.equal(deniedImpl.allowed, false);
+  assert.equal(deniedImpl.decision, 'DENY_NOT_AUTHORIZED');
+});
+
+test('HIST-06 rejects active AWP current implementation execution YES while snapshot execution remains NO', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const active = activeGovernanceSections(live);
+  const forged = replaceActiveAssignmentValue(
+    live,
+    active.activeAwp,
+    'CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED',
+    'YES',
+  );
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(forged),
+    /must remain current NO|must not coexist with YES/,
+  );
+});
+
+test('HIST-06 rejects next-gate operational YES while historical and AWP operational NO remain', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const active = activeGovernanceSections(live);
+  const forged = replaceActiveAssignmentValue(
+    live,
+    active.nextGate,
+    'CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED',
+    'YES',
+  );
+  assert.match(forged, /CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED = NO/);
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(forged),
+    /must remain current NO|must not coexist with YES/,
+  );
+});
+
+test('HIST-06 rejects snapshot DLP-011 reactivation while historical CLOSED markers remain', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const active = activeGovernanceSections(live);
+  const forged = replaceUniqueInSection(
+    live,
+    active.snapshot,
+    '**TECP_DLP011_STATUS = CLOSED / FROZEN / VERIFIED**',
+    '**TECP_DLP011_STATUS = ACTIVE / REACTIVATED**',
+  );
+  assert.match(forged, /TECP_DLP011_STATUS = CLOSED \/ FROZEN \/ VERIFIED/);
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(forged),
+    /active DLP-011 status must remain CLOSED|must not reactivate DLP-011 status/,
+  );
+});
+
+test('HIST-06 rejects missing active current execution or operational fields', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const active = activeGovernanceSections(live);
+  const missingOperational = removeActiveAssignment(
+    live,
+    active.activeAwp,
+    'CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED',
+  );
+  const missingExecution = removeActiveAssignment(
+    live,
+    active.activeAwp,
+    'CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED',
+  );
+  assert.match(missingOperational, /CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED = NO/);
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(missingOperational),
+    /exactly one current operational execution assignment/,
+  );
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(missingExecution),
+    /exactly one current implementation execution assignment/,
+  );
+});
+
+test('HIST-06 rejects duplicated or malformed active current authorization fields', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const active = activeGovernanceSections(live);
+  const operationalLine = assignmentLineForKey(active.activeAwp, 'CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED');
+  const duplicated = insertAfterUniqueInSection(
+    live,
+    active.activeAwp,
+    operationalLine,
+    'CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED = YES',
+  );
+  const malformed = replaceActiveAssignmentValue(
+    live,
+    active.activeAwp,
+    'CURRENT_OPERATIONAL_EXECUTION_AUTHORIZED',
+    'MAYBE',
+  );
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(duplicated),
+    /exactly one current operational execution assignment/,
+  );
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(malformed),
+    /must remain current NO/,
+  );
+});
+
+test('HIST-06 rejects active AWP or next-gate TECP tokens that claim execution or operational YES', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const parsed = parseRule02(live);
+  const current = String(parsed.tecp.TECP_IMPLEMENTATION_AUTHORIZED);
+  const active = activeGovernanceSections(live);
+  const awpExecYes = replaceUniqueInSection(
+    live,
+    active.activeAwp,
+    `TECP_IMPLEMENTATION_AUTHORIZED = ${current}`,
+    `TECP_IMPLEMENTATION_AUTHORIZED = ${current.replace(
+      'CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO',
+      'CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=YES',
+    )}`,
+  );
+  const nextExecYes = replaceUniqueInSection(
+    live,
+    active.nextGate,
+    `**TECP_IMPLEMENTATION_AUTHORIZED = ${current}**`,
+    `**TECP_IMPLEMENTATION_AUTHORIZED = ${current.replace(
+      'CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=NO',
+      'CURRENT_IMPLEMENTATION_EXECUTION_AUTHORIZED=YES',
+    )}**`,
+  );
+  assert.equal(parseRule02(awpExecYes).tecp.TECP_IMPLEMENTATION_AUTHORIZED, current);
+  assert.equal(parseRule02(nextExecYes).tecp.TECP_IMPLEMENTATION_AUTHORIZED, current);
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(awpExecYes),
+    /must not claim current implementation execution YES/,
+  );
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(nextExecYes),
+    /must not claim current implementation execution YES/,
+  );
+});
+
+test('HIST-06 rejects active AWP D3 waiver while historical D3 tracking remains', () => {
+  const live = loadLiveWorkspaceRule02Text();
+  const active = activeGovernanceSections(live);
+  const d3 = assignmentsForKey(active.activeAwp, 'D3_GITHUB_E2E_REDIS_TOPOLOGY');
+  assert.equal(d3.length, 1);
+  const forged = replaceUniqueInSection(
+    live,
+    active.activeAwp,
+    `D3_GITHUB_E2E_REDIS_TOPOLOGY = ${d3[0].value}`,
+    'D3_GITHUB_E2E_REDIS_TOPOLOGY = WAIVED',
+  );
+  if (/D3_GITHUB_E2E_REDIS_TOPOLOGY = TRACKED_UNWAIVED_DEBT/.test(forged)) {
+    assert.match(forged, /D3_GITHUB_E2E_REDIS_TOPOLOGY = TRACKED_UNWAIVED_DEBT/);
+  }
+  assert.throws(
+    () => assertDurableHist06Rule02Invariant(forged),
+    /TRACKED_UNWAIVED_DEBT/,
+  );
 });
 
 test('HIST-07 foreign historical governance revision cannot silently substitute', () => {
